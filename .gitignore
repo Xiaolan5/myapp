@@ -1,0 +1,52 @@
+# --------------------------------------------------- 本地工作区（非项目内容）
+.workbuddy/
+
+# ---------------------------------------------------------------- 构建产物
+/app/target/
+/app/target-check/
+/app/android_rust/app/build/
+/app/android_rust/build/
+/app/android_rust/.gradle/
+/app/android_rust/.gradle-*/
+/app/.gradle*
+.gradle/
+**/*.apk
+**/*.aab
+**/jniLibs/**/*.so
+
+# ------------------------------------------- 依赖与工具链（体积大，见 README）
+# 依赖源码用 `cargo vendor` 重新生成，JDK/NDK/Gradle 由本机 SDK 提供。
+/app/vendor/
+/app/.cargo-home/
+/app/.cargo-home-*/
+/app/.pub-cache/
+/app/tools/
+/app/flutter_android/
+/app/.android/
+/app/.appdata/
+/app/.localappdata/
+
+# ------------------------------------------------------------ 本地数据与日志
+*.log
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.bak
+*.bak-*
+app/shots/
+
+# ------------------------------------------------------- 验收截图（可再生成）
+checks/
+
+# ------------------------------------------- 逆向取证工作区（与产品代码无关）
+/investigation.cany/
+/craft.json
+/feed.json
+/transcript.json
+/usage.json
+/inbox/
+/capture/
+/pinned/
+/reference/
+/base.apk.1.1

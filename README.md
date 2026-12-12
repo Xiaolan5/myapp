@@ -1,0 +1,82 @@
+# 三标捞多D · sanbiao-lite
+
+多店铺彩票「三标」落单与结算系统。原版为 Flutter 应用，本项目是用 **Rust + egui/eframe** 重写的桌面端与 Android 端实现，单进程本地运行、数据落在本地 SQLite、无需联网。
+
+## 功能
+
+| 模块 | 说明 |
+| --- | --- |
+| 登录 | 账号密码登录，按账号绑定门店；Android 上走系统输入法 |
+| 总览 | 今日/期数维度的销售、中奖、佣金统计，按店铺筛选 |
+| 新增落单 | 两位数 / 四位数号码录入、限购校验、实时合计 |
+| 落单记录 | 搜索、按兑奖状态筛选、查看 / 修改、批量勾选删除 |
+| 兑奖中心 | 待兑奖与已完成兑奖的订单列表，逐笔兑奖 |
+| 中奖号码 | 按开奖结果计算每笔订单命中一标/二标/三标的奖金，可重复获奖 |
+| 用户与门店 | 销售人员与门店档案、佣金比例、授权到期 |
+| 规则设置 | 期数、开奖号码、单价、限购数量、佣金比例 |
+
+## 技术栈
+
+- **UI**：`eframe` / `egui` 0.31.1，自绘界面（无系统控件），桌面与手机共用同一套页面代码，按可用宽度切换单列卡片 / 多列表格布局
+- **数据**：`rusqlite`（bundled SQLite），本地库文件
+- **Android**：`winit` + `android-activity` 的 `NativeActivity` 后端，Rust 编成 `cdylib` 由 Gradle 打进 APK
+
+## 目录结构
+
+```
+app/
+├── src/
+│   ├── lib.rs                 # 全部界面与业务逻辑（桌面/Android 共用）
+│   └── main.rs                # 桌面入口
+├── Cargo.toml
+├── build.rs
+├── android_rust/              # Android 工程（Gradle）
+│   └── app/src/main/
+│       ├── AndroidManifest.xml
+│       └── java/com/sanbiao/lite/MainActivity.java   # NativeActivity 子类 + 输入法桥
+├── assets/                    # 界面用图
+└── MECHANICS.md               # 原版 Dart 快照逆向出的业务规则
+build-rust-apk.ps1             # 交叉编译 + 打包 APK 的一键脚本
+build-android.ps1
+```
+
+## 构建
+
+### 桌面
+
+```bash
+cd app
+cargo run --bin sanbiao-lite
+```
+
+支持调试参数：`--page orders|summary|redeem|...`、`--size 400x856`、`--screenshot out.png`、`--autologin`。
+
+### Android
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build-rust-apk.ps1 -Release
+# 产物：app/android_rust/app/build/outputs/apk/release/app-release.apk
+```
+
+前置条件（路径在脚本里是绝对路径，按本机情况调整）：
+
+- Rust target `aarch64-linux-android`
+- Android SDK + NDK 28.x，设置 `CC/AR/RANLIB/LINKER` 指向 NDK 的 clang 工具链
+- JDK 17、Gradle（走 wrapper）
+- `CARGO_TARGET_DIR` 指向纯 ASCII 路径：仓库路径含中文时 `ld.lld` 无法打开对象文件
+- 依赖离线构建所需的 `vendor/` 目录不在版本库内，首次构建前执行 `cargo vendor > .cargo/config.toml`
+
+## 版本进度
+
+| 版本 | versionCode | 内容 |
+| --- | --- | --- |
+| 0.3.3 | 6 | 落单记录改为批量删除：顶部「删除订单」进入多选，支持全选、勾选高亮、二次确认与合计金额；删除只作用于当前筛选结果 |
+| 0.3.2 | 5 | Android 软键盘桥接（Java `MainActivity` + 1×1 `EditText` 快照回传）；惯性滑动；键盘弹出时导航栏浮于键盘之上；切页重置焦点不再误弹输入法；登录后自动收键盘；汇总页「期数」换行错位修复；移除登录页默认账号提示 |
+| 0.3.1 | 4 | 兑奖页窄屏金额与按钮重叠修复 |
+| 0.3.0 | 3 | 首个可安装到真机的 arm64 APK |
+
+## 已知事项
+
+- **软键盘**：Android `NativeActivity` 不提供 `InputConnection`，输入法提交的文本无处可写。项目自建 `MainActivity`（Java）内挂一个 1×1 的 `EditText` 作为 IME 宿主，把整段文本 + 光标以快照回传 Rust。因此原生线程里不能用 `FindClass` 找应用自己的类，统一走 `GetObjectClass(activity)`。
+- **键盘避让**：`adjustResize` 在 `NativeActivity` 上不生效，改用 `adjustNothing` + Java 上报 IME 高度，Rust 用底部面板预留空间。
+- **窗口尺寸**：手机逻辑宽度按 400pt 设计，宽度小于 620pt 时页面切换为单列卡片布局。

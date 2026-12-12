@@ -1,0 +1,109 @@
+{
+  "version": 1,
+  "values": [
+    {
+      "name": "two digit ticket price",
+      "group": "pricing",
+      "value": 1.0,
+      "unit": "currency/ticket",
+      "source": "StoreModel::StoreModel.fromJson @0x58ee1c fallback 1.0"
+    },
+    {
+      "name": "four digit ticket price",
+      "group": "pricing",
+      "value": 1.0,
+      "unit": "currency/ticket",
+      "source": "StoreModel::StoreModel.fromJson @0x58ee1c fallback 1.0"
+    },
+    {
+      "name": "two digit order limit",
+      "group": "limits",
+      "value": 4000,
+      "unit": "tickets/order",
+      "source": "EventModel::EventModel.fromJson @0x5a49c4 fallback 4000"
+    },
+    {
+      "name": "four digit order limit",
+      "group": "limits",
+      "value": 40,
+      "unit": "tickets/order",
+      "source": "EventModel::EventModel.fromJson @0x5a49c4 fallback 40"
+    },
+    {
+      "name": "store commission",
+      "group": "commission",
+      "value": 0.5,
+      "unit": "fraction of sales",
+      "source": "StoreModel::StoreModel.fromJson @0x58ee1c fallback 0.5"
+    },
+    {
+      "name": "prize matching mode",
+      "group": "prizes",
+      "value": "three-place matching",
+      "unit": "mode",
+      "source": "user-provided rules 2026-12-11"
+    },
+    {
+      "name": "four digit goals",
+      "group": "prizes",
+      "value": "first, second, third drawn numbers",
+      "unit": "fields",
+      "source": "user-provided rules 2026-12-11"
+    },
+    {
+      "name": "two digit goals",
+      "group": "prizes",
+      "value": "last two digits of first, second, third drawn numbers",
+      "unit": "fields",
+      "source": "user-provided rules 2026-12-11"
+    },
+    {
+      "name": "two digit prizes",
+      "group": "prizes",
+      "value": "56, 12, 8",
+      "unit": "currency per 1 balboa",
+      "source": "user-provided rules 2026-12-11"
+    },
+    {
+      "name": "four digit first place prizes",
+      "group": "prizes",
+      "value": "2000 full, 50 front/back 3, 3 front/back 2, 1 last digit",
+      "unit": "currency per fraction",
+      "source": "user-provided rules 2026-12-11"
+    },
+    {
+      "name": "four digit second place prizes",
+      "group": "prizes",
+      "value": "600 full, 20 front/back 3, 2 back 2",
+      "unit": "currency per fraction",
+      "source": "user-provided rules 2026-12-11"
+    },
+    {
+      "name": "four digit third place prizes",
+      "group": "prizes",
+      "value": "300 full, 10 front/back 3, 1 back 2",
+      "unit": "currency per fraction",
+      "source": "user-provided rules 2026-12-11"
+    },
+    {
+      "name": "redeem twice",
+      "group": "redemption",
+      "value": false,
+      "source": "DatabaseService::redeemOrder @0x64059c"
+    },
+    {
+      "name": "dynamic overrides",
+      "group": "integration",
+      "value": "Firestore store/event documents override fallbacks",
+      "unit": "rule",
+      "source": "DatabaseService::getLimitNumber @0x5ea0f8"
+    },
+    {
+      "name": "summary formula",
+      "group": "summary",
+      "value": "two digit total plus four digit total; store commission equals total times rate",
+      "unit": "rule",
+      "source": "StoreCommission::build @0x59dbb8"
+    }
+  ]
+}

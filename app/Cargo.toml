@@ -1,0 +1,29 @@
+[package]
+name = "sanbiao-lite"
+version = "0.3.3"
+edition = "2021"
+
+[lib]
+name = "sanbiao_lite"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+eframe = { version = "0.31.1", default-features = false, features = [
+    "default_fonts",
+    "glow",
+    "wayland",
+    "x11",
+    "android-native-activity",
+] }
+image = { version = "0.25.5", default-features = false, features = ["png"] }
+rusqlite = { version = "0.32.1", features = ["bundled"] }
+
+# Needed so the Android entry point can name the `AndroidApp` handle type.
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { version = "0.30.13", default-features = false, features = ["android-native-activity", "rwh_06"] }
+jni-sys = "0.3.1"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = true
