@@ -1,0 +1,20 @@
+# Generated build output
+/target/
+
+# Local package cache used while offline
+/.cargo-home/
+
+# Local user data
+/data/
+
+# Local verification screenshots
+/shots/
+
+# Temporary reverse-engineering helpers
+/tools/
+
+# SQLite database files
+*.db
+*.db-journal
+*.db-wal
+*.db-shm

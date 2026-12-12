@@ -1,0 +1,66 @@
+# ============================================================
+# myapp - 仓库忽略规则
+# 目标：只提交源码与文档，不提交构建产物、SDK、密钥、日志
+# ============================================================
+
+# --- 构建产物与缓存 ---
+app/target/
+app/target-check/
+app/flutter_android/build/
+app/flutter_android/.dart_tool/
+app/flutter_android/.flutter-plugins-dependencies
+app/flutter_android/android/.gradle/
+app/flutter_android/android/local.properties
+app/flutter_android/.idea/
+*.iml
+
+# --- SDK / 工具链（约 9.4 GB，绝不入库）---
+app/tools/
+
+# --- 各类依赖缓存（Gradle / pub / Dart 工具状态）---
+app/.gradle/
+app/.pub-cache/
+app/.appdata/
+app/.cargo-home/
+app/.android/
+
+# --- Rust vendored 依赖（约 619 MB，可 cargo fetch 恢复）---
+app/vendor/
+
+# --- 安装包：单文件超 GitHub 100 MB 硬限制，无法推送 ---
+*.apk
+*.apk.*
+*.aab
+*.idsig
+
+# --- 签名密钥：属于机密，绝不入库 ---
+keys/
+*.keystore
+*.jks
+
+# --- 运行日志与构建器产物 ---
+*.log
+craft.json
+feed.json
+transcript.json
+usage.json
+dbdump/
+checks/
+inbox/
+pinned/
+capture/
+
+# --- Agent 工作区元数据（含本机路径/ACL 记录，不入库）---
+.workbuddy/
+
+# --- 反推证据与原应用截图：仓库为公开，这些不入库（本地保留）---
+investigation.cany/
+reference/
+app/MECHANICS.md
+app/mechanics.json
+
+# --- 本地数据库（保留结构样本）---
+*.db
+*.db-wal
+*.db-shm
+!sanbiao_lite.schema-sample.db
