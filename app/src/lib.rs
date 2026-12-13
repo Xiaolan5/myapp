@@ -53,6 +53,16 @@ const CHIP_QTY: Color32 = Color32::from_rgb(255, 216, 77);
 const RED_FIG: Color32 = Color32::from_rgb(226, 80, 74);
 /// Blue inline link ("点击查看中奖信息").
 const LINK_BLUE: Color32 = Color32::from_rgb(47, 123, 196);
+/// 落单页：灰色票面、西语标题、票种/确定按钮的配色（取自参考截图）。
+const ENTRY_CARD: Color32 = Color32::from_rgb(224, 224, 224);
+const ENTRY_RED: Color32 = Color32::from_rgb(222, 84, 73);
+const ENTRY_GREEN: Color32 = Color32::from_rgb(106, 173, 96);
+const ENTRY_BLUE: Color32 = Color32::from_rgb(73, 149, 237);
+const ENTRY_BLUE_DARK: Color32 = Color32::from_rgb(67, 134, 221);
+const ENTRY_ORDER_RED: Color32 = Color32::from_rgb(225, 82, 65);
+const ENTRY_GREY: Color32 = Color32::from_rgb(224, 224, 224);
+const ENTRY_PURPLE: Color32 = Color32::from_rgb(140, 50, 165);
+const ENTRY_AMOUNT_RED: Color32 = Color32::from_rgb(195, 63, 58);
 
 /// Directory that holds writable app data. On desktop this stays empty and the
 /// db lives next to the executable; on Android it is the app's internal dir.
@@ -691,6 +701,10 @@ struct App {
     draft_tickets: Vec<Ticket>,
     entry_kind: TicketKind,
     entry_number: String,
+    /// 备注 / 电子单小窗口与备注内容（落单页）。
+    order_remark: String,
+    remark_open: bool,
+    draft_slip_open: bool,
     order_search: String,
     order_filter: OrderFilter,
     redeem_search: String,
@@ -784,9 +798,12 @@ impl App {
             orders,
             sellers,
             stores,
-            draft_tickets: Vec::new(),
+            draft_tickets: draft_argument(),
             entry_kind: TicketKind::TwoDigit,
             entry_number: String::new(),
+            order_remark: String::new(),
+            remark_open: false,
+            draft_slip_open: false,
             order_search: String::new(),
             order_filter: OrderFilter::All,
             redeem_search: String::new(),
@@ -988,6 +1005,8 @@ impl App {
         self.selected_order = None;
         self.toast = None;
         self.drawer_open = false;
+        self.remark_open = false;
+        self.draft_slip_open = false;
         // Batch ticks are tied to a visible list, so they must not survive a page
         // change — stale indices could delete the wrong rows.
         self.batch_mode = false;
@@ -1846,245 +1865,474 @@ impl App {
             .unwrap_or(self.rules.seller_commission)
     }
 
+    /// Phone "落单" screen, rebuilt to match the reference screenshot: a live
+    /// countdown to the 15:00 draw, a grey ticket canvas holding removable
+    /// number chips, and the two-row action pad. All geometry is hand-painted so
+    /// the layout stays identical on a 400pt phone and on a wide desktop window.
     fn new_order_page(&mut self, ui: &mut egui::Ui) {
-        two_app_columns(ui, self, App::order_entry_card, App::order_cart_card);
-        ui.add_space(20.0);
-    }
+        let w = ui.available_width().min(400.0);
+        let count_h = 56.0;
+        let gap_card = 16.0;
+        let tools_h = 46.0;
+        let gap_pad = 10.0;
+        let row_h = 46.0;
+        let row_gap = 6.0;
+        // Everything but the ticket canvas has a fixed height. When the soft
+        // keyboard takes the lower part of the screen the canvas shrinks, so
+        // the countdown, header, chips and action pad all stay visible - the
+        // reference screenshots do exactly this instead of scrolling away.
+        let fixed_h = count_h + gap_card + tools_h + gap_pad + row_h + row_gap + row_h + 12.0;
+        let viewport_h = ui.clip_rect().height();
+        let card_h = (viewport_h - fixed_h).clamp(180.0, 500.0);
+        let total_h = fixed_h + card_h;
+        let (area, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width().max(w), total_h), Sense::hover());
+        let left = area.left() + (area.width() - w) * 0.5;
+        let top = area.top();
+        let painter = ui.painter().clone();
+        let open = draw_countdown_seconds() > 0;
 
-    fn order_entry_card(&mut self, ui: &mut egui::Ui) {
-        Frame::new()
-            .fill(SURFACE)
-            .stroke(Stroke::new(1.0_f32, BORDER))
-            .corner_radius(8.0)
-            .inner_margin(Margin::same(18))
-            .show(ui, |ui| {
-                section_heading(ui, "录入号码", "逐项加入当前订单");
-                ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(
-                            self.entry_kind == TicketKind::TwoDigit,
-                            RichText::new("2 位数").size(12.5),
-                        )
-                        .clicked()
-                    {
-                        self.entry_kind = TicketKind::TwoDigit;
-                        self.entry_number.clear();
-                    }
-                    if ui
-                        .selectable_label(
-                            self.entry_kind == TicketKind::FourDigit,
-                            RichText::new("4 位数").size(12.5),
-                        )
-                        .clicked()
-                    {
-                        self.entry_kind = TicketKind::FourDigit;
-                        self.entry_number.clear();
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let price = match self.entry_kind {
-                            TicketKind::TwoDigit => self.rules.price_two,
-                            TicketKind::FourDigit => self.rules.price_four,
-                        };
-                        ui.label(
-                            RichText::new(format!("单价 {}", money(price)))
-                                .size(11.5)
-                                .color(MUTED),
-                        );
-                    });
+        // ---- countdown to today's 15:00 draw -------------------------------
+        let count_rect = Rect::from_min_size(Pos2::new(left, top), Vec2::new(w, count_h));
+        let clock = countdown_text();
+        let count_font = FontId::proportional(26.0);
+        let galley = ui
+            .fonts(|f| f.layout_no_wrap(clock.clone(), count_font, Color32::BLACK));
+        let icon_w = 30.0;
+        let start = left + (w - (icon_w + 6.0 + galley.size().x)) * 0.5;
+        let cy = top + count_h * 0.5;
+        paint_stopwatch(&painter, Pos2::new(start + icon_w * 0.5, cy), 13.0);
+        // The reference uses a heavy black face; our font has no bold cut, so
+        // the glyphs are stamped a few times with sub-pixel offsets.
+        for (dx, dy) in [(0.0, 0.0), (0.7, 0.0), (0.0, 0.7)] {
+            painter.galley(
+                Pos2::new(start + icon_w + 6.0 + dx, cy - galley.size().y * 0.5 + dy),
+                galley.clone(),
+                Color32::BLACK,
+            );
+        }
+        if !open {
+            painter.text(
+                Pos2::new(count_rect.right() - 4.0, cy),
+                Align2::RIGHT_CENTER,
+                "已截止",
+                FontId::proportional(12.0),
+                ENTRY_ORDER_RED,
+            );
+        }
+
+        // ---- grey ticket canvas --------------------------------------------
+        let card = Rect::from_min_size(Pos2::new(left, top + count_h), Vec2::new(w, card_h));
+        painter.rect_filled(card, 0.0, ENTRY_CARD);
+        let head_h = 72.0;
+        let head = Rect::from_min_size(card.min, Vec2::new(w, head_h));
+        let cx = left + w * 0.5;
+        paint_tt(&painter, Pos2::new(left + 20.0, head.center().y));
+        paint_qr(&painter, Pos2::new(left + w - 34.0, head.center().y));
+
+        let title_font = FontId::proportional(17.0);
+        let weekday = spanish_weekday();
+        let g1 = ui.fonts(|f| f.layout_no_wrap(weekday.to_owned(), title_font.clone(), ENTRY_RED));
+        let g2 = ui.fonts(|f| {
+            f.layout_no_wrap(" (Nacional)".to_owned(), title_font.clone(), ENTRY_GREEN)
+        });
+        let g1w = g1.size().x;
+        let line1_w = g1w + g2.size().x;
+        painter.galley(Pos2::new(cx - line1_w * 0.5, head.top() + 8.0), g1, ENTRY_RED);
+        painter.galley(
+            Pos2::new(cx - line1_w * 0.5 + g1w, head.top() + 8.0),
+            g2,
+            ENTRY_GREEN,
+        );
+        let date_g = ui.fonts(|f| {
+            f.layout_no_wrap(local_date_string(), title_font.clone(), ENTRY_RED)
+        });
+        painter.galley(
+            Pos2::new(cx - date_g.size().x * 0.5, head.top() + 33.0),
+            date_g,
+            ENTRY_RED,
+        );
+        painter.line_segment(
+            [
+                Pos2::new(card.left(), head.bottom()),
+                Pos2::new(card.right(), head.bottom()),
+            ],
+            Stroke::new(1.0_f32, Color32::from_rgb(210, 210, 210)),
+        );
+
+        // Faint lottery watermark sits behind the chips, centered in the space
+        // below the header (anchoring it to the whole card would let it cover
+        // the date once the canvas shrinks for the keyboard).
+        let canvas = Rect::from_min_max(Pos2::new(card.left(), head.bottom()), card.max);
+        paint_lnb_watermark(&painter, canvas.center());
+
+        // ---- number chips (3 per row, × removes one ticket) -----------------
+        let chip_pad = 14.0;
+        let chip_gap = 8.0;
+        let chip_h = 38.0;
+        let chip_w = (w - chip_pad * 2.0 - chip_gap * 2.0) / 3.0;
+        let mut remove_index = None;
+        for (index, ticket) in self.draft_tickets.iter().enumerate() {
+            let col = index % 3;
+            let row = index / 3;
+            let chip = Rect::from_min_size(
+                Pos2::new(
+                    left + chip_pad + col as f32 * (chip_w + chip_gap),
+                    head.bottom() + 14.0 + row as f32 * (chip_h + 10.0),
+                ),
+                Vec2::new(chip_w, chip_h),
+            );
+            painter.rect_filled(chip, 5.0, Color32::WHITE);
+            painter.text(
+                Pos2::new(chip.left() + 10.0, chip.center().y),
+                Align2::LEFT_CENTER,
+                format!("*{}*|{}", ticket.number, ticket.quantity),
+                FontId::proportional(16.0),
+                ENTRY_PURPLE,
+            );
+            let cross = Pos2::new(chip.right() - 15.0, chip.center().y);
+            paint_cross(&painter, cross, 6.0, ENTRY_ORDER_RED);
+            if ui
+                .interact(
+                    Rect::from_center_size(cross, Vec2::splat(28.0)),
+                    ui.id().with(("chip_remove", index)),
+                    Sense::click(),
+                )
+                .clicked()
+            {
+                remove_index = Some(index);
+            }
+        }
+        if let Some(index) = remove_index {
+            self.draft_tickets.remove(index);
+        }
+
+        // ---- 备注 / clipboard / 电子单 --------------------------------------
+        let tools_y = card.bottom() + gap_card;
+        let tool_gap = 8.0;
+        let clip_w = 64.0;
+        let side_w = (w - clip_w - tool_gap * 2.0) * 0.5;
+        let r_note = Rect::from_min_size(Pos2::new(left, tools_y), Vec2::new(side_w, tools_h));
+        let r_clip = Rect::from_min_size(
+            Pos2::new(r_note.right() + tool_gap, tools_y),
+            Vec2::new(clip_w, tools_h),
+        );
+        let r_slip = Rect::from_min_size(
+            Pos2::new(r_clip.right() + tool_gap, tools_y),
+            Vec2::new(side_w, tools_h),
+        );
+        paint_outline_button(
+            &painter,
+            r_note,
+            23.0,
+            Stroke::new(1.0_f32, Color32::from_rgb(150, 150, 150)),
+            "备注",
+            16.0,
+            Color32::from_rgb(90, 90, 90),
+        );
+        painter.rect_filled(r_clip, 12.0, ENTRY_BLUE_DARK);
+        paint_clipboard(&painter, r_clip.center());
+        paint_outline_button(
+            &painter,
+            r_slip,
+            23.0,
+            Stroke::new(1.6_f32, Color32::BLACK),
+            "电子单",
+            16.0,
+            Color32::BLACK,
+        );
+        if ui
+            .interact(r_note, ui.id().with("note_btn"), Sense::click())
+            .clicked()
+        {
+            self.remark_open = true;
+        }
+        if ui
+            .interact(r_clip, ui.id().with("clip_btn"), Sense::click())
+            .clicked()
+        {
+            let mut text = format!("{} {}\n", spanish_weekday(), local_date_string());
+            for ticket in &self.draft_tickets {
+                text.push_str(&format!(
+                    "*{}*|{}\n",
+                    ticket.number, ticket.quantity
+                ));
+            }
+            text.push_str(&format!("合计 {}", money(self.draft_total())));
+            ui.ctx().copy_text(text);
+            self.toast = Some("本单已复制到剪贴板".to_owned());
+        }
+        if ui
+            .interact(r_slip, ui.id().with("slip_btn"), Sense::click())
+            .clicked()
+        {
+            self.draft_slip_open = true;
+        }
+
+        // ---- action pad -----------------------------------------------------
+        let pad_y = tools_y + tools_h + gap_pad;
+        let left_col = 84.0;
+        let right_col = 90.0;
+        let col_gap = 7.0;
+        let mid_x = left + left_col + col_gap;
+        let mid_w = w - left_col - right_col - col_gap * 2.0;
+        let right_x = mid_x + mid_w + col_gap;
+
+        let r_amount = Rect::from_min_size(Pos2::new(left, pad_y), Vec2::new(left_col, row_h));
+        painter.text(
+            Pos2::new(left + 20.0, r_amount.center().y),
+            Align2::LEFT_CENTER,
+            entry_amount(self.draft_total()),
+            FontId::proportional(18.0),
+            ENTRY_AMOUNT_RED,
+        );
+        let r_kind = Rect::from_min_size(
+            Pos2::new(left, pad_y + row_h + row_gap),
+            Vec2::new(left_col, row_h),
+        );
+        painter.text(
+            Pos2::new(left + 20.0, r_kind.center().y),
+            Align2::LEFT_CENTER,
+            format!("{}>", self.entry_kind.label().replace(' ', "")),
+            FontId::proportional(16.0),
+            CHIP_BLUE,
+        );
+        if ui
+            .interact(r_kind, ui.id().with("kind_toggle"), Sense::click())
+            .clicked()
+        {
+            self.entry_kind = match self.entry_kind {
+                TicketKind::TwoDigit => TicketKind::FourDigit,
+                TicketKind::FourDigit => TicketKind::TwoDigit,
+            };
+            self.entry_number.clear();
+        }
+
+        let half = (mid_w - 4.0) * 0.5;
+        let r_order = Rect::from_min_size(Pos2::new(mid_x, pad_y), Vec2::new(half, row_h));
+        let r_delete = Rect::from_min_size(
+            Pos2::new(mid_x + half + 4.0, pad_y),
+            Vec2::new(half, row_h),
+        );
+        painter.rect_filled(r_order, 5.0, ENTRY_ORDER_RED);
+        painter.text(
+            r_order.center(),
+            Align2::CENTER_CENTER,
+            "落单",
+            FontId::proportional(15.0),
+            Color32::WHITE,
+        );
+        painter.rect_filled(r_delete, 5.0, ENTRY_GREY);
+        painter.text(
+            r_delete.center(),
+            Align2::CENTER_CENTER,
+            "删除",
+            FontId::proportional(15.0),
+            Color32::BLACK,
+        );
+        if ui
+            .interact(r_order, ui.id().with("order_btn"), Sense::click())
+            .clicked()
+        {
+            if !open {
+                self.toast = Some("今日 15:00 已开奖，不能继续落单".to_owned());
+            } else if self.draft_tickets.is_empty() {
+                self.toast = Some("请先添加号码".to_owned());
+            } else {
+                self.save_order();
+            }
+        }
+        if ui
+            .interact(r_delete, ui.id().with("delete_btn"), Sense::click())
+            .clicked()
+            && !self.draft_tickets.is_empty()
+        {
+            self.draft_tickets.clear();
+            self.toast = Some("已清空本单号码".to_owned());
+        }
+
+        let r_confirm = Rect::from_min_size(
+            Pos2::new(right_x, pad_y),
+            Vec2::new(right_col, row_h * 2.0 + row_gap),
+        );
+        painter.rect_filled(
+            r_confirm,
+            5.0,
+            if open { ENTRY_BLUE } else { Color32::from_rgb(176, 186, 199) },
+        );
+        painter.text(
+            r_confirm.center(),
+            Align2::CENTER_CENTER,
+            "确定",
+            FontId::proportional(15.0),
+            Color32::WHITE,
+        );
+        if ui
+            .interact(r_confirm, ui.id().with("confirm_btn"), Sense::click())
+            .clicked()
+        {
+            if !open {
+                self.toast = Some("今日 15:00 已开奖，不能继续落单".to_owned());
+            } else if !self.entry_number.trim().is_empty() {
+                self.add_draft_ticket();
+            }
+        }
+
+        let r_input = Rect::from_min_size(
+            Pos2::new(mid_x, pad_y + row_h + row_gap),
+            Vec2::new(mid_w, row_h),
+        );
+        let mut submitted = false;
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(r_input), |ui| {
+            let out = soft_text_field_styled(
+                ui,
+                egui::Id::new("order_number"),
+                &mut self.entry_number,
+                "",
+                false,
+                FieldStyle::new()
+                    .height(row_h)
+                    .width(mid_w)
+                    .text_size(17.0)
+                    .radius(5.0)
+                    .focus_color(CHIP_BLUE)
+                    .border_color(CHIP_BLUE),
+            );
+            submitted = out.submitted;
+        });
+        if submitted {
+            if !open {
+                self.toast = Some("今日 15:00 已开奖，不能继续落单".to_owned());
+            } else if !self.entry_number.trim().is_empty() {
+                self.add_draft_ticket();
+            }
+        }
+
+        // Small helper windows live on their own layers, so they can be opened
+        // from inside the scrolling page without disturbing its layout.
+        let ctx = ui.ctx().clone();
+        if self.remark_open {
+            let mut visible = self.remark_open;
+            let mut remark = self.order_remark.clone();
+            egui::Window::new("备注")
+                .open(&mut visible)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(300.0)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(&ctx, |ui| {
+                    soft_text_field_styled(
+                        ui,
+                        egui::Id::new("order_remark"),
+                        &mut remark,
+                        "输入本单备注",
+                        false,
+                        FieldStyle::new(),
+                    );
                 });
-                ui.add_space(14.0);
-                field_label(ui, "号码");
-                let entry_out = soft_text_field_styled(
-                    ui,
-                    egui::Id::new("entry_number"),
-                    &mut self.entry_number,
-                    "",
-                    false,
-                    FieldStyle::new().height(40.0).mono_size(17.0),
-                );
-                // Enter adds the ticket straight away, so a whole order can be
-                // typed without reaching for the mouse.
-                if entry_out.submitted {
-                    self.add_draft_ticket();
-                }
-                ui.add_space(16.0);
-                if ui
-                    .add_sized(
-                        [ui.available_width(), 38.0],
-                        egui::Button::new(
-                            RichText::new("+ 加入当前订单")
-                                .size(13.0)
-                                .strong()
-                                .color(Color32::WHITE),
-                        )
-                        .fill(TEAL)
-                        .corner_radius(7.0),
-                    )
-                    .clicked()
-                {
-                    self.add_draft_ticket();
-                }
-                ui.add_space(15.0);
-                Frame::new()
-                    .fill(GOLD_SOFT)
-                    .corner_radius(7.0)
-                    .inner_margin(Margin::same(11))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new("今日锁定号码")
-                                .size(11.0)
-                                .strong()
-                                .color(Color32::from_rgb(120, 82, 22)),
-                        );
-                        ui.label(
-                            RichText::new("13 · 44 · 1949")
-                                .size(13.0)
-                                .monospace()
-                                .color(Color32::from_rgb(120, 82, 22)),
-                        );
-                    });
-            });
-    }
-
-    fn order_cart_card(&mut self, ui: &mut egui::Ui) {
-        Frame::new()
-            .fill(SURFACE)
-            .stroke(Stroke::new(1.0_f32, BORDER))
-            .corner_radius(8.0)
-            .inner_margin(Margin::same(18))
-            .show(ui, |ui| {
-                section_heading(ui, "当前订单", "确认号码与金额");
-                ui.add_space(8.0);
-                if self.draft_tickets.is_empty() {
-                    ui.add_space(36.0);
-                    ui.vertical_centered(|ui| {
-                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
-                        ui.painter().circle_filled(rect.center(), 22.0, TEAL_SOFT);
-                        ui.painter().text(
-                            rect.center(),
-                            Align2::CENTER_CENTER,
-                            "+",
-                            FontId::proportional(24.0),
-                            TEAL,
-                        );
-                        ui.add_space(8.0);
-                        ui.label(RichText::new("还没有号码").size(13.0).color(INK));
-                        ui.label(
-                            RichText::new("从左侧录入后加入订单")
-                                .size(11.0)
-                                .color(MUTED),
-                        );
-                    });
-                    ui.add_space(34.0);
-                } else {
-                    let mut remove = None;
-                    for (index, ticket) in self.draft_tickets.iter().enumerate() {
-                        Frame::new()
-                            .fill(Color32::from_rgb(250, 249, 244))
-                            .stroke(Stroke::new(1.0_f32, BORDER))
-                            .corner_radius(7.0)
-                            .inner_margin(Margin::symmetric(12, 9))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
+            self.order_remark = remark;
+            self.remark_open = visible;
+        }
+        if self.draft_slip_open {
+            let mut visible = self.draft_slip_open;
+            let tickets = self.draft_tickets.clone();
+            let total = self.draft_total();
+            egui::Window::new("电子单")
+                .open(&mut visible)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(300.0)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(&ctx, |ui| {
+                    ui.label(
+                        RichText::new(format!("{}  {}", spanish_weekday(), local_date_string()))
+                            .size(14.0)
+                            .color(ENTRY_RED),
+                    );
+                    ui.separator();
+                    if tickets.is_empty() {
+                        ui.label(RichText::new("本单还没有号码").size(12.5).color(MUTED));
+                    } else {
+                        for ticket in &tickets {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "*{}*|{}",
+                                        ticket.number, ticket.quantity
+                                    ))
+                                    .size(14.0)
+                                    .color(ENTRY_PURPLE),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(
-                                        RichText::new(&ticket.number)
-                                            .size(18.0)
-                                            .monospace()
-                                            .strong()
-                                            .color(INK),
+                                        RichText::new(money(ticket_value(ticket, &self.rules)))
+                                            .size(12.5)
+                                            .color(MUTED),
                                     );
-                                    ui.label(
-                                        RichText::new(ticket.kind.label()).size(10.5).color(MUTED),
-                                    );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new("移除").size(10.5).color(CORAL),
-                                                )
-                                                .frame(false),
-                                            )
-                                            .clicked()
-                                        {
-                                            remove = Some(index);
-                                        }
-                                        let unit = match ticket.kind {
-                                            TicketKind::TwoDigit => self.rules.price_two,
-                                            TicketKind::FourDigit => self.rules.price_four,
-                                        };
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "× {}   {}",
-                                                ticket.quantity,
-                                                money(ticket.quantity as f64 * unit)
-                                            ))
-                                            .size(11.5)
-                                            .color(INK),
-                                        );
-                                    });
                                 });
                             });
-                        ui.add_space(7.0);
+                        }
                     }
-                    if let Some(index) = remove {
-                        self.draft_tickets.remove(index);
-                    }
-                }
-
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("订单合计").size(12.5).color(MUTED));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(money(self.draft_total()))
-                                .size(21.0)
-                                .strong()
-                                .color(INK),
-                        );
-                    });
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!("合计 {}", money(total)))
+                            .size(16.0)
+                            .color(ENTRY_AMOUNT_RED),
+                    );
                 });
-                ui.add_space(12.0);
-                let can_save = !self.draft_tickets.is_empty();
-                let button = egui::Button::new(
-                    RichText::new("保存落单")
-                        .size(13.0)
-                        .strong()
-                        .color(Color32::WHITE),
-                )
-                .fill(if can_save {
-                    GOLD
-                } else {
-                    Color32::from_gray(176)
-                })
-                .corner_radius(7.0);
-                if ui.add_sized([ui.available_width(), 38.0], button).clicked() && can_save {
-                    self.save_order();
-                }
-            });
+            self.draft_slip_open = visible;
+        }
     }
 
     fn add_draft_ticket(&mut self) {
         let input = self.entry_number.trim();
         let expected = self.entry_kind.digits();
-        if input.len() < expected || !input.chars().all(|char| char.is_ascii_digit()) {
-            self.toast = Some(format!(
-                "请输入至少 {expected} 位数字，例如 273 表示 27 号 3 份"
-            ));
-            return;
-        }
-        let (number, quantity) = if input.len() == expected {
-            (input.to_owned(), 1)
-        } else {
-            let (number, quantity) = input.split_at(expected);
-            match quantity.parse::<u32>() {
-                Ok(quantity) if quantity > 0 => (number.to_owned(), quantity),
-                _ => {
-                    self.toast = Some("号码后的数量无效".to_owned());
-                    return;
+        // The reference screen writes a ticket as `*12*|3` (number * | 节数).
+        // Accept that form plus the older "123" shorthand: strip the stars,
+        // then either split on `|` or take the trailing digits as the count.
+        let normalized: String = input
+            .chars()
+            .filter(|c| *c != '*' && !c.is_whitespace())
+            .collect();
+        let parts: Vec<&str> = normalized.split('|').collect();
+        let bad = || {
+            format!(
+                "请输入 {expected} 位号码与节数，例如 {}",
+                if expected == 2 { "12*3" } else { "5464*1" }
+            )
+        };
+        let (number, quantity) = match parts.as_slice() {
+            [number, count]
+                if number.len() == expected
+                    && number.chars().all(|c| c.is_ascii_digit())
+                    && !count.is_empty()
+                    && count.chars().all(|c| c.is_ascii_digit()) =>
+            {
+                match count.parse::<u32>() {
+                    Ok(quantity) if quantity > 0 => (number.to_string(), quantity),
+                    _ => {
+                        self.toast = Some("号码后的节数无效".to_owned());
+                        return;
+                    }
                 }
+            }
+            [text] if text.len() >= expected && text.chars().all(|c| c.is_ascii_digit()) => {
+                if text.len() == expected {
+                    (text.to_string(), 1)
+                } else {
+                    let (number, count) = text.split_at(expected);
+                    match count.parse::<u32>() {
+                        Ok(quantity) if quantity > 0 => (number.to_owned(), quantity),
+                        _ => {
+                            self.toast = Some("号码后的节数无效".to_owned());
+                            return;
+                        }
+                    }
+                }
+            }
+            _ => {
+                self.toast = Some(bad());
+                return;
             }
         };
         if number == "13" || number == "44" || number == "1949" {
@@ -2123,6 +2371,11 @@ impl App {
     }
 
     fn save_order(&mut self) {
+        // The 15:00 draw is a hard cutoff: never persist an order afterwards.
+        if draw_countdown_seconds() <= 0 {
+            self.toast = Some("今日 15:00 已开奖，不能继续落单".to_owned());
+            return;
+        }
         let total_by_kind = |kind: TicketKind| -> u32 {
             self.draft_tickets
                 .iter()
@@ -5108,6 +5361,10 @@ struct FieldStyle {
     width: Option<f32>,
     height: f32,
     font: FontId,
+    radius: f32,
+    focus_color: Color32,
+    /// When set, the field keeps this border (and a white fill) even unfocused.
+    border_color: Option<Color32>,
 }
 
 /// Which page-generation the fields belong to; bumped on every `set_page`.
@@ -5155,6 +5412,9 @@ impl FieldStyle {
             width: None,
             height: 34.0,
             font: FontId::proportional(15.5),
+            radius: 10.0,
+            focus_color: TEAL,
+            border_color: None,
         }
     }
 
@@ -5175,6 +5435,21 @@ impl FieldStyle {
 
     fn mono_size(mut self, size: f32) -> Self {
         self.font = FontId::monospace(size);
+        self
+    }
+
+    fn radius(mut self, radius: f32) -> Self {
+        self.radius = radius;
+        self
+    }
+
+    fn focus_color(mut self, color: Color32) -> Self {
+        self.focus_color = color;
+        self
+    }
+
+    fn border_color(mut self, color: Color32) -> Self {
+        self.border_color = Some(color);
         self
     }
 }
@@ -5396,18 +5671,20 @@ fn soft_text_field_styled(
 
     // ---- paint ------------------------------------------------------------
     let focused = focused_now || sticky;
-    let bg = if focused {
+    let bg = if focused || style.border_color.is_some() {
         SURFACE
     } else {
         Color32::from_rgb(248, 247, 241)
     };
-    let stroke = if focused {
-        Stroke::new(1.6_f32, TEAL)
+    let stroke = if let Some(color) = style.border_color {
+        Stroke::new(1.6_f32, color)
+    } else if focused {
+        Stroke::new(1.6_f32, style.focus_color)
     } else {
         Stroke::new(1.0_f32, BORDER)
     };
     ui.painter()
-        .rect(rect, 10.0, bg, stroke, egui::StrokeKind::Inside);
+        .rect(rect, style.radius, bg, stroke, egui::StrokeKind::Inside);
 
     let clip = Rect::from_min_max(
         Pos2::new(rect.left() + 7.0, rect.top() + 3.0),
@@ -6542,4 +6819,242 @@ mod field_tests {
         assert_eq!(draft_seen, "10245678", "typed digits must survive repaint");
         assert_eq!(saved, "1024", "saved rules stay untouched until a save");
     }
+}
+
+// ---- 落单页参考图复刻：倒计时、票面手绘与输入解析 -------------------------
+
+/// Seconds left until today's 15:00 draw. Negative once the draw has passed.
+/// `now_local_seconds()` already carries the local UTC offset, so "15:00" is
+/// the same wall-clock time the user sees on the phone.
+fn draw_countdown_seconds() -> i64 {
+    deadline_delta(now_local_seconds())
+}
+
+/// Pure helper so the 15:00 cutoff can be unit-tested without waiting for the
+/// wall clock. `secs` is already local (UTC offset applied).
+fn deadline_delta(secs: i64) -> i64 {
+    secs.div_euclid(86_400) * 86_400 + 15 * 3_600 - secs
+}
+
+fn countdown_text() -> String {
+    let s = draw_countdown_seconds().max(0);
+    format!("{:02}:{:02}:{:02}", s / 3_600, (s % 3_600) / 60, s % 60)
+}
+
+/// `--draft 12*3,33*3,5464*1` seeds the order canvas for screenshot checks.
+/// Desktop-only convenience: Android has no such argument.
+fn draft_argument() -> Vec<Ticket> {
+    let args: Vec<String> = std::env::args().collect();
+    let Some(spec) = args
+        .windows(2)
+        .find(|pair| pair[0] == "--draft")
+        .map(|pair| pair[1].clone())
+    else {
+        return Vec::new();
+    };
+    spec.split(',')
+        .filter_map(|part| {
+            let mut fields = part.split('*').filter(|s| !s.is_empty());
+            let number = fields.next()?.trim();
+            let quantity: u32 = fields.next().unwrap_or("1").trim().parse().ok()?;
+            if number.is_empty()
+                || !number.chars().all(|c| c.is_ascii_digit())
+                || !(number.len() == 2 || number.len() == 4)
+                || quantity == 0
+            {
+                return None;
+            }
+            Some(Ticket {
+                kind: if number.len() == 2 {
+                    TicketKind::TwoDigit
+                } else {
+                    TicketKind::FourDigit
+                },
+                number: number.to_owned(),
+                quantity,
+            })
+        })
+        .collect()
+}
+
+/// Spanish weekday name for the current local date (1970-01-01 was a Thursday).
+fn spanish_weekday() -> &'static str {
+    const DAYS: [&str; 7] = [
+        "domingo",
+        "lunes",
+        "martes",
+        "miércoles",
+        "jueves",
+        "viernes",
+        "sábado",
+    ];
+    let days = now_local_seconds().div_euclid(86_400);
+    DAYS[(days + 4).rem_euclid(7) as usize]
+}
+
+/// `$ 0` for a whole amount, `$ 2.25` otherwise (matches the reference pad).
+fn entry_amount(value: f64) -> String {
+    let value = if value.abs() < 0.005 { 0.0 } else { value };
+    if (value - value.round()).abs() < 0.005 {
+        format!("$ {:.0}", value)
+    } else {
+        format!("$ {value:.2}")
+    }
+}
+
+fn ticket_value(ticket: &Ticket, rules: &Rules) -> f64 {
+    let unit = match ticket.kind {
+        TicketKind::TwoDigit => rules.price_two,
+        TicketKind::FourDigit => rules.price_four,
+    };
+    ticket.quantity as f64 * unit
+}
+
+fn paint_stopwatch(painter: &egui::Painter, c: Pos2, r: f32) {
+    painter.rect_filled(
+        Rect::from_center_size(Pos2::new(c.x, c.y - r - 2.0), Vec2::new(r * 0.7, 4.0)),
+        1.0,
+        Color32::BLACK,
+    );
+    painter.circle_filled(c, r, Color32::BLACK);
+    painter.line_segment(
+        [c, Pos2::new(c.x, c.y - r * 0.65)],
+        Stroke::new(2.0_f32, Color32::WHITE),
+    );
+    painter.line_segment(
+        [c, Pos2::new(c.x + r * 0.45, c.y + r * 0.1)],
+        Stroke::new(2.0_f32, Color32::WHITE),
+    );
+}
+
+fn paint_tt(painter: &egui::Painter, c: Pos2) {
+    painter.text(
+        Pos2::new(c.x - 8.0, c.y),
+        Align2::LEFT_CENTER,
+        "T",
+        FontId::proportional(24.0),
+        Color32::BLACK,
+    );
+    painter.text(
+        Pos2::new(c.x + 10.0, c.y + 6.0),
+        Align2::LEFT_CENTER,
+        "T",
+        FontId::proportional(14.0),
+        Color32::BLACK,
+    );
+}
+
+fn paint_qr(painter: &egui::Painter, c: Pos2) {
+    let s = 10.0;
+    let st = Stroke::new(2.2_f32, Color32::BLACK);
+    for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        let corner = Pos2::new(c.x + sx * s, c.y + sy * s);
+        painter.line_segment([corner, Pos2::new(corner.x - sx * 7.0, corner.y)], st);
+        painter.line_segment([corner, Pos2::new(corner.x, corner.y - sy * 7.0)], st);
+    }
+    painter.rect_filled(Rect::from_center_size(c, Vec2::splat(5.0)), 0.0, Color32::BLACK);
+}
+
+/// Faint LNB-style lottery mark in the middle of the ticket canvas.
+fn paint_lnb_watermark(painter: &egui::Painter, c: Pos2) {
+    let box_r = Rect::from_center_size(c, Vec2::splat(132.0));
+    painter.rect_filled(box_r, 0.0, Color32::from_rgb(230, 230, 230));
+    painter.circle_stroke(
+        Pos2::new(c.x - 22.0, c.y + 6.0),
+        42.0,
+        Stroke::new(14.0_f32, Color32::from_rgb(205, 208, 222)),
+    );
+    painter.circle_stroke(
+        Pos2::new(c.x + 4.0, c.y + 6.0),
+        34.0,
+        Stroke::new(13.0_f32, Color32::from_rgb(236, 208, 208)),
+    );
+    painter.circle_filled(
+        Pos2::new(c.x + 30.0, c.y - 4.0),
+        33.0,
+        Color32::from_rgb(220, 220, 220),
+    );
+    painter.text(
+        Pos2::new(c.x + 30.0, c.y - 8.0),
+        Align2::CENTER_CENTER,
+        "LNB",
+        FontId::proportional(21.0),
+        Color32::from_rgb(160, 170, 200),
+    );
+    painter.text(
+        Pos2::new(c.x + 30.0, c.y + 20.0),
+        Align2::CENTER_CENTER,
+        "1919",
+        FontId::proportional(9.0),
+        Color32::from_rgb(180, 180, 180),
+    );
+    painter.text(
+        Pos2::new(c.x - 52.0, c.y + 36.0),
+        Align2::LEFT_CENTER,
+        "PANAMA",
+        FontId::proportional(9.0),
+        Color32::WHITE,
+    );
+}
+
+fn paint_cross(painter: &egui::Painter, c: Pos2, r: f32, color: Color32) {
+    let st = Stroke::new(2.0_f32, color);
+    painter.line_segment(
+        [Pos2::new(c.x - r, c.y - r), Pos2::new(c.x + r, c.y + r)],
+        st,
+    );
+    painter.line_segment(
+        [Pos2::new(c.x + r, c.y - r), Pos2::new(c.x - r, c.y + r)],
+        st,
+    );
+}
+
+fn paint_clipboard(painter: &egui::Painter, c: Pos2) {
+    let body = Rect::from_center_size(Pos2::new(c.x, c.y + 2.0), Vec2::new(16.0, 20.0));
+    painter.rect(
+        body,
+        2.0,
+        Color32::TRANSPARENT,
+        Stroke::new(1.8_f32, Color32::WHITE),
+        egui::StrokeKind::Inside,
+    );
+    painter.rect_filled(
+        Rect::from_center_size(Pos2::new(c.x, c.y - 9.0), Vec2::new(7.0, 4.0)),
+        1.0,
+        Color32::WHITE,
+    );
+}
+
+fn paint_outline_button(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: f32,
+    stroke: Stroke,
+    label: &str,
+    size: f32,
+    color: Color32,
+) {
+    painter.rect(
+        rect,
+        radius,
+        Color32::WHITE,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(size),
+        color,
+    );
+    #[test]
+    fn draw_cutoff_is_15_00_local() {
+        assert_eq!(deadline_delta(0), 15 * 3_600, "midnight -> 15 hours left");
+        assert_eq!(deadline_delta(8 * 3_600 + 50 * 60 + 19), 6 * 3_600 + 9 * 60 + 41);
+        assert_eq!(deadline_delta(15 * 3_600 - 1), 1);
+        assert_eq!(deadline_delta(15 * 3_600), 0);
+        assert_eq!(deadline_delta(15 * 3_600 + 1), -1, "after the draw it is closed");
+    }
+
 }
