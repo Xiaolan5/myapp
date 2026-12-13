@@ -1213,24 +1213,36 @@ impl App {
         let width = (screen.width() * 0.68).min(320.0);
         let offset = -width * (1.0 - anim);
 
-        egui::Area::new(egui::Id::new("drawer_scrim"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(screen.min)
-            .show(ctx, |ui| {
-                let rect = Rect::from_min_size(screen.min, screen.size());
-                let response = ui.allocate_rect(rect, Sense::click());
-                ui.painter().rect_filled(
-                    rect,
-                    0.0,
-                    Color32::from_black_alpha((132.0 * anim) as u8),
-                );
-                if response.clicked() {
-                    self.drawer_open = false;
-                }
-            });
+        // Only dim the strip that is NOT covered by the panel. A full-screen
+        // scrim shares `Order::Foreground` with the panel, and egui resolves
+        // same-order areas using last frame's order map - on some frames the
+        // scrim ended up above the panel and dimmed the drawer itself.
+        let scrim_min = Pos2::new(
+            (screen.min.x + offset + width).max(screen.min.x),
+            screen.min.y,
+        );
+        if scrim_min.x < screen.max.x {
+            let scrim_rect = Rect::from_min_max(scrim_min, screen.max);
+            egui::Area::new(egui::Id::new("drawer_scrim"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(scrim_min)
+                .show(ctx, |ui| {
+                    let response = ui.allocate_rect(scrim_rect, Sense::click());
+                    ui.painter().rect_filled(
+                        scrim_rect,
+                        0.0,
+                        Color32::from_black_alpha((132.0 * anim) as u8),
+                    );
+                    if response.clicked() {
+                        self.drawer_open = false;
+                    }
+                });
+        }
 
+        // A higher order guarantees the panel is painted (and hit-tested)
+        // above the scrim, no matter how the same-order areas were arranged.
         egui::Area::new(egui::Id::new("drawer_panel"))
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Tooltip)
             .fixed_pos(Pos2::new(screen.min.x + offset, screen.min.y))
             .show(ctx, |ui| {
                 self.drawer_body(ui, width, screen.height(), false, true);
