@@ -11,23 +11,48 @@ use eframe::egui::{
 };
 use rusqlite::{params, Connection};
 
-const NAV: Color32 = Color32::from_rgb(12, 43, 53);
-const NAV_ACTIVE: Color32 = Color32::from_rgb(25, 66, 77);
-const NAV_TEXT: Color32 = Color32::from_rgb(218, 229, 230);
-const NAV_MUTED: Color32 = Color32::from_rgb(151, 177, 182);
-const BG: Color32 = Color32::from_rgb(245, 242, 234);
-const SURFACE: Color32 = Color32::from_rgb(255, 255, 252);
-const INK: Color32 = Color32::from_rgb(21, 39, 47);
-const MUTED: Color32 = Color32::from_rgb(105, 122, 128);
-const BORDER: Color32 = Color32::from_rgb(224, 223, 215);
-const TEAL: Color32 = Color32::from_rgb(29, 121, 105);
-const TEAL_SOFT: Color32 = Color32::from_rgb(226, 242, 237);
-const GOLD: Color32 = Color32::from_rgb(211, 151, 54);
-const GOLD_SOFT: Color32 = Color32::from_rgb(249, 237, 213);
-const CORAL: Color32 = Color32::from_rgb(190, 82, 64);
-const CORAL_SOFT: Color32 = Color32::from_rgb(249, 229, 224);
-const BLUE: Color32 = Color32::from_rgb(61, 111, 145);
-const BLUE_SOFT: Color32 = Color32::from_rgb(228, 237, 244);
+// Palette lifted from the reference screenshots: a warm near-white page, pure
+// white chrome, flat grey tables with a wide sand-yellow band as the section
+// header, and only four accent fills (green = gain, salmon = loss block, light
+// blue = seller card, blue/red = number chips).
+const NAV: Color32 = Color32::WHITE;
+const NAV_ACTIVE: Color32 = Color32::from_rgb(253, 246, 168);
+const NAV_TEXT: Color32 = Color32::from_rgb(26, 26, 26);
+const NAV_MUTED: Color32 = Color32::from_rgb(120, 120, 120);
+const BG: Color32 = Color32::from_rgb(254, 250, 249);
+const SURFACE: Color32 = Color32::WHITE;
+const INK: Color32 = Color32::from_rgb(20, 20, 20);
+const MUTED: Color32 = Color32::from_rgb(110, 110, 110);
+const BORDER: Color32 = Color32::from_rgb(216, 214, 211);
+const TEAL: Color32 = Color32::from_rgb(47, 123, 196);
+const TEAL_SOFT: Color32 = Color32::from_rgb(232, 240, 250);
+const GOLD: Color32 = Color32::from_rgb(214, 164, 46);
+const GOLD_SOFT: Color32 = Color32::from_rgb(253, 246, 168);
+const CORAL: Color32 = Color32::from_rgb(194, 63, 55);
+const CORAL_SOFT: Color32 = Color32::from_rgb(251, 234, 232);
+const BLUE: Color32 = Color32::from_rgb(56, 116, 204);
+const BLUE_SOFT: Color32 = Color32::from_rgb(230, 238, 250);
+
+/// Flat table container of the summary page.
+const CARD_GREY: Color32 = Color32::from_rgb(238, 238, 238);
+/// Hairline between table cells.
+const TBL_LINE: Color32 = Color32::from_rgb(197, 197, 197);
+/// Section band above every mini table.
+const BAR_SAND: Color32 = Color32::from_rgb(250, 225, 184);
+/// Positive result cell.
+const CELL_GREEN: Color32 = Color32::from_rgb(175, 214, 170);
+/// The block that carries the period P/L.
+const CELL_SALMON: Color32 = Color32::from_rgb(227, 157, 155);
+/// Seller card under the tables.
+const CARD_BLUE: Color32 = Color32::from_rgb(200, 221, 238);
+const CHIP_BLUE: Color32 = Color32::from_rgb(56, 116, 204);
+const CHIP_RED: Color32 = Color32::from_rgb(194, 63, 55);
+/// Quantity suffix inside a number chip.
+const CHIP_QTY: Color32 = Color32::from_rgb(255, 216, 77);
+/// Red figure: log-out link, drawn number, the "null" placeholder.
+const RED_FIG: Color32 = Color32::from_rgb(226, 80, 74);
+/// Blue inline link ("点击查看中奖信息").
+const LINK_BLUE: Color32 = Color32::from_rgb(47, 123, 196);
 
 /// Directory that holds writable app data. On desktop this stays empty and the
 /// db lives next to the executable; on Android it is the app's internal dir.
@@ -462,6 +487,15 @@ fn page_argument() -> Page {
     }
 }
 
+/// `--scroll <px>` keeps the content area pinned at an offset, so a page taller
+/// than the screen can be verified with several screenshots.
+fn scroll_argument() -> Option<f32> {
+    let args: Vec<String> = std::env::args().collect();
+    args.windows(2)
+        .find(|pair| pair[0] == "--scroll")
+        .and_then(|pair| pair[1].trim().parse().ok())
+}
+
 fn autologin_argument() -> bool {
     std::env::args().any(|arg| arg == "--autologin")
 }
@@ -481,11 +515,11 @@ impl Page {
     fn title(self) -> &'static str {
         match self {
             Self::Summary => "汇总",
-            Self::NewOrder => "新增落单",
+            Self::NewOrder => "落单",
             Self::Orders => "落单记录",
-            Self::Redeem => "兑奖中心",
+            Self::Redeem => "兑奖",
             Self::Winners => "中奖号码",
-            Self::People => "用户与门店",
+            Self::People => "个人销售",
             Self::Settings => "规则设置",
         }
     }
@@ -502,16 +536,17 @@ impl Page {
         }
     }
 
-    fn index(self) -> &'static str {
-        match self {
-            Self::Summary => "01",
-            Self::NewOrder => "02",
-            Self::Orders => "03",
-            Self::Redeem => "04",
-            Self::Winners => "05",
-            Self::People => "06",
-            Self::Settings => "07",
-        }
+    /// Menu order inside the corner drawer, mirroring the reference screenshot.
+    fn menu() -> [Page; 7] {
+        [
+            Self::Summary,
+            Self::NewOrder,
+            Self::Orders,
+            Self::Redeem,
+            Self::Winners,
+            Self::People,
+            Self::Settings,
+        ]
     }
 }
 
@@ -675,6 +710,12 @@ struct App {
     current_store: String,
     summary_date: String,
     summary_store: String,
+    /// Seller picked in the second filter of the summary page.
+    summary_seller: String,
+    /// Number chips: sort by number (the reference default) or by volume.
+    summary_sort_by_number: bool,
+    /// Corner drawer (phone width only). The wide layout keeps the fixed rail.
+    drawer_open: bool,
     auth_username: String,
     auth_password: String,
     auth_error: Option<String>,
@@ -698,6 +739,9 @@ struct App {
     pending_focus_reset: bool,
     /// Inertia for the main scroll area (touch fling).
     fling: Fling,
+    /// `--scroll <px>`: pins the scroll offset so a tall page can be captured
+    /// in several screenshots. Only set by the dev screenshot path.
+    initial_scroll: Option<f32>,
 }
 
 /// Touch inertia bookkeeping for the scrollable content.
@@ -770,6 +814,9 @@ impl App {
             },
             summary_date,
             summary_store: "所有店铺".to_owned(),
+            summary_seller: "全部销售员".to_owned(),
+            summary_sort_by_number: true,
+            drawer_open: std::env::args().any(|arg| arg == "--drawer"),
             auth_username: String::new(),
             auth_password: String::new(),
             auth_error: None,
@@ -784,6 +831,7 @@ impl App {
             focus_epoch: 0,
             pending_focus_reset: false,
             fling: Fling::default(),
+            initial_scroll: scroll_argument(),
         }
     }
 
@@ -939,6 +987,7 @@ impl App {
         self.page = page;
         self.selected_order = None;
         self.toast = None;
+        self.drawer_open = false;
         // Batch ticks are tied to a visible list, so they must not survive a page
         // change — stale indices could delete the wrong rows.
         self.batch_mode = false;
@@ -1092,7 +1141,7 @@ impl App {
                         .fill(if ready {
                             TEAL
                         } else {
-                            Color32::from_rgb(150, 178, 172)
+                            Color32::from_rgb(176, 186, 199)
                         })
                         .corner_radius(9.0);
                         let pressed = ui
@@ -1143,442 +1192,605 @@ impl App {
         self.page = Page::Summary;
     }
 
+    /// Wide-screen rail: the same panel as the phone drawer, minus the slide.
     fn sidebar(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(18.0);
-        ui.horizontal(|ui| {
-            let (rect, _) = ui.allocate_exact_size(Vec2::splat(42.0), Sense::hover());
-            ui.painter().circle_filled(rect.center(), 21.0, GOLD);
-            ui.painter().text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                "三",
-                FontId::proportional(22.0),
-                NAV,
-            );
-            ui.add_space(2.0);
-            ui.vertical(|ui| {
-                ui.label(
-                    RichText::new("三标捞多D")
-                        .size(17.0)
-                        .strong()
-                        .color(Color32::WHITE),
-                );
-                ui.label(RichText::new("简洁经营台").size(11.5).color(NAV_MUTED));
-            });
-        });
-
-        ui.add_space(28.0);
-        ui.label(RichText::new("工作台").size(11.0).color(NAV_MUTED));
-        ui.add_space(7.0);
-        self.nav_item(ui, Page::Summary, "⌂");
-        self.nav_item(ui, Page::NewOrder, "+");
-        self.nav_item(ui, Page::Orders, "≡");
-        self.nav_item(ui, Page::Redeem, "√");
-        self.nav_item(ui, Page::Winners, "★");
-
-        ui.add_space(18.0);
-        ui.label(RichText::new("管理").size(11.0).color(NAV_MUTED));
-        ui.add_space(7.0);
-        self.nav_item(ui, Page::People, "◎");
-        self.nav_item(ui, Page::Settings, "⚙");
-
-        let current_user = self
-            .current_user
-            .clone()
-            .unwrap_or_else(|| "未登录".to_owned());
-        let current_store = self.current_store.clone();
-        let current_initial = current_user.chars().next().unwrap_or('?');
-        let current_role = if current_user == "admin" {
-            "管理员"
-        } else {
-            "门店用户"
-        };
-        ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-            Frame::new()
-                .fill(Color32::from_rgb(18, 54, 64))
-                .corner_radius(8.0)
-                .inner_margin(Margin::same(12))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
-                        ui.painter().circle_filled(
-                            rect.center(),
-                            17.0,
-                            Color32::from_rgb(70, 117, 128),
-                        );
-                        ui.painter().text(
-                            rect.center(),
-                            Align2::CENTER_CENTER,
-                            current_initial,
-                            FontId::proportional(14.0),
-                            Color32::WHITE,
-                        );
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new(&current_user)
-                                    .size(13.0)
-                                    .color(Color32::WHITE),
-                            );
-                            ui.label(
-                                RichText::new(format!("{current_store} · {current_role}"))
-                                    .size(10.5)
-                                    .color(NAV_MUTED),
-                            );
-                        });
-                    });
-                });
-            ui.add_space(4.0);
-            if ui
-                .add(
-                    egui::Button::new(RichText::new("退出登录").size(10.5).color(NAV_MUTED))
-                        .frame(false),
-                )
-                .clicked()
-            {
-                self.logout();
-            }
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new("内存数据 · 本会话有效")
-                    .size(10.5)
-                    .color(NAV_MUTED),
-            );
-            ui.add_space(8.0);
-        });
+        let width = ui.available_width();
+        let height = ui.available_height();
+        self.drawer_body(ui, width, height, true, false);
     }
 
-    fn nav_item(&mut self, ui: &mut egui::Ui, page: Page, symbol: &str) {
-        let selected = self.page == page;
-        let height = 42.0;
-        let (rect, response) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
-        let painter = ui.painter();
-        if selected {
-            painter.rect_filled(rect, 7.0, NAV_ACTIVE);
-            painter.rect_filled(
-                Rect::from_min_size(
-                    Pos2::new(rect.min.x, rect.min.y + 8.0),
-                    Vec2::new(3.0, rect.height() - 16.0),
-                ),
-                2.0,
-                GOLD,
-            );
-        } else if response.hovered() {
-            painter.rect_filled(rect, 7.0, Color32::from_rgb(18, 54, 64));
+    /// Phone drawer: scrim plus a sliding panel anchored to the left edge.
+    ///
+    /// The drawer is painted into the foreground layer so it covers the top bar
+    /// exactly like the reference screenshot, and the scrim swallows taps that
+    /// would otherwise reach the page underneath.
+    fn drawer_overlay(&mut self, ctx: &egui::Context) {
+        let screen = ctx.screen_rect();
+        let anim = ctx.animate_bool_with_time(egui::Id::new("drawer_slide"), self.drawer_open, 0.15);
+        if anim <= 0.002 {
+            return;
         }
-        painter.text(
-            Pos2::new(rect.min.x + 18.0, rect.center().y),
-            Align2::CENTER_CENTER,
-            symbol,
-            FontId::proportional(15.0),
-            if selected { GOLD } else { NAV_MUTED },
-        );
-        painter.text(
-            Pos2::new(rect.min.x + 38.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            page.title(),
-            FontId::proportional(14.0),
-            if selected { Color32::WHITE } else { NAV_TEXT },
-        );
-        painter.text(
-            Pos2::new(rect.max.x - 16.0, rect.center().y),
-            Align2::RIGHT_CENTER,
-            page.index(),
-            FontId::monospace(9.5),
-            if selected {
-                Color32::from_rgb(210, 179, 119)
-            } else {
-                Color32::from_rgb(96, 127, 134)
-            },
-        );
-        if response.clicked() {
-            self.set_page(page);
-        }
-    }
+        let width = (screen.width() * 0.68).min(320.0);
+        let offset = -width * (1.0 - anim);
 
-    fn mobile_nav(&mut self, ui: &mut egui::Ui) {
-        let pages = [
-            (Page::Summary, "⌂", "总览"),
-            (Page::NewOrder, "+", "落单"),
-            (Page::Orders, "≡", "记录"),
-            (Page::Redeem, "√", "兑奖"),
-            (Page::Winners, "★", "开奖"),
-            (Page::People, "◎", "用户"),
-            (Page::Settings, "⚙", "设置"),
-        ];
-        ui.columns(7, |columns| {
-            for (column, (page, symbol, label)) in columns.iter_mut().zip(pages) {
-                let selected = self.page == page;
-                let (rect, response) = column
-                    .allocate_exact_size(Vec2::new(column.available_width(), 52.0), Sense::click());
-                let painter = column.painter();
-                if selected {
-                    painter.rect_filled(rect, 7.0, NAV_ACTIVE);
-                } else if response.hovered() {
-                    painter.rect_filled(rect, 7.0, Color32::from_rgb(18, 54, 64));
-                }
-                painter.text(
-                    Pos2::new(rect.center().x, rect.top() + 15.0),
-                    Align2::CENTER_CENTER,
-                    symbol,
-                    FontId::proportional(17.0),
-                    if selected { GOLD } else { NAV_MUTED },
-                );
-                painter.text(
-                    Pos2::new(rect.center().x, rect.bottom() - 14.0),
-                    Align2::CENTER_CENTER,
-                    label,
-                    FontId::proportional(10.5),
-                    if selected { Color32::WHITE } else { NAV_TEXT },
+        egui::Area::new(egui::Id::new("drawer_scrim"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let rect = Rect::from_min_size(screen.min, screen.size());
+                let response = ui.allocate_rect(rect, Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    0.0,
+                    Color32::from_black_alpha((132.0 * anim) as u8),
                 );
                 if response.clicked() {
-                    self.set_page(page);
+                    self.drawer_open = false;
                 }
+            });
+
+        egui::Area::new(egui::Id::new("drawer_panel"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::new(screen.min.x + offset, screen.min.y))
+            .show(ctx, |ui| {
+                self.drawer_body(ui, width, screen.height(), false, true);
+            });
+    }
+
+    /// Account header + page list. Shared by the phone drawer and the wide rail
+    /// so both layouts speak the same visual language.
+    fn drawer_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        width: f32,
+        height: f32,
+        rail: bool,
+        chrome: bool,
+    ) {
+        let (whole, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+        let painter = ui.painter().clone();
+        if chrome {
+            painter.rect_filled(whole, 0.0, NAV);
+            // Soft shadow so the panel reads as a layer above the page.
+            for step in 0..7 {
+                let alpha = (30 - step * 4).max(0) as u8;
+                painter.line_segment(
+                    [
+                        Pos2::new(whole.right() + step as f32, whole.top()),
+                        Pos2::new(whole.right() + step as f32, whole.bottom()),
+                    ],
+                    Stroke::new(1.0_f32, Color32::from_black_alpha(alpha)),
+                );
             }
-        });
+        }
+        let pad = if rail { 14.0 } else { 26.0 };
+        let mut y = whole.top() + if rail { 20.0 } else { 30.0 };
+
+        let avatar = Rect::from_min_size(
+            Pos2::new(whole.left() + pad, y),
+            Vec2::splat(if rail { 46.0 } else { 70.0 }),
+        );
+        paint_money_tree(&painter, avatar);
+        let text_x = avatar.right() + if rail { 12.0 } else { 16.0 };
+        painter.text(
+            Pos2::new(text_x, avatar.top() + if rail { 12.0 } else { 18.0 }),
+            Align2::LEFT_CENTER,
+            self.nav_name(),
+            FontId::proportional(if rail { 16.0 } else { 18.5 }),
+            INK,
+        );
+        let role_y = avatar.top() + if rail { 32.0 } else { 48.0 };
+        painter.text(
+            Pos2::new(text_x, role_y),
+            Align2::LEFT_CENTER,
+            self.nav_role(),
+            FontId::proportional(if rail { 12.0 } else { 13.5 }),
+            MUTED,
+        );
+        let rule_y = role_y + if rail { 14.0 } else { 18.0 };
+        painter.line_segment(
+            [
+                Pos2::new(text_x, rule_y),
+                Pos2::new((text_x + if rail { 72.0 } else { 118.0 }).min(whole.right() - pad), rule_y),
+            ],
+            Stroke::new(1.0_f32, Color32::from_rgb(148, 148, 148)),
+        );
+
+        y = rule_y.max(avatar.bottom()) + if rail { 16.0 } else { 28.0 };
+        painter.line_segment(
+            [
+                Pos2::new(whole.left(), y),
+                Pos2::new(whole.right(), y),
+            ],
+            Stroke::new(1.0_f32, Color32::from_rgb(228, 226, 224)),
+        );
+        y += 6.0;
+
+        let item_h = if rail { 42.0 } else { 46.0 };
+        for page in Page::menu() {
+            let row = Rect::from_min_size(Pos2::new(whole.left(), y), Vec2::new(width, item_h));
+            let response = ui.interact(row, ui.id().with(("menu", page.title())), Sense::click());
+            if self.page == page {
+                painter.rect_filled(row, 0.0, NAV_ACTIVE);
+            } else if response.hovered() {
+                painter.rect_filled(row, 0.0, Color32::from_rgb(247, 246, 244));
+            }
+            painter.text(
+                Pos2::new(row.left() + pad, row.center().y),
+                Align2::LEFT_CENTER,
+                page.title(),
+                FontId::proportional(16.0),
+                INK,
+            );
+            if response.clicked() {
+                self.set_page(page);
+            }
+            y += item_h;
+        }
+
+        let logout = Rect::from_min_size(
+            Pos2::new(whole.left(), whole.bottom() - 50.0),
+            Vec2::new(width, 44.0),
+        );
+        let response = ui.interact(logout, ui.id().with("logout"), Sense::click());
+        painter.text(
+            Pos2::new(logout.left() + pad, logout.center().y),
+            Align2::LEFT_CENTER,
+            "退出登录",
+            FontId::proportional(15.0),
+            RED_FIG,
+        );
+        if response.clicked() {
+            self.logout();
+        }
+    }
+
+    fn nav_name(&self) -> String {
+        self.current_user
+            .clone()
+            .unwrap_or_else(|| "未登录".to_owned())
+    }
+
+    fn nav_role(&self) -> String {
+        if self.nav_name() == "admin" {
+            "管理员".to_owned()
+        } else {
+            "销售员".to_owned()
+        }
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
-        let compact = ui.available_width() < 560.0;
-        let title = self.page.title();
-        let subtitle = self.page.subtitle();
-        let event_name = self.rules.event_name.clone();
-        if compact {
-            ui.vertical(|ui| {
+        let mobile = ui.available_width() < 620.0;
+        Frame::new()
+            .fill(SURFACE)
+            .inner_margin(Margin {
+                left: 0,
+                right: 0,
+                top: 4,
+                bottom: 8,
+            })
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(title).size(21.0).strong().color(INK));
+                    if mobile {
+                        if menu_button(ui).clicked() {
+                            self.drawer_open = true;
+                        }
+                        ui.add_space(12.0);
+                    }
+                    ui.label(
+                        RichText::new(self.page.title())
+                            .size(if mobile { 19.0 } else { 22.0 })
+                            .strong()
+                            .color(INK),
+                    );
+                    if !mobile {
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new(self.page.subtitle()).size(11.5).color(MUTED),
+                        );
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("+ 落单")
-                                        .size(12.0)
-                                        .strong()
-                                        .color(Color32::WHITE),
+                                    RichText::new("退出登录").size(12.5).color(RED_FIG),
                                 )
-                                .fill(TEAL)
-                                .corner_radius(7.0)
-                                .min_size(Vec2::new(74.0, 32.0)),
-                            )
-                            .clicked()
-                        {
-                            self.set_page(Page::NewOrder);
-                        }
-                    });
-                });
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(subtitle).size(11.5).color(MUTED));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if self.page == Page::Summary && bluetooth_icon_button(ui).clicked() {
-                            self.bluetooth_window = true;
-                        }
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("退出").size(10.5).color(MUTED))
-                                    .frame(false),
+                                .frame(false),
                             )
                             .clicked()
                         {
                             self.logout();
                         }
-                        ui.label(
-                            RichText::new(format!("{event_name} · 今日"))
-                                .size(10.5)
-                                .color(MUTED),
-                        );
+                        ui.add_space(10.0);
+                        if bluetooth_icon_button(ui).clicked() {
+                            self.bluetooth_window = true;
+                        }
                     });
                 });
             });
-        } else {
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(title).size(23.0).strong().color(INK));
-                    ui.label(RichText::new(subtitle).size(12.5).color(MUTED));
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if self.page == Page::Summary && bluetooth_icon_button(ui).clicked() {
-                        self.bluetooth_window = true;
-                    }
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("退出").size(10.5).color(MUTED))
-                                .frame(false),
-                        )
-                        .clicked()
-                    {
-                        self.logout();
-                    }
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("+ 新增落单")
-                                    .size(13.0)
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(TEAL)
-                            .corner_radius(8.0)
-                            .min_size(Vec2::new(112.0, 36.0)),
-                        )
-                        .clicked()
-                    {
-                        self.set_page(Page::NewOrder);
-                    }
-                    Frame::new()
-                        .fill(SURFACE)
-                        .stroke(Stroke::new(1.0_f32, BORDER))
-                        .corner_radius(18.0)
-                        .inner_margin(Margin::symmetric(12, 7))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(format!("{event_name} · 今日"))
-                                    .size(11.5)
-                                    .color(MUTED),
-                            );
-                        });
-                });
-            });
-        }
-        ui.add_space(12.0);
+        ui.add_space(if mobile { 8.0 } else { 14.0 });
     }
 
     fn summary_page(&mut self, ui: &mut egui::Ui) {
-        let dates = self.available_dates();
-        if self.summary_date.is_empty() {
-            if let Some(latest) = dates.last() {
-                self.summary_date = latest.clone();
-            }
-        }
+        self.summary_filters(ui);
+        ui.add_space(10.0);
 
-        Frame::new()
-            .fill(SURFACE)
-            .stroke(Stroke::new(1.0_f32, BORDER))
-            .corner_radius(8.0)
-            .inner_margin(Margin::symmetric(12, 10))
-            .show(ui, |ui| {
-                // One row on a wide screen; on a phone the period label gets its
-                // own line — a right-to-left child inside a wrapped row would be
-                // positioned on the *first* line and collide with the combos.
-                let period = format!("期数 {}", self.rules.event_name);
-                let roomy = ui.available_width() >= 430.0;
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("日期").size(11.0).strong().color(MUTED));
-                    egui::ComboBox::from_id_salt("summary_date")
-                        .selected_text(&self.summary_date)
-                        .show_ui(ui, |ui| {
-                            for date in dates.iter().rev() {
-                                ui.selectable_value(&mut self.summary_date, date.clone(), date);
-                            }
-                        });
-                    ui.add_space(10.0);
-                    ui.label(RichText::new("店铺").size(11.0).strong().color(MUTED));
-                    egui::ComboBox::from_id_salt("summary_store")
-                        .selected_text(&self.summary_store)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut self.summary_store,
-                                "所有店铺".to_owned(),
-                                "所有店铺",
-                            );
-                            for store in &self.stores {
-                                ui.selectable_value(
-                                    &mut self.summary_store,
-                                    store.name.clone(),
-                                    &store.name,
-                                );
-                            }
-                        });
-                    if roomy {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(&period).size(11.5).strong().color(INK),
-                            );
-                        });
-                    }
-                });
-                if !roomy {
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(&period).size(11.5).strong().color(INK),
-                            );
-                        });
-                    });
-                }
-            });
-        ui.add_space(12.0);
-
-        let selected_orders = self
+        let picked = self
             .summary_orders()
             .into_iter()
             .cloned()
             .collect::<Vec<_>>();
-        let orders: Vec<&Order> = selected_orders.iter().collect();
-        let sales: f64 = orders.iter().map(|order| order.total).sum();
-        let commission: f64 = orders.iter().map(|order| order.commission).sum();
-        let income = sales - commission;
-        let winnings: f64 = orders.iter().map(|order| self.order_winnings(order)).sum();
+        let orders: Vec<&Order> = picked.iter().collect();
+        let rate = self.summary_rate();
+
+        let mut two_qty = 0_u32;
+        let mut two_sales = 0.0_f64;
+        let mut four_qty = 0_u32;
+        let mut four_sales = 0.0_f64;
+        let mut winnings = 0.0_f64;
+        for order in &orders {
+            for ticket in &order.tickets {
+                let quantity = ticket.quantity as f64;
+                match ticket.kind {
+                    TicketKind::TwoDigit => {
+                        two_qty += ticket.quantity;
+                        two_sales += quantity * self.rules.price_two;
+                    }
+                    TicketKind::FourDigit => {
+                        four_qty += ticket.quantity;
+                        four_sales += quantity * self.rules.price_four;
+                    }
+                }
+                winnings += self.ticket_winnings(ticket);
+            }
+        }
+        let two_commission = two_sales * rate;
+        let four_commission = four_sales * rate;
+        let turnover = two_sales + four_sales;
+        let commission = two_commission + four_commission;
+        let income = turnover - commission;
+        let profit = income - winnings;
         let redeemed: f64 = orders
             .iter()
             .filter(|order| order.redeemed)
             .map(|order| self.order_winnings(order))
             .sum();
         let unredeemed = winnings - redeemed;
-        let profit = income - winnings;
 
         Frame::new()
-            .fill(SURFACE)
-            .stroke(Stroke::new(1.0_f32, BORDER))
-            .corner_radius(8.0)
+            .fill(CARD_GREY)
+            .corner_radius(14.0)
             .inner_margin(Margin::same(14))
             .show(ui, |ui| {
-                section_heading(
+                draw_table(
                     ui,
-                    "汇总",
-                    &format!("{} · {}", self.summary_date, self.summary_store),
+                    &[TRow::wide(vec![
+                        TCell::label("日期"),
+                        TCell::figure(self.summary_date.clone()),
+                        TCell::label("期数"),
+                        TCell::figure(period_number(&self.rules.event_name)),
+                    ])],
                 );
-                ui.add_space(8.0);
-                ui.columns(3, |columns| {
-                    summary_stat(&mut columns[0], "落单金额", &money(sales), TEAL);
-                    summary_stat(&mut columns[1], "佣金", &money(commission), GOLD);
-                    summary_stat(&mut columns[2], "兑奖前收入", &money(income), BLUE);
-                });
-                ui.add_space(8.0);
-                ui.columns(3, |columns| {
-                    summary_stat(&mut columns[0], "中奖金额合计", &money(winnings), CORAL);
-                    summary_stat(&mut columns[1], "已兑奖金额", &money(redeemed), TEAL);
-                    summary_stat(&mut columns[2], "未兑奖金额", &money(unredeemed), GOLD);
-                });
-                ui.add_space(8.0);
-                Frame::new()
-                    .fill(TEAL_SOFT)
-                    .corner_radius(7.0)
-                    .inner_margin(Margin::same(11))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("本期合计盈亏")
-                                    .size(11.0)
-                                    .strong()
-                                    .color(TEAL),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new(money(profit)).size(17.0).strong().color(INK),
-                                );
-                            });
-                        });
-                    });
-            });
-        ui.add_space(12.0);
+                ui.add_space(10.0);
 
-        if self.summary_winning_panel(ui, &orders) {
-            self.set_page(Page::Winners);
-        }
-        ui.add_space(12.0);
-        self.summary_table(ui, &orders);
+                // ── 两位数 ────────────────────────────────────────────────
+                let mut rows = Vec::new();
+                rows.push(TRow::band("两位数中奖情况", 4.0));
+                rows.push(TRow::head(&["落单节数", "落单金额", "佣金", "兑奖前收入"]));
+                rows.push(TRow::body(vec![
+                    TCell::plain(two_qty),
+                    TCell::figure(plain(two_sales)),
+                    TCell::figure(plain(two_commission)),
+                    TCell::figure(plain(two_sales - two_commission)),
+                ]));
+                rows.push(TRow::band("中奖情况", 4.0));
+                rows.push(TRow::head(&["等级", "号码", "节数", "金额"]));
+                let mut two_prize_total = 0.0_f64;
+                for (place, label) in ["一标", "二标", "三标"].iter().enumerate() {
+                    let drawn = match place {
+                        0 => &self.rules.drawn_first,
+                        1 => &self.rules.drawn_second,
+                        _ => &self.rules.drawn_third,
+                    };
+                    let number = if drawn.trim().is_empty() {
+                        "null".to_owned()
+                    } else {
+                        suffix(drawn, 2)
+                    };
+                    let mut quantity = 0_u32;
+                    let mut amount = 0.0_f64;
+                    for order in &orders {
+                        for ticket in &order.tickets {
+                            if ticket.kind != TicketKind::TwoDigit {
+                                continue;
+                            }
+                            if ticket.number.trim() == number {
+                                let prize = chance_place_prize(
+                                    &self.rules,
+                                    ticket.number.trim(),
+                                    ticket.quantity,
+                                    place,
+                                );
+                                if prize > 0.0 {
+                                    quantity += ticket.quantity;
+                                    amount += prize;
+                                }
+                            }
+                        }
+                    }
+                    two_prize_total += amount;
+                    rows.push(TRow::body(vec![
+                        TCell::plain_text(label.to_string()),
+                        TCell::figure(number).red(),
+                        TCell::plain(quantity),
+                        TCell::figure(num(amount)),
+                    ]));
+                }
+                rows.push(TRow::half("中奖金额合计", num(two_prize_total), None));
+                let two_profit = two_sales - two_commission - two_prize_total;
+                rows.push(TRow::half(
+                    "两位数盈亏",
+                    plain(two_profit),
+                    Some(if two_profit >= 0.0 { CELL_GREEN } else { CELL_SALMON }),
+                ));
+                draw_table(ui, &rows);
+                ui.add_space(10.0);
+
+                // ── 四位数 ────────────────────────────────────────────────
+                draw_table(
+                    ui,
+                    &[
+                        TRow::band("四位数中奖情况", 4.0),
+                        TRow::head(&["落单节数", "落单金额", "佣金", "兑奖前收入"]),
+                        TRow::body(vec![
+                            TCell::plain(four_qty),
+                            TCell::figure(plain(four_sales)),
+                            TCell::figure(plain(four_commission)),
+                            TCell::figure(plain(four_sales - four_commission)),
+                        ]),
+                    ],
+                );
+                ui.add_space(10.0);
+
+                let mut rows = Vec::new();
+                rows.push(TRow::band("中奖情况", 5.0));
+                rows.push(TRow::head(&["号码", "中4位", "中3位", "中2位", "中1位"]));
+                let mut four_prize_total = 0.0_f64;
+                for place in 0..3 {
+                    let drawn = match place {
+                        0 => self.rules.drawn_first.clone(),
+                        1 => self.rules.drawn_second.clone(),
+                        _ => self.rules.drawn_third.clone(),
+                    };
+                    let shown = if drawn.trim().is_empty() {
+                        "null".to_owned()
+                    } else {
+                        drawn.clone()
+                    };
+                    let mut cells = vec![TCell::figure(shown).red()];
+                    for level in 1..=4 {
+                        let mut quantity = 0_u32;
+                        let mut amount = 0.0_f64;
+                        for order in &orders {
+                            for ticket in &order.tickets {
+                                if ticket.kind != TicketKind::FourDigit {
+                                    continue;
+                                }
+                                if billete_level(&ticket.number, &drawn, place) == Some(level) {
+                                    quantity += ticket.quantity;
+                                    amount +=
+                                        self.billete_place_prize(&ticket.number, &drawn, place);
+                                }
+                            }
+                        }
+                        four_prize_total += amount;
+                        cells.push(TCell::figure(format!("{quantity}|{}", num(amount))));
+                    }
+                    rows.push(TRow::body(cells));
+                }
+                rows.push(TRow::half("中奖金额合计", num(four_prize_total), None));
+                let four_profit = four_sales - four_commission - four_prize_total;
+                rows.push(TRow::half(
+                    "四位数盈亏",
+                    plain(four_profit),
+                    Some(if four_profit >= 0.0 { CELL_GREEN } else { CELL_SALMON }),
+                ));
+                draw_table(ui, &rows);
+                ui.add_space(10.0);
+
+                // ── 本期合计 ──────────────────────────────────────────────
+                let tone = if profit >= 0.0 { CELL_GREEN } else { CELL_SALMON };
+                let rects = draw_table(
+                    ui,
+                    &[
+                        TRow::pair(
+                            TCell::label("本期合计盈亏").tint(CELL_SALMON),
+                            TCell::figure(money(profit)).tint(tone),
+                        ),
+                        TRow::pair(
+                            TCell::label("已兑奖金额").tint(CELL_SALMON),
+                            TCell::figure(money(redeemed)).tint(CELL_SALMON),
+                        ),
+                        TRow::pair(
+                            TCell::label("未兑奖金额").tint(CELL_SALMON),
+                            TCell::figure(money(unredeemed)).tint(CELL_SALMON),
+                        ),
+                        TRow::wide(vec![TCell::link("点击查看中奖信息").tint(CELL_SALMON)]),
+                    ],
+                );
+                if let Some(link) = rects.last() {
+                    if ui
+                        .interact(*link, ui.id().with("summary_winners"), Sense::click())
+                        .clicked()
+                    {
+                        self.set_page(Page::Winners);
+                    }
+                }
+                ui.add_space(10.0);
+
+                // ── 当前销售员 ────────────────────────────────────────────
+                draw_table(
+                    ui,
+                    &[
+                        TRow::pair_blue("日期:", self.summary_date.clone()),
+                        TRow::pair_blue("销售员:", self.summary_seller.clone()),
+                        TRow::new(
+                            vec![
+                                TCell::label("总销量").tint(CARD_BLUE),
+                                TCell::label(format!("佣金 {}%", (rate * 100.0).round() as i64))
+                                    .tint(CARD_BLUE),
+                                TCell::label("中奖金额合计").tint(CARD_BLUE),
+                                TCell::label("收入").tint(CARD_BLUE),
+                            ],
+                            40.0,
+                        ),
+                        TRow::new(
+                            vec![
+                                TCell::figure(plain(turnover)).tint(CARD_BLUE),
+                                TCell::figure(plain(commission)).tint(CARD_BLUE),
+                                TCell::figure(plain(winnings)).tint(CARD_BLUE),
+                                TCell::figure(plain(income)).tint(CARD_BLUE),
+                            ],
+                            40.0,
+                        ),
+                    ],
+                );
+                ui.add_space(14.0);
+
+                // ── 号码排序 / 打印 ───────────────────────────────────────
+                ui.horizontal(|ui| {
+                    let label = if self.summary_sort_by_number {
+                        "按号码排序›"
+                    } else {
+                        "按销量排序›"
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(label).size(12.5).color(LINK_BLUE),
+                            )
+                            .frame(false),
+                        )
+                        .clicked()
+                    {
+                        self.summary_sort_by_number = !self.summary_sort_by_number;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if printer_icon_button(ui).clicked() {
+                            self.bluetooth_window = true;
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+
+                let mut chips: Vec<(u8, String, u32, bool)> = Vec::new();
+                for order in &orders {
+                    for ticket in &order.tickets {
+                        let kind = match ticket.kind {
+                            TicketKind::TwoDigit => 0_u8,
+                            TicketKind::FourDigit => 1_u8,
+                        };
+                        let win = self.ticket_winnings(ticket) > 0.0;
+                        match chips
+                            .iter_mut()
+                            .find(|(k, n, _, _)| *k == kind && n == &ticket.number)
+                        {
+                            Some(slot) => {
+                                slot.2 += ticket.quantity;
+                                slot.3 |= win;
+                            }
+                            None => chips.push((kind, ticket.number.clone(), ticket.quantity, win)),
+                        }
+                    }
+                }
+                if self.summary_sort_by_number {
+                    chips.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                } else {
+                    chips.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
+                }
+                if chips.is_empty() {
+                    ui.label(
+                        RichText::new("当日没有落单号码")
+                            .size(12.0)
+                            .color(MUTED),
+                    );
+                } else {
+                    draw_chips(ui, &chips);
+                }
+            });
         ui.add_space(18.0);
+    }
+
+    /// Date / store / seller filters, laid out like the reference: one wide date
+    /// field with the round re-query button, then two half-width pickers.
+    fn summary_filters(&mut self, ui: &mut egui::Ui) {
+        let dates = self.available_dates();
+        if self.summary_date.is_empty() {
+            if let Some(latest) = dates.last() {
+                self.summary_date = latest.clone();
+            }
+        }
+        let mut date_options: Vec<String> = dates.iter().rev().cloned().collect();
+        date_options.retain(|date| !date.is_empty());
+
+        let mut stores = vec!["所有店铺".to_owned()];
+        stores.extend(self.stores.iter().map(|store| store.name.clone()));
+
+        let mut sellers = vec!["全部销售员".to_owned()];
+        sellers.extend(
+            self.sellers
+                .iter()
+                .filter(|seller| {
+                    self.summary_store == "所有店铺" || seller.store == self.summary_store
+                })
+                .map(|seller| seller.name.clone()),
+        );
+        if !sellers.iter().any(|name| name == &self.summary_seller) {
+            self.summary_seller = "全部销售员".to_owned();
+        }
+
+        let gap = 10.0;
+        // A full-width date field looks stretched on a wide window, so the filter
+        // block keeps a comfortable max width and stays left aligned.
+        let full = ui.available_width().min(560.0);
+        let button = 44.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            select_field(
+                ui,
+                "summary_date",
+                full - button - gap,
+                &mut self.summary_date,
+                &date_options,
+                false,
+            );
+            if round_query_button(ui).clicked() {
+                self.toast = Some("数据已刷新".to_owned());
+            }
+        });
+        ui.add_space(8.0);
+        let half = (full - gap) * 0.5;
+        let store_dim = self.summary_store == "所有店铺";
+        let seller_dim = self.summary_seller == "全部销售员";
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            select_field(
+                ui,
+                "summary_store",
+                half,
+                &mut self.summary_store,
+                &stores,
+                store_dim,
+            );
+            select_field(
+                ui,
+                "summary_seller",
+                half,
+                &mut self.summary_seller,
+                &sellers,
+                seller_dim,
+            );
+        });
     }
 
     fn available_dates(&self) -> Vec<String> {
@@ -1603,450 +1815,23 @@ impl App {
                         seller.name == order.seller && seller.store == self.summary_store
                     })
             })
+            .filter(|order| {
+                self.summary_seller == "全部销售员" || order.seller == self.summary_seller
+            })
             .collect()
     }
 
-    fn summary_winning_panel(&self, ui: &mut egui::Ui, orders: &[&Order]) -> bool {
-        let mut clicked = false;
-        self.winning_kind_table(ui, "两位数中奖情况", TicketKind::TwoDigit, orders);
-        ui.add_space(12.0);
-        self.chance_detail_table(ui, orders);
-        ui.add_space(12.0);
-        self.winning_kind_table(ui, "四位数中奖情况", TicketKind::FourDigit, orders);
-        ui.add_space(12.0);
-        self.four_digit_detail_table(ui, orders);
-        ui.horizontal(|ui| {
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new("点击查看中奖信息")
-                            .size(11.0)
-                            .strong()
-                            .color(TEAL),
-                    )
-                    .frame(false),
-                )
-                .clicked()
-            {
-                clicked = true;
-            }
-        });
-        clicked
-    }
-
-    fn winning_kind_table(
-        &self,
-        ui: &mut egui::Ui,
-        title: &str,
-        kind: TicketKind,
-        orders: &[&Order],
-    ) {
-        let drawn_numbers: Vec<String> = match kind {
-            TicketKind::TwoDigit => [
-                suffix(&self.rules.drawn_first, 2),
-                suffix(&self.rules.drawn_second, 2),
-                suffix(&self.rules.drawn_third, 2),
-            ]
-            .to_vec(),
-            TicketKind::FourDigit => [
-                self.rules.drawn_first.clone(),
-                self.rules.drawn_second.clone(),
-                self.rules.drawn_third.clone(),
-            ]
-            .to_vec(),
-        };
-
-        let unit_price = match kind {
-            TicketKind::TwoDigit => self.rules.price_two,
-            TicketKind::FourDigit => self.rules.price_four,
-        };
-        let mut quantity = 0_u32;
-        let mut sales = 0.0_f64;
-        let mut prize_total = 0.0_f64;
-        for order in orders {
-            for ticket in &order.tickets {
-                if ticket.kind != kind {
-                    continue;
-                }
-                quantity += ticket.quantity;
-                sales += ticket.quantity as f64 * unit_price;
-                prize_total += self.ticket_winnings(ticket);
-            }
+    /// Commission rate shown everywhere on the summary page: the picked seller's
+    /// own rate, or the global rule when the whole team is selected.
+    fn summary_rate(&self) -> f64 {
+        if self.summary_seller == "全部销售员" {
+            return self.rules.seller_commission;
         }
-        let commission = sales * self.rules.seller_commission;
-        let income = sales - commission;
-
-        Frame::new()
-            .fill(SURFACE)
-            .stroke(Stroke::new(1.0_f32, BORDER))
-            .corner_radius(8.0)
-            .inner_margin(Margin::same(14))
-            .show(ui, |ui| {
-                section_heading(ui, title, kind.label());
-                ui.add_space(8.0);
-                Grid::new(format!("{:?}_table", kind))
-                    .num_columns(4)
-                    .spacing([0.0, 0.0])
-                    .show(ui, |ui| {
-                        bordered_cell(ui, "落单节数", true, 82.0);
-                        bordered_cell(ui, "落单金额", true, 82.0);
-                        bordered_cell(ui, "佣金", true, 82.0);
-                        bordered_cell(ui, "兑奖前收入", true, 82.0);
-                        ui.end_row();
-                        bordered_cell(ui, &quantity.to_string(), false, 82.0);
-                        bordered_cell(ui, &money(sales), false, 82.0);
-                        bordered_cell(ui, &money(commission), false, 82.0);
-                        bordered_cell(ui, &money(income), false, 82.0);
-                        ui.end_row();
-                    });
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(format!(
-                        "中奖号码 {}  ·  中奖金额合计 {}",
-                        drawn_numbers.join("  "),
-                        money(prize_total)
-                    ))
-                    .size(10.5)
-                    .color(CORAL),
-                );
-            });
-    }
-
-    fn chance_detail_table(&self, ui: &mut egui::Ui, orders: &[&Order]) {
-        let drawn = [
-            suffix(&self.rules.drawn_first, 2),
-            suffix(&self.rules.drawn_second, 2),
-            suffix(&self.rules.drawn_third, 2),
-        ];
-        let labels = ["一标", "二标", "三标"];
-        let mut rows = Vec::new();
-        let mut total_amount = 0.0_f64;
-        for (index, label) in labels.iter().enumerate() {
-            let number = &drawn[index];
-            let mut quantity = 0_u32;
-            let mut amount = 0.0_f64;
-            for order in orders {
-                for ticket in &order.tickets {
-                    if ticket.kind == TicketKind::TwoDigit && &ticket.number == number {
-                        // Per-place prize, not the ticket total: a line that hits
-                        // all three draws must appear in each row with its own
-                        // amount (56 / 12 / 8) instead of 76 three times.
-                        let winnings = chance_place_prize(
-                            &self.rules,
-                            ticket.number.trim(),
-                            ticket.quantity,
-                            index,
-                        );
-                        if winnings > 0.0 {
-                            quantity += ticket.quantity;
-                            amount += winnings;
-                        }
-                    }
-                }
-            }
-            total_amount += amount;
-            rows.push((label, number, quantity, amount));
-        }
-
-        let sales: f64 = orders
+        self.sellers
             .iter()
-            .flat_map(|order| order.tickets.iter())
-            .filter(|ticket| ticket.kind == TicketKind::TwoDigit)
-            .map(|ticket| ticket.quantity as f64 * self.rules.price_two)
-            .sum();
-        let income = sales - sales * self.rules.seller_commission;
-        let profit = income - total_amount;
-
-        Frame::new()
-            .fill(SURFACE)
-            .stroke(Stroke::new(1.0_f32, BORDER))
-            .corner_radius(8.0)
-            .inner_margin(Margin::same(14))
-            .show(ui, |ui| {
-                section_heading(ui, "中奖情况", "两位数");
-                ui.add_space(8.0);
-                Grid::new("chance_detail_table")
-                    .num_columns(4)
-                    .spacing([0.0, 0.0])
-                    .show(ui, |ui| {
-                        bordered_cell(ui, "等级", true, 82.0);
-                        bordered_cell(ui, "号码", true, 82.0);
-                        bordered_cell(ui, "节数", true, 82.0);
-                        bordered_cell(ui, "金额", true, 82.0);
-                        ui.end_row();
-                        for (label, number, quantity, amount) in &rows {
-                            bordered_cell(ui, label, false, 82.0);
-                            bordered_cell(ui, number, false, 82.0);
-                            bordered_cell(ui, &quantity.to_string(), false, 82.0);
-                            bordered_cell(ui, &money(*amount), false, 82.0);
-                            ui.end_row();
-                        }
-                    });
-                ui.add_space(4.0);
-                Grid::new("chance_detail_totals")
-                    .num_columns(2)
-                    .spacing([0.0, 0.0])
-                    .show(ui, |ui| {
-                        bordered_cell(ui, "中奖金额合计", true, 164.0);
-                        bordered_cell(ui, &money(total_amount), false, 164.0);
-                        ui.end_row();
-                        bordered_cell(ui, "两位数盈亏", true, 164.0);
-                        bordered_cell(ui, &money(profit), false, 164.0);
-                        ui.end_row();
-                    });
-            });
-    }
-
-    fn four_digit_detail_table(&self, ui: &mut egui::Ui, orders: &[&Order]) {
-        let drawn = [
-            self.rules.drawn_first.as_str(),
-            self.rules.drawn_second.as_str(),
-            self.rules.drawn_third.as_str(),
-        ];
-        let mut rows = Vec::new();
-        for (place, drawn) in drawn.iter().enumerate() {
-            let mut amounts = [0.0_f64; 4];
-            for order in orders {
-                for ticket in &order.tickets {
-                    if ticket.kind != TicketKind::FourDigit {
-                        continue;
-                    }
-                    if let Some(level) = billete_level(&ticket.number, drawn, place) {
-                        amounts[level - 1] +=
-                            self.billete_place_prize(&ticket.number, drawn, place);
-                    }
-                }
-            }
-            rows.push((drawn.to_string(), amounts));
-        }
-
-        let actual_total: f64 = orders
-            .iter()
-            .flat_map(|order| order.tickets.iter())
-            .filter(|ticket| ticket.kind == TicketKind::FourDigit)
-            .map(|ticket| self.ticket_winnings(ticket))
-            .sum();
-        let sales: f64 = orders
-            .iter()
-            .flat_map(|order| order.tickets.iter())
-            .filter(|ticket| ticket.kind == TicketKind::FourDigit)
-            .map(|ticket| ticket.quantity as f64 * self.rules.price_four)
-            .sum();
-        let income = sales - sales * self.rules.seller_commission;
-        let profit = income - actual_total;
-
-        Frame::new()
-            .fill(SURFACE)
-            .stroke(Stroke::new(1.0_f32, BORDER))
-            .corner_radius(8.0)
-            .inner_margin(Margin::same(14))
-            .show(ui, |ui| {
-                section_heading(ui, "中奖情况", "四位数");
-                ui.add_space(8.0);
-                Grid::new("four_digit_detail_table")
-                    .num_columns(5)
-                    .spacing([0.0, 0.0])
-                    .show(ui, |ui| {
-                        bordered_cell(ui, "号码", true, 62.0);
-                        bordered_cell(ui, "中4位", true, 62.0);
-                        bordered_cell(ui, "中3位", true, 62.0);
-                        bordered_cell(ui, "中2位", true, 62.0);
-                        bordered_cell(ui, "中1位", true, 62.0);
-                        ui.end_row();
-                        for (number, amounts) in &rows {
-                            bordered_cell(ui, number, false, 62.0);
-                            for amount in amounts {
-                                bordered_cell(ui, &money(*amount), false, 62.0);
-                            }
-                            ui.end_row();
-                        }
-                    });
-                ui.add_space(4.0);
-                Grid::new("four_digit_detail_totals")
-                    .num_columns(2)
-                    .spacing([0.0, 0.0])
-                    .show(ui, |ui| {
-                        bordered_cell(ui, "中奖金额合计", true, 124.0);
-                        bordered_cell(ui, &money(actual_total), false, 186.0);
-                        ui.end_row();
-                        bordered_cell(ui, "四位数盈亏", true, 124.0);
-                        bordered_cell(ui, &money(profit), false, 186.0);
-                        ui.end_row();
-                    });
-            });
-    }
-
-    fn summary_table(&self, ui: &mut egui::Ui, orders: &[&Order]) {
-        Frame::new()
-            .fill(SURFACE)
-            .stroke(Stroke::new(1.0_f32, BORDER))
-            .corner_radius(8.0)
-            .inner_margin(Margin::same(14))
-            .show(ui, |ui| {
-                section_heading(ui, "每日表格数据", "按销售人员汇总");
-                ui.add_space(8.0);
-                Grid::new("summary_daily_table")
-                    .num_columns(6)
-                    .spacing([0.0, 0.0])
-                    .show(ui, |ui| {
-                        bordered_cell(ui, "日期", true, 62.0);
-                        bordered_cell(ui, "销售人员", true, 62.0);
-                        bordered_cell(ui, "落单金额", true, 62.0);
-                        bordered_cell(ui, "佣金", true, 62.0);
-                        bordered_cell(ui, "中奖金额", true, 62.0);
-                        bordered_cell(ui, "收入", true, 62.0);
-                        ui.end_row();
-
-                        let mut rows: Vec<(String, String, f64, f64, f64)> = Vec::new();
-                        for seller in &self.sellers {
-                            let seller_orders: Vec<&Order> = orders
-                                .iter()
-                                .copied()
-                                .filter(|order| order.seller == seller.name)
-                                .collect();
-                            if seller_orders.is_empty() {
-                                continue;
-                            }
-                            let sales: f64 = seller_orders.iter().map(|order| order.total).sum();
-                            let commission: f64 =
-                                seller_orders.iter().map(|order| order.commission).sum();
-                            let winnings: f64 = seller_orders
-                                .iter()
-                                .map(|order| self.order_winnings(order))
-                                .sum();
-                            rows.push((
-                                self.summary_date.clone(),
-                                seller.name.clone(),
-                                sales,
-                                commission,
-                                winnings,
-                            ));
-                        }
-                        for (date, seller, sales, commission, winnings) in rows {
-                            bordered_cell(ui, &date, false, 62.0);
-                            bordered_cell(ui, &seller, false, 62.0);
-                            bordered_cell(ui, &money(sales), false, 62.0);
-                            bordered_cell(ui, &money(commission), false, 62.0);
-                            bordered_cell(ui, &money(winnings), false, 62.0);
-                            bordered_cell(ui, &money(sales - commission), false, 62.0);
-                            ui.end_row();
-                        }
-                    });
-            });
-    }
-
-    fn metric_cards(&self, ui: &mut egui::Ui) {
-        let metrics = [
-            (
-                "今日营业额",
-                money(self.total_sales()),
-                "较昨日 +12.4%".to_owned(),
-                TEAL,
-                TEAL_SOFT,
-            ),
-            (
-                "落单数量",
-                format!("{} 单", self.orders.len()),
-                "平均每单 3 个号码".to_owned(),
-                BLUE,
-                BLUE_SOFT,
-            ),
-            (
-                "待兑奖金额",
-                money(self.total_unredeemed()),
-                format!(
-                    "{} 笔订单",
-                    self.orders.iter().filter(|o| !o.redeemed).count()
-                ),
-                CORAL,
-                CORAL_SOFT,
-            ),
-            (
-                "门店佣金",
-                money(self.total_commission()),
-                "按各销售人员比例计算".to_owned(),
-                GOLD,
-                GOLD_SOFT,
-            ),
-        ];
-        let draw = |ui: &mut egui::Ui, index: usize| {
-            let (label, value, detail, accent, soft) = &metrics[index];
-            let value = value.as_str();
-            let detail = detail.as_str();
-            metric_card(ui, label, value, detail, *accent, *soft);
-        };
-        if ui.available_width() >= 760.0 {
-            ui.columns(4, |columns| {
-                for (index, column) in columns.iter_mut().enumerate() {
-                    draw(column, index);
-                }
-            });
-        } else {
-            ui.columns(2, |columns| {
-                for index in 0..2 {
-                    draw(&mut columns[index], index);
-                }
-            });
-            ui.add_space(12.0);
-            ui.columns(2, |columns| {
-                for index in 0..2 {
-                    draw(&mut columns[index], index + 2);
-                }
-            });
-        }
-    }
-
-    fn quick_actions(&mut self, ui: &mut egui::Ui) {
-        Frame::new()
-            .fill(SURFACE)
-            .stroke(Stroke::new(1.0_f32, BORDER))
-            .corner_radius(8.0)
-            .inner_margin(Margin::same(16))
-            .show(ui, |ui| {
-                section_heading(ui, "快捷操作", "常用任务");
-                ui.add_space(10.0);
-                let gap = 10.0;
-                let width = (ui.available_width() - gap) / 2.0;
-                ui.horizontal(|ui| {
-                    if quick_tile(ui, width, "+", "新增落单", "录入号码", GOLD_SOFT, GOLD).clicked()
-                    {
-                        self.set_page(Page::NewOrder);
-                    }
-                    if quick_tile(ui, width, "√", "处理兑奖", "确认中奖", TEAL_SOFT, TEAL).clicked()
-                    {
-                        self.set_page(Page::Redeem);
-                    }
-                });
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if quick_tile(
-                        ui,
-                        width,
-                        "★",
-                        "录入开奖号码",
-                        &self.rules.event_name,
-                        CORAL_SOFT,
-                        CORAL,
-                    )
-                    .clicked()
-                    {
-                        self.set_page(Page::Winners);
-                    }
-                    if quick_tile(
-                        ui,
-                        width,
-                        "◎",
-                        "用户与门店",
-                        &format!("{} 位用户", self.sellers.len()),
-                        BLUE_SOFT,
-                        BLUE,
-                    )
-                    .clicked()
-                    {
-                        self.set_page(Page::People);
-                    }
-                });
-            });
+            .find(|seller| seller.name == self.summary_seller)
+            .map(|seller| seller.commission_rate)
+            .unwrap_or(self.rules.seller_commission)
     }
 
     fn new_order_page(&mut self, ui: &mut egui::Ui) {
@@ -4683,36 +4468,28 @@ impl eframe::App for App {
         if self.current_user.is_some() {
             let mobile = ctx.screen_rect().width() < 900.0;
             self.keyboard_gap(ctx);
-            if mobile {
-                egui::TopBottomPanel::bottom("mobile_navigation")
-                    .exact_height(64.0)
-                    .resizable(false)
-                    .frame(Frame::new().fill(NAV).inner_margin(Margin::symmetric(6, 7)))
-                    .show(ctx, |ui| self.mobile_nav(ui));
-            } else {
+            if !mobile {
                 egui::SidePanel::left("navigation")
-                    .exact_width(222.0)
+                    .exact_width(226.0)
                     .resizable(false)
-                    .frame(
-                        Frame::new()
-                            .fill(NAV)
-                            .inner_margin(Margin::symmetric(14, 10)),
-                    )
+                    .frame(Frame::new().fill(NAV).inner_margin(Margin::same(0)))
                     .show(ctx, |ui| self.sidebar(ui));
             }
 
             egui::CentralPanel::default()
                 .frame(Frame::new().fill(BG).inner_margin(if mobile {
-                    Margin::symmetric(12, 12)
+                    Margin::symmetric(14, 10)
                 } else {
                     Margin::symmetric(22, 18)
                 }))
                 .show(ctx, |ui| {
                     self.top_bar(ui);
                     self.toast(ui);
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
+                    let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
+                    if let Some(offset) = self.initial_scroll {
+                        scroll = scroll.vertical_scroll_offset(offset);
+                    }
+                    scroll.show(ui, |ui| {
                             self.apply_fling(ui);
                             match self.page {
                                 Page::Summary => self.summary_page(ui),
@@ -4725,6 +4502,9 @@ impl eframe::App for App {
                             }
                         });
                 });
+            if mobile {
+                self.drawer_overlay(ctx);
+            }
             self.order_details_window(ctx);
             self.print_preview_window(ctx);
             self.bluetooth_window(ctx);
@@ -5739,8 +5519,462 @@ fn scroll_offset(
     (offset, caret_px)
 }
 
+// ── summary page: flat table primitives ─────────────────────────────
+//
+// The reference screenshot draws everything as one flat bordered grid: a sand
+// band as the section title, grey cells, and a handful of tinted cells for the
+// totals. Hand-painting the grid gives exact control over spans and widths,
+// which `Grid` cannot do (its column widths are cached per id and shared by
+// every row).
+
+struct TCell {
+    text: String,
+    weight: f32,
+    bg: Color32,
+    color: Color32,
+    size: f32,
+}
+
+impl TCell {
+    fn figure(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            weight: 1.0,
+            bg: CARD_GREY,
+            color: INK,
+            size: 13.0,
+        }
+    }
+
+    fn label(text: impl Into<String>) -> Self {
+        Self::figure(text)
+    }
+
+    fn plain(value: u32) -> Self {
+        Self::figure(value.to_string())
+    }
+
+    fn plain_text(text: String) -> Self {
+        Self::figure(text)
+    }
+
+    fn link(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            weight: 2.0,
+            bg: CARD_GREY,
+            color: LINK_BLUE,
+            size: 13.5,
+        }
+    }
+
+    fn red(mut self) -> Self {
+        self.color = RED_FIG;
+        self
+    }
+
+    fn tint(mut self, bg: Color32) -> Self {
+        self.bg = bg;
+        self
+    }
+
+    fn span(mut self, weight: f32) -> Self {
+        self.weight = weight;
+        self
+    }
+}
+
+struct TRow {
+    cells: Vec<TCell>,
+    height: f32,
+}
+
+impl TRow {
+    fn new(cells: Vec<TCell>, height: f32) -> Self {
+        Self { cells, height }
+    }
+
+    /// The date / period strip at the very top of the summary card.
+    fn wide(cells: Vec<TCell>) -> Self {
+        Self::new(cells, 48.0)
+    }
+
+    /// Sand-coloured section title spanning `span` columns.
+    fn band(text: &str, span: f32) -> Self {
+        Self::new(vec![TCell::figure(text).tint(BAR_SAND).span(span).bigger()], 38.0)
+    }
+
+    fn head(labels: &[&str]) -> Self {
+        Self::new(
+            labels.iter().map(|label| TCell::label(*label)).collect(),
+            40.0,
+        )
+    }
+
+    fn body(cells: Vec<TCell>) -> Self {
+        Self::new(cells, 40.0)
+    }
+
+    /// Two cells split 50/50 — used by every "合计" row.
+    fn pair(left: TCell, right: TCell) -> Self {
+        Self::new(vec![left.span(1.0), right.span(1.0)], 40.0)
+    }
+
+    fn half(label: &str, value: String, tone: Option<Color32>) -> Self {
+        let right = match tone {
+            Some(bg) => TCell::figure(value).tint(bg),
+            None => TCell::figure(value),
+        };
+        Self::pair(TCell::label(label), right)
+    }
+
+    fn pair_blue(label: &str, value: String) -> Self {
+        Self::new(
+            vec![
+                TCell::label(label).tint(CARD_BLUE).span(2.0),
+                TCell::figure(value).tint(CARD_BLUE).span(2.0),
+            ],
+            40.0,
+        )
+    }
+}
+
+impl TCell {
+    fn bigger(mut self) -> Self {
+        self.size = 14.0;
+        self
+    }
+}
+
+/// Draws the rows top to bottom across the full available width and returns the
+/// rect of every row, so callers can hit-test a specific stripe (the winners
+/// link sits inside the salmon block).
+fn draw_table(ui: &mut egui::Ui, rows: &[TRow]) -> Vec<Rect> {
+    let width = ui.available_width().max(1.0);
+    let height: f32 = rows.iter().map(|row| row.height).sum();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let painter = ui.painter().clone();
+    let mut bands = Vec::with_capacity(rows.len());
+    let mut top = rect.top();
+    for row in rows {
+        let total: f32 = row.cells.iter().map(|cell| cell.weight).sum::<f32>().max(0.001);
+        let mut left = rect.left();
+        for cell in &row.cells {
+            let w = width * cell.weight / total;
+            let cell_rect = Rect::from_min_size(Pos2::new(left, top), Vec2::new(w, row.height));
+            painter.rect_filled(cell_rect, 0.0, cell.bg);
+            painter.rect_stroke(
+                cell_rect,
+                0.0,
+                Stroke::new(1.0_f32, TBL_LINE),
+                egui::StrokeKind::Inside,
+            );
+            if !cell.text.is_empty() {
+                painter.text(
+                    cell_rect.center(),
+                    Align2::CENTER_CENTER,
+                    &cell.text,
+                    FontId::proportional(cell.size),
+                    cell.color,
+                );
+            }
+            left += w;
+        }
+        bands.push(Rect::from_min_size(
+            Pos2::new(rect.left(), top),
+            Vec2::new(width, row.height),
+        ));
+        top += row.height;
+    }
+    bands
+}
+
+/// Number chips: `*07*|3` with the count tinted yellow, red when the number won.
+fn draw_chips(ui: &mut egui::Ui, chips: &[(u8, String, u32, bool)]) {
+    let chip_w = 96.0;
+    let chip_h = 30.0;
+    let gap = 10.0;
+    let available = ui.available_width();
+    let per_row = (((available + gap) / (chip_w + gap)).floor() as usize).max(1);
+    let font = FontId::proportional(13.5);
+    for chunk in chips.chunks(per_row) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (_, number, quantity, win) in chunk {
+                let (rect, _) =
+                    ui.allocate_exact_size(Vec2::new(chip_w, chip_h), Sense::hover());
+                let painter = ui.painter().clone();
+                painter.rect_filled(rect, 2.0, if *win { CHIP_RED } else { CHIP_BLUE });
+                let front = painter.layout_no_wrap(
+                    format!("*{number}*|"),
+                    font.clone(),
+                    Color32::WHITE,
+                );
+                let tail =
+                    painter.layout_no_wrap(quantity.to_string(), font.clone(), CHIP_QTY);
+                let front_w = front.size().x;
+                let total_w = front_w + tail.size().x;
+                let x = rect.center().x - total_w * 0.5;
+                let y = rect.center().y - front.size().y * 0.5;
+                painter.galley(Pos2::new(x, y), front, Color32::WHITE);
+                painter.galley(Pos2::new(x + front_w, y), tail, CHIP_QTY);
+            }
+        });
+    }
+}
+
+/// Rounded picker that opens a popup list — the reference look for the two
+/// filter rows (egui's own ComboBox cannot match the border/radius/arrow).
+fn select_field(
+    ui: &mut egui::Ui,
+    salt: &str,
+    width: f32,
+    value: &mut String,
+    options: &[String],
+    dim: bool,
+) {
+    let height = 42.0;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let painter = ui.painter().clone();
+    let fill = if response.hovered() {
+        Color32::from_rgb(251, 247, 245)
+    } else {
+        Color32::from_rgb(254, 250, 249)
+    };
+    painter.rect_filled(rect, 12.0, fill);
+    painter.rect_stroke(
+        rect,
+        12.0,
+        Stroke::new(1.0_f32, Color32::from_rgb(186, 184, 182)),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        Pos2::new(rect.left() + 14.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        value.as_str(),
+        FontId::proportional(13.5),
+        if dim { MUTED } else { INK },
+    );
+    let arrow_x = rect.right() - 18.0;
+    let arrow_y = rect.center().y;
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(arrow_x - 5.0, arrow_y - 2.5),
+            Pos2::new(arrow_x + 5.0, arrow_y - 2.5),
+            Pos2::new(arrow_x, arrow_y + 3.5),
+        ],
+        Color32::from_rgb(142, 142, 142),
+        Stroke::NONE,
+    ));
+
+    let popup_id = ui.make_persistent_id(("select_field", salt));
+    if response.clicked() {
+        ui.memory_mut(|memory| memory.toggle_popup(popup_id));
+    }
+    egui::popup::popup_below_widget(
+        ui,
+        popup_id,
+        &response,
+        egui::popup::PopupCloseBehavior::CloseOnClick,
+        |ui| {
+            ui.set_min_width((width - 6.0).max(140.0));
+            egui::ScrollArea::vertical()
+                .max_height(260.0)
+                .show(ui, |ui| {
+                    for option in options {
+                        if ui
+                            .selectable_label(value == option, RichText::new(option).size(13.0))
+                            .clicked()
+                        {
+                            *value = option.clone();
+                        }
+                    }
+                });
+        },
+    );
+}
+
+/// Round black "›" query button next to the date picker.
+fn round_query_button(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::click());
+    let painter = ui.painter().clone();
+    let center = rect.center();
+    painter.circle_filled(center, 21.0, Color32::from_rgb(254, 250, 249));
+    painter.circle_stroke(center, 20.0, Stroke::new(1.6_f32, INK));
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(center.x - 4.5, center.y - 7.0),
+            Pos2::new(center.x + 7.0, center.y),
+            Pos2::new(center.x - 4.5, center.y + 7.0),
+        ],
+        INK,
+        Stroke::NONE,
+    ));
+    response
+}
+
+/// Three-bar menu glyph that opens the drawer.
+fn menu_button(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+    let painter = ui.painter().clone();
+    let center = rect.center();
+    for offset in [-6.0_f32, 0.0, 6.0] {
+        painter.line_segment(
+            [
+                Pos2::new(center.x - 9.0, center.y + offset),
+                Pos2::new(center.x + 9.0, center.y + offset),
+            ],
+            Stroke::new(1.8_f32, INK),
+        );
+    }
+    response
+}
+
+/// Small printer glyph that jumps to the bluetooth/print dialog.
+fn printer_icon_button(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+    let painter = ui.painter().clone();
+    let center = rect.center();
+    let dark = Color32::from_rgb(58, 58, 58);
+    painter.rect_filled(
+        Rect::from_min_max(
+            Pos2::new(center.x - 6.0, center.y - 11.0),
+            Pos2::new(center.x + 6.0, center.y - 4.0),
+        ),
+        1.0,
+        dark,
+    );
+    painter.rect_filled(
+        Rect::from_min_max(
+            Pos2::new(center.x - 10.0, center.y - 5.0),
+            Pos2::new(center.x + 10.0, center.y + 4.0),
+        ),
+        1.5,
+        INK,
+    );
+    painter.rect_filled(
+        Rect::from_min_max(
+            Pos2::new(center.x - 6.0, center.y + 3.0),
+            Pos2::new(center.x + 6.0, center.y + 11.0),
+        ),
+        1.0,
+        dark,
+    );
+    painter.rect_filled(
+        Rect::from_min_max(
+            Pos2::new(center.x - 8.0, center.y + 5.0),
+            Pos2::new(center.x + 8.0, center.y + 8.5),
+        ),
+        0.0,
+        Color32::WHITE,
+    );
+    response
+}
+
+/// Little golden "money tree" for the drawer header — the reference uses a
+/// bitmap, we paint a stylised version so the app ships without another asset.
+fn paint_money_tree(painter: &egui::Painter, rect: Rect) {
+    let center = rect.center();
+    let size = rect.width();
+    let trunk = Color32::from_rgb(154, 114, 74);
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(center.x - size * 0.055, rect.bottom() - size * 0.06),
+            Pos2::new(center.x + size * 0.055, rect.bottom() - size * 0.06),
+            Pos2::new(center.x + size * 0.022, center.y),
+            Pos2::new(center.x - size * 0.022, center.y),
+        ],
+        trunk,
+        Stroke::NONE,
+    ));
+    painter.line_segment(
+        [
+            Pos2::new(center.x, rect.bottom() - size * 0.10),
+            Pos2::new(center.x - size * 0.14, rect.bottom() - size * 0.02),
+        ],
+        Stroke::new(2.0_f32, trunk),
+    );
+    painter.line_segment(
+        [
+            Pos2::new(center.x, rect.bottom() - size * 0.10),
+            Pos2::new(center.x + size * 0.14, rect.bottom() - size * 0.02),
+        ],
+        Stroke::new(2.0_f32, trunk),
+    );
+    let canopy = [
+        (0.00, -0.36, 0.30),
+        (-0.26, -0.22, 0.24),
+        (0.26, -0.22, 0.24),
+        (-0.34, 0.02, 0.20),
+        (0.34, 0.02, 0.20),
+        (0.00, -0.05, 0.26),
+    ];
+    for (dx, dy, radius) in canopy {
+        painter.circle_filled(
+            Pos2::new(center.x + dx * size, center.y + dy * size),
+            radius * size,
+            Color32::from_rgb(240, 196, 62),
+        );
+    }
+    for (dx, dy) in [(-0.18, -0.30), (0.16, -0.34), (-0.30, 0.00), (0.28, -0.04)] {
+        painter.circle_filled(
+            Pos2::new(center.x + dx * size, center.y + dy * size),
+            size * 0.055,
+            Color32::from_rgb(222, 168, 40),
+        );
+    }
+}
+
+/// "第 127 期" -> "127"; falls back to the raw label when it holds no number.
+fn period_number(event_name: &str) -> String {
+    let digits: String = event_name.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        event_name.to_owned()
+    } else {
+        digits
+    }
+}
+
+/// Plain two-decimal figure — the tables in the reference never show a currency
+/// symbol, only the bold P/L block does.
+fn plain(value: f64) -> String {
+    format!("{value:.2}")
+}
+
+/// Same as [`plain`] but with trailing zeros dropped, for the `节数|金额` cells.
+fn num(value: f64) -> String {
+    let text = format!("{value:.2}");
+    let trimmed = text.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "-0" {
+        "0".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 fn bluetooth_icon_button(ui: &mut egui::Ui) -> egui::Response {
-    ui.add(egui::Button::new(RichText::new("蓝牙").size(10.5).color(BLUE)).frame(false))
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+    let painter = ui.painter().clone();
+    let center = rect.center();
+    let stroke = Stroke::new(1.7_f32, INK);
+    let top = Pos2::new(center.x, center.y - 9.0);
+    let bottom = Pos2::new(center.x, center.y + 9.0);
+    let right_up = Pos2::new(center.x + 5.5, center.y - 4.5);
+    let right_down = Pos2::new(center.x + 5.5, center.y + 4.5);
+    let left_up = Pos2::new(center.x - 5.5, center.y - 4.5);
+    let left_down = Pos2::new(center.x - 5.5, center.y + 4.5);
+    for (from, to) in [
+        (top, right_up),
+        (right_up, left_down),
+        (left_down, bottom),
+        (bottom, left_up),
+        (left_up, right_down),
+        (right_down, top),
+        (top, bottom),
+    ] {
+        painter.line_segment([from, to], stroke);
+    }
+    response
 }
 
 fn bordered_cell(ui: &mut egui::Ui, text: &str, header: bool, width: f32) {
@@ -6016,7 +6250,14 @@ fn prefix(value: &str, length: usize) -> String {
 }
 
 fn money(value: f64) -> String {
-    format!("${value:.2}")
+    // `-0.0` and sub-cent noise must never print as "$-0.00".
+    if value.abs() < 0.005 {
+        "$0.00".to_owned()
+    } else if value < 0.0 {
+        format!("-${:.2}", -value)
+    } else {
+        format!("${value:.2}")
+    }
 }
 
 fn save_color_image(path: &Path, image: &egui::ColorImage) -> Result<(), String> {
