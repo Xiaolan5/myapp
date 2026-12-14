@@ -44,7 +44,7 @@ printf '%s' "$NEW" | wrangler secret put SYNC_TOKEN
 ## 表结构
 
 与 App 本地 SQLite 的 8 张表一一对应（`accounts` / `manage_users` / `user_limits` / `orders` / `tickets` / `sellers` / `stores` / `settings`），
-额外三列：
+外加 0.6.2 起的 `licenses`（后台下发的登录许可，App 只读镜像）。每张表都额外带三列：
 
 - `updated_at` 毫秒时间戳，LWW 比较依据
 - `deleted` 软删除标记
@@ -121,6 +121,7 @@ wrangler deploy                                   # 发布
 wrangler tail                                     # 看实时日志
 wrangler d1 execute sanbiao-lite --remote --command "SELECT COUNT(*) FROM orders"
 wrangler d1 execute sanbiao-lite --remote --file schema.sql   # 首次建表
+wrangler d1 execute sanbiao-lite --remote --file migrations/002-licenses.sql  # 0.6.2 的登录许可表（已有库补建）
 wrangler dev --port 8787                          # 本地跑（本地 D1 + .dev.vars）
 ```
 

@@ -136,14 +136,14 @@ export function createSync(db, dataDir, log = () => {}) {
 
   function rowKey(tbl, row) {
     if (tbl === 'accounts') return row.username;
-    if (tbl === 'manage_users') return row.account;
+    if (tbl === 'manage_users' || tbl === 'licenses') return row.account;
     return `${row.account}|${row.digits}`;
   }
 
   function rowsFor(member, deleted) {
     const stamp = Number(member.updated_at) || Date.now();
     const position = Number(member.id) || 0;
-    const rows = { accounts: [], manage_users: [], user_limits: [] };
+    const rows = { accounts: [], manage_users: [], user_limits: [], licenses: [] };
 
     rows.accounts.push({
       username: member.account,
@@ -151,6 +151,18 @@ export function createSync(db, dataDir, log = () => {}) {
       store: member.store,
       role: member.role,
       position,
+      updated_at: stamp,
+      deleted,
+      device_id: DEVICE_ID,
+    });
+
+    // 有效期要跟着登录走，所以两类角色都得下发：管理员没有 manage_users
+    // 档案行，只能靠 licenses 这张只读镜像；员工两边都有，App 以它为准。
+    rows.licenses.push({
+      account: member.account,
+      license_start: toAppDate(member.license_start),
+      license_end: toAppDate(member.license_end),
+      active: member.active ? 1 : 0,
       updated_at: stamp,
       deleted,
       device_id: DEVICE_ID,
@@ -495,6 +507,15 @@ export function createSync(db, dataDir, log = () => {}) {
     }, PUSH_DEBOUNCE_MS);
   }
 
+  /** 把所有活着的会员重新排一遍队。上线新的下行表（比如 licenses）之后用它
+   *  补一次，否则老会员要等到下次被编辑才会有那行。 */
+  function resendAll() {
+    const members = db.prepare('SELECT * FROM members WHERE deleted = 0 ORDER BY id').all();
+    let rows = 0;
+    for (const member of members) rows += enqueue(member);
+    return { members: members.length, rows };
+  }
+
   return {
     status,
     saveConfig,
@@ -504,6 +525,7 @@ export function createSync(db, dataDir, log = () => {}) {
     push,
     enqueue,
     enqueueDelete,
+    resendAll,
     schedulePush,
     pendingCount,
     toAppDate,

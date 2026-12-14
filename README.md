@@ -75,6 +75,7 @@ powershell -ExecutionPolicy Bypass -File .\build-rust-apk.ps1 -Release
 
 | 版本 | versionCode | 内容 |
 | --- | --- | --- |
+| 0.6.2 | 25 | 到期即登不上：新增 `licenses` 表（后台下发、App 只读镜像），登录闸门在密码校验之后比对 `license_end`，过期提示「账号已于 X 到期，请联系管理员续期」，截止日当天仍可用；没有许可行（未设期限 / 老数据）一律放行，坏日期不会把人锁在门外；桌面端首次运行自动建 `data/` 目录（原先目录不存在会静默退化成纯种子模式）；`--login` 截图脚本同样过闸门 |
 | 0.6.1 | 24 | 云同步状态卡片补「累计行数」：单次拉取常是 0 行，光看最近一次会以为没同步；同时同步开启时每秒补一帧，静止不碰屏幕也能看到远端改动自动浮上来（原先要动一下屏幕才刷新） |
 | 0.6.0 | 23 | 云同步落地：账号三级表（`accounts`/`manage_users`/`user_limits`）随档案差量入队并首次整份播种；拉取按行合并（本地待推行优先、远端更旧跳过、`deleted=1` 删行）；被 Worker 逐行拒绝的行计入 `attempts`，5 次失败进死信并可一键重试；schema 走 `PRAGMA user_version` 迁移；按服务端时间校时钟偏差、Worker 回收 180 天前墓碑、失败指数退避；行内「查看 / 修改 / 打印」热区改 34×30 |
 | 0.3.3 | 6 | 落单记录改为批量删除：顶部「删除订单」进入多选，支持全选、勾选高亮、二次确认与合计金额；删除只作用于当前筛选结果 |
@@ -89,3 +90,4 @@ powershell -ExecutionPolicy Bypass -File .\build-rust-apk.ps1 -Release
 - **窗口尺寸**：手机逻辑宽度按 400pt 设计，宽度小于 620pt 时页面切换为单列卡片布局。
 - **`*.workers.dev` 在国内网络会被重置**：表现为 `pull failed: io: unexpected end of file` 或 `timeout: global`，Web 端能打开不代表 App 能连。真机联调可先在本机跑 `python scripts/prod_relay.py`（明文 HTTP → 经本机 SOCKS5 转发到生产的 Worker），再 `adb reverse tcp:8791 tcp:8791`，手机端 `sync_url` 填 `http://127.0.0.1:8791`。长期方案是给 Worker 绑自定义域名。
 - **拉取游标取各表最大时间的「最小值」**：同一张表一次返回超过 5000 行且时间戳完全相同时，可能漏行；单店铺量级不会碰到。
+- **有效期 / 停用的生效范围**：`licenses.license_end` 已经拦登录（0.6.2 起）；`active`（停用）目前仍只是后台标记，App 不看它——要拦下载需要再改一行判断，口径是「停用即不让登」还是「停用只记业绩」得先跟店里确认。

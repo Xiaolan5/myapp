@@ -25,7 +25,7 @@ node --no-warnings admin/server.mjs
 | 删除 | 二次确认，软删除（`deleted=1`），账号名可重新使用 |
 | 账号设置 | 修改后台登录密码 |
 | 操作记录 | 登录、增删改会员、改密码、同步操作全部留痕，带前后值 |
-| 云同步 | 把会员改动推到 Cloudflare D1（`accounts` / `manage_users` / `user_limits`），也能把云端改动拉回来 |
+| 云同步 | 把会员改动推到 Cloudflare D1（`accounts` / `manage_users` / `user_limits` / `licenses`），也能把云端改动拉回来；「重新下发」补推全部会员 |
 
 保护规则：**不允许删除或降级最后一名管理员**，避免把自己锁在门外。
 
@@ -72,16 +72,19 @@ node --no-warnings admin/server.mjs
 
 | 后台动作 | 推到 D1 的行 |
 | --- | --- |
-| 新建/修改员工 | `accounts` + `manage_users` + `user_limits`（2 位、4 位各一行） |
-| 新建/修改管理员 | 只推 `accounts`（App 的用户管理页本来就没有管理员档案） |
-| 员工 → 管理员 | `accounts` 更新 + 旧的 `manage_users` / `user_limits` 推 `deleted=1` 墓碑 |
-| 删除 | 三类行全部推墓碑 |
+| 新建/修改员工 | `accounts` + `manage_users` + `user_limits`（2 位、4 位各一行）+ `licenses` |
+| 新建/修改管理员 | `accounts` + `licenses`（App 的用户管理页本来就没有管理员档案，期限只能走 `licenses`） |
+| 员工 → 管理员 | `accounts` 更新 + 旧的 `manage_users` / `user_limits` 推 `deleted=1` 墓碑 + `licenses` 更新 |
+| 删除 | 这几类行全部推墓碑 |
+| 「重新下发」 | 把所有活着的会员按上表重新排一遍队（新装设备 / 升级 0.6.2 后补齐 `licenses` 用） |
 
-日期在推的时候转成 App 的 `M/D/YYYY`，拉回来再转 `YYYY-MM-DD`。
+日期在推的时候转成 App 的 `M/D/YYYY`，拉回来再转 `YYYY-MM-DD`。`licenses` 是单向的：App 只读镜像，从不往回推，所以后台永远是期限的权威来源。
 
 ### 已知边界
 
-- **管理员的有效期只在后台生效**：App 的 `accounts` 表没有有效期字段，`manage_users` 里也没有管理员这一行，所以 App 登录不校验管理员的到期时间。员工的有效期同样只是展示，App 目前不拦过期登录——要硬性封禁得改 Rust 端登录逻辑。
+- **有效期已经能拦住登录（App 0.6.2 起）**：后台除了写 `manage_users`，还会把每个会员的期限写进单独下发的 `licenses` 表——这样管理员这种没有档案行的账号也有期限可用。App 登录时先看 `licenses`，没有行再退回 `manage_users`，过期就停在登录页提示「账号已于 X 到期」。截止日当天仍然可用；没设期限（`待设置`）或日期格式认不出来时一律放行，避免把自己锁在门外。
+- **「停用」目前只是标记**：`active = 0` 不会拦住 App 登录，只影响后台列表的灰显。要一起拦需要再改一行判断，先跟店里确认口径。
+- 已经上线过的老会员需要点一次「重新下发」才会补上 `licenses` 行；没补之前登录走的是 `manage_users` 的期限，行为一样。
 - 推送后要等 App 下一次拉取（启动时或 25 秒空闲定时）才能在手机上看到。
 - 手机联调：`python scripts/prod_relay.py` + `adb reverse tcp:8791 tcp:8791`，手机端 `sync_url = http://127.0.0.1:8791`。
 - 同步走 LWW，本地有未推行时不会被远端更旧的版本覆盖；冲突以时间戳大者为准。

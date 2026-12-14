@@ -550,8 +550,23 @@ async function apiSyncRun(req, res, session) {
   }
 }
 
-/* ------------------------------------------------------------- 静态文件 */
+async function apiSyncResend(req, res, session) {
+  try {
+    const queued = sync.resendAll();
+    const pushed = await sync.push();
+    audit(
+      session.u,
+      'sync_resend',
+      '-',
+      `${queued.members} 个会员 / ${queued.rows} 行 · 推送 ${pushed.written ?? 0}`,
+    );
+    return json(res, 200, { ok: true, queued, pushed, sync: sync.status() });
+  } catch (err) {
+    return fail(res, 502, err.message);
+  }
+}
 
+/* ------------------------------------------------------------- 静态文件 */
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
@@ -609,6 +624,7 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/sync/config' && req.method === 'POST') return apiSyncConfig(req, res, session);
     if (pathname === '/api/sync/test' && req.method === 'POST') return apiSyncTest(req, res);
     if (pathname === '/api/sync/run' && req.method === 'POST') return apiSyncRun(req, res, session);
+    if (pathname === '/api/sync/resend' && req.method === 'POST') return apiSyncResend(req, res, session);
     if (pathname === '/api/members' && req.method === 'GET') return apiMembers(req, res, url);
     if (pathname === '/api/members' && req.method === 'POST') return apiCreateMember(req, res, session);
 

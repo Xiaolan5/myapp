@@ -594,8 +594,28 @@ $('#sync-run').addEventListener('click', async (event) => {
   }
 });
 
-/* ───────────────────────────── 操作记录 ───────────────────────────── */
+$('#sync-resend').addEventListener('click', async (event) => {
+  const btn = event.currentTarget;
+  const box = $('#sync-error');
+  box.hidden = true;
+  btn.disabled = true;
+  btn.textContent = '下发中…';
+  try {
+    const data = await api('/api/sync/resend', { method: 'POST', body: '{}' });
+    syncState = data.sync;
+    renderSync();
+    toast(`已重新下发 ${data.queued.members} 个会员（${data.pushed.written ?? 0} 行）`);
+  } catch (err) {
+    box.hidden = false;
+    box.textContent = err.message;
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '重新下发';
+  }
+});
 
+/* ───────────────────────────── 操作记录 ───────────────────────────── */
 const ACTION_LABEL = {
   login: '登录后台',
   logout: '退出登录',
@@ -605,6 +625,7 @@ const ACTION_LABEL = {
   change_password: '修改后台密码',
   sync_config: '修改云同步配置',
   sync_run: '手动同步',
+  sync_resend: '重新下发账号',
 };
 
 async function loadAudit() {

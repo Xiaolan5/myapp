@@ -195,9 +195,10 @@
               <button class="btn primary" type="submit">保存配置</button>
               <button class="btn ghost" type="button" id="sync-test">测试连接</button>
               <button class="btn ghost" type="button" id="sync-run">立即同步</button>
+              <button class="btn ghost" type="button" id="sync-resend" title="把所有会员的账号与有效期重新写一遍云端，升级 App 后用它补齐">重新下发</button>
             </div>
             <p class="form-error" id="sync-error" hidden></p>
-            <p class="sync-note">「立即同步」= 先从云端拉取（首次会把云端现有账号导进来，覆盖从没编辑过的示例数据），再把本地待推的改动推上去。</p>
+            <p class="sync-note">「立即同步」= 先从云端拉取（首次会把云端现有账号导进来，覆盖从没编辑过的示例数据），再把本地待推的改动推上去。「重新下发」= 把每个会员的账号、档案、有效期都重写一遍云端，用于补齐新装设备或新版本 App 缺的行。</p>
           </form>
         </div>
 

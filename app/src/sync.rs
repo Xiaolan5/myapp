@@ -686,6 +686,7 @@ pub fn row_key(table: &str, row: &Value) -> String {
         ),
         "sellers" | "stores" => text("name"),
         "accounts" => text("username"),
+        "licenses" => text("account"),
         "manage_users" => text("account"),
         "user_limits" => format!("{}|{}", text("account"), text("digits")),
         "settings" => text("key"),
@@ -770,6 +771,16 @@ fn upsert_row(connection: &Connection, table: &str, row: &Value) -> rusqlite::Re
                 i("position")
             ],
         ),
+        // 只读镜像：后台写给「没有档案行」的账号（管理员）。本机不写这张表，
+        // 所以 push 侧没有对应分支。
+        "licenses" => connection.execute(
+            "INSERT INTO licenses(account, license_start, license_end, active)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(account) DO UPDATE SET
+                license_start = excluded.license_start, license_end = excluded.license_end,
+                active = excluded.active",
+            params![s("account"), s("license_start"), s("license_end"), i("active")],
+        ),
         "user_limits" => connection.execute(
             "INSERT INTO user_limits(account, digits, limit_value) VALUES (?1, ?2, ?3)
              ON CONFLICT(account, digits) DO UPDATE SET limit_value = excluded.limit_value",
@@ -838,6 +849,10 @@ fn delete_row(connection: &Connection, table: &str, row: &Value) -> rusqlite::Re
                 params![s("account")],
             )
         }
+        "licenses" => connection.execute(
+            "DELETE FROM licenses WHERE account = ?1",
+            params![s("account")],
+        ),
         "user_limits" => connection.execute(
             "DELETE FROM user_limits WHERE account = ?1 AND digits = ?2",
             params![s("account"), i("digits")],
@@ -1532,5 +1547,48 @@ mod tests {
         write_state_i64(&connection, "clock_offset", 0);
         note_clock(&connection, &json!({"server_time": now_ms() + 500}));
         assert_eq!(read_state_i64(&connection, "clock_offset"), 0);
+    }
+
+    /// `licenses` 是后台单向下发的镜像：pull 要能落行，墓碑要能删行。
+    #[test]
+    fn pull_mirrors_licence_rows_and_tombstones() {
+        let connection = Connection::open_in_memory().expect("open memory db");
+        connection
+            .execute_batch(
+                "CREATE TABLE licenses(account TEXT PRIMARY KEY, license_start TEXT NOT NULL,
+                    license_end TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1);
+                 CREATE TABLE sync_row_version(tbl TEXT NOT NULL, pk TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL, PRIMARY KEY(tbl, pk));",
+            )
+            .expect("schema");
+
+        let row = json!({
+            "account": "boss", "license_start": "1/1/2026",
+            "license_end": "12/1/2026", "active": 1, "updated_at": 10,
+        });
+        assert_eq!(row_key("licenses", &row), "boss");
+
+        let mut map = Map::new();
+        map.insert("licenses".to_owned(), json!([row]));
+        assert_eq!(apply_changes(&connection, &map).expect("apply"), 1);
+        let got: (String, String, i64) = connection
+            .query_row(
+                "SELECT license_start, license_end, active FROM licenses WHERE account = 'boss'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .expect("读回");
+        assert_eq!(got, ("1/1/2026".to_owned(), "12/1/2026".to_owned(), 1));
+
+        let mut tomb = Map::new();
+        tomb.insert(
+            "licenses".to_owned(),
+            json!([{"account": "boss", "updated_at": 20, "deleted": 1}]),
+        );
+        assert_eq!(apply_changes(&connection, &tomb).expect("apply tomb"), 1);
+        let left: i64 = connection
+            .query_row("SELECT COUNT(*) FROM licenses", [], |r| r.get(0))
+            .expect("count");
+        assert_eq!(left, 0);
     }
 }

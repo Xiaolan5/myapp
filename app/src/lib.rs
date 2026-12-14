@@ -1584,10 +1584,21 @@ impl App {
         let (db, rules, sellers, stores, orders) = Self::open_state();
         let accounts = load_accounts(db.as_ref());
         let users = load_manage_users(db.as_ref());
+        // `--login` 也得过同一道期限闸门，否则截图脚本能绕过「到期登不上」。
+        let mut harness_error = None;
         let auto_account = if autologin {
             authenticate_accounts(&accounts, "admin", "123456")
         } else {
-            login_argument().and_then(|(user, pass)| authenticate_accounts(&accounts, &user, &pass))
+            login_argument().and_then(|(user, pass)| {
+                let account = authenticate_accounts(&accounts, &user, &pass)?;
+                match license_block_for(db.as_ref(), &account.username) {
+                    Some(reason) => {
+                        harness_error = Some(reason);
+                        None
+                    }
+                    None => Some(account),
+                }
+            })
         };
         let role = auto_account
             .as_ref()
@@ -1698,7 +1709,7 @@ impl App {
             drawer_open: std::env::args().any(|arg| arg == "--drawer"),
             auth_username: String::new(),
             auth_password: String::new(),
-            auth_error: None,
+            auth_error: harness_error,
             db,
             persisted: None,
             loaded,
@@ -1734,7 +1745,13 @@ impl App {
         let mut sellers = seed_sellers();
         let mut stores = seed_stores();
         let mut orders = seed_orders(&rules);
-        let db = Connection::open(database_path()).ok();
+        // 桌面端没有 Android 那个「入口先建 data 目录」的步骤，这里补上：
+        // 目录不存在时 SQLite 直接打不开文件，会静默退化成纯种子模式。
+        let path = database_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let db = Connection::open(path).ok();
         if let Some(connection) = &db {
             init_schema(connection);
             load_rules(connection, &mut rules);
@@ -2060,6 +2077,12 @@ impl App {
         let username = self.auth_username.trim().to_owned();
         let password = self.auth_password.clone();
         if let Some(account) = self.authenticate(&username, &password) {
+            // 密码对了还要看期限：过期账号连汇总页都不该进得去。
+            if let Some(reason) = license_block_for(self.db.as_ref(), &account.username) {
+                self.auth_password.clear();
+                self.auth_error = Some(reason);
+                return;
+            }
             self.current_user = Some(account.username.clone());
             self.current_store = account.store;
             self.auth_error = None;
@@ -6767,6 +6790,14 @@ fn init_schema(connection: &Connection) {
             digits INTEGER NOT NULL,
             limit_value INTEGER NOT NULL,
             PRIMARY KEY (account, digits)
+        );
+        -- 后台下发的登录许可：只读镜像，本机从不写它，所以不参与 outbox。
+        -- 登录时优先看这张表，没有行再退回 manage_users 的期限（老数据 / 刚建的号）。
+        CREATE TABLE IF NOT EXISTS licenses(
+            account TEXT PRIMARY KEY,
+            license_start TEXT NOT NULL,
+            license_end TEXT NOT NULL,
+            active INTEGER NOT NULL DEFAULT 1
         );",
     );
     migrate(connection);
@@ -6909,6 +6940,123 @@ fn load_manage_users(connection: Option<&Connection>) -> Vec<ManagedUser> {
         }
     }
     users
+}
+
+/* ───────────────────────── 登录许可（有效期） ───────────────────────── */
+
+/// 登录时读到的一行期限。两个来源：后台单独下发的 `licenses`（管理员没有
+/// `manage_users` 档案行，只能走这条；员工两边都有，以它为准），以及员工档案
+/// 自己的 `manage_users`——老库和新加的号靠它兜底。
+#[derive(Clone, PartialEq)]
+struct LicenseRow {
+    license_start: String,
+    license_end: String,
+}
+
+/// `M/D/YYYY`（App 与 D1 的既有写法）和 `YYYY-MM-DD`（后台表单）都认，解析不出
+/// 就当「没设期限」，绝不因为脏数据把老板锁在门外。
+fn parse_license_date(text: &str) -> Option<(i64, u32, u32)> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let mut parts = text.split(['/', '-']);
+    let first = parts.next()?.trim();
+    let second = parts.next()?.trim();
+    let third = parts.next()?.trim();
+    if parts.next().is_some() {
+        return None;
+    }
+    let a: i64 = first.parse().ok()?;
+    let b: u32 = second.parse().ok()?;
+    let c: u32 = third.parse().ok()?;
+    // 四位开头是 `YYYY-MM-DD`，否则是 `M/D/YYYY`（月在前，不补零）。
+    let (year, month, day) = if first.len() == 4 {
+        (a, b, c)
+    } else {
+        (c as i64, a as u32, b)
+    };
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || !(1900..=3000).contains(&year) {
+        return None;
+    }
+    Some((year, month, day))
+}
+
+/// 公历日期 → 距 1970-01-01 的天数（Howard Hinnant 的 days_from_civil）。
+fn days_from_civil((year, month, day): (i64, u32, u32)) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = month as i64;
+    let d = day as i64;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// 拦截原因；`None` 表示放行。截止日**当天仍然可用**，与后台列表的「剩余 0 天 /
+/// 今天到期」口径一致。没设期限或格式认不出来也放行。
+fn license_block_reason(row: Option<&LicenseRow>, today_text: &str) -> Option<String> {
+    let row = row?;
+    let today = days_from_civil(parse_license_date(today_text)?);
+    if let Some(end) = parse_license_date(&row.license_end) {
+        if today > days_from_civil(end) {
+            return Some(format!(
+                "账号已于 {} 到期，请联系管理员续期",
+                row.license_end.trim()
+            ));
+        }
+    }
+    if let Some(start) = parse_license_date(&row.license_start) {
+        if today < days_from_civil(start) {
+            return Some(format!(
+                "账号未生效（{} 起可用）",
+                row.license_start.trim()
+            ));
+        }
+    }
+    None
+}
+
+fn load_license(connection: &Connection, account: &str) -> Option<LicenseRow> {
+    connection
+        .query_row(
+            "SELECT license_start, license_end FROM licenses WHERE account = ?1",
+            params![account],
+            |row| {
+                Ok(LicenseRow {
+                    license_start: row.get(0)?,
+                    license_end: row.get(1)?,
+                })
+            },
+        )
+        .ok()
+}
+
+fn load_manage_license(connection: &Connection, account: &str) -> Option<LicenseRow> {
+    connection
+        .query_row(
+            "SELECT license_start, license_end FROM manage_users WHERE account = ?1",
+            params![account],
+            |row| {
+                Ok(LicenseRow {
+                    license_start: row.get(0)?,
+                    license_end: row.get(1)?,
+                })
+            },
+        )
+        .ok()
+}
+
+/// 登录闸门的唯一入口：真实登录界面和 `--login` 截图脚本都走这里。
+///
+/// 先看后台下发的 `licenses`（管理员只有这一条），没有行再退回员工档案。
+/// 读不到库（纯种子模式）就不拦，宁可放行也不能把老板锁在门外。
+fn license_block_for(connection: Option<&Connection>, account: &str) -> Option<String> {
+    let connection = connection?;
+    let row = load_license(connection, account).or_else(|| load_manage_license(connection, account));
+    license_block_reason(row.as_ref(), &local_date_string())
 }
 
 impl App {
@@ -10452,5 +10600,126 @@ mod receipt_tests {
         assert_eq!(AVISO_LINES[0], "Revise su comprobante al ser");
         assert_eq!(AVISO_LINES[6], "reclamar y querer cobrar.");
         assert_eq!(AVISO_LINES[9], "NO SERA PAGADO");
+    }
+}
+
+/* ─────────────────── 登录许可：日期解析与拦截口径 ─────────────────── */
+
+#[cfg(test)]
+mod license_tests {
+    use super::*;
+
+    fn row(start: &str, end: &str) -> LicenseRow {
+        LicenseRow {
+            license_start: start.to_owned(),
+            license_end: end.to_owned(),
+        }
+    }
+
+    #[test]
+    fn parses_both_date_spellings() {
+        assert_eq!(parse_license_date("2/6/2027"), Some((2027, 2, 6)));
+        assert_eq!(parse_license_date("12/31/2026"), Some((2026, 12, 31)));
+        assert_eq!(parse_license_date("2027-02-06"), Some((2027, 2, 6)));
+        assert_eq!(parse_license_date(" 2026-12-14 "), Some((2026, 12, 14)));
+        assert_eq!(parse_license_date(""), None);
+        assert_eq!(parse_license_date("待设置"), None);
+        assert_eq!(parse_license_date("13/1/2027"), None);
+        assert_eq!(parse_license_date("2027/2/6/x"), None);
+    }
+
+    #[test]
+    fn day_arithmetic_crosses_years() {
+        assert_eq!(days_from_civil((1970, 1, 1)), 0);
+        assert_eq!(days_from_civil((2026, 12, 14)) - days_from_civil((2026, 12, 13)), 1);
+        assert_eq!(days_from_civil((2027, 1, 1)) - days_from_civil((2026, 12, 31)), 1);
+    }
+
+    #[test]
+    fn expiry_day_itself_is_still_allowed() {
+        let valid = row("2/6/2026", "2/6/2027");
+        assert_eq!(license_block_reason(Some(&valid), "2027-02-06"), None);
+        assert!(license_block_reason(Some(&valid), "2027-02-07").is_some());
+        assert_eq!(license_block_reason(Some(&valid), "2026-12-14"), None);
+    }
+
+    #[test]
+    fn not_yet_valid_and_missing_licence() {
+        let future = row("2027-01-01", "2027-12-31");
+        let reason = license_block_reason(Some(&future), "2026-12-14").unwrap_or_default();
+        assert!(reason.contains("未生效"), "got {reason}");
+        assert_eq!(license_block_reason(None, "2026-12-14"), None);
+    }
+
+    #[test]
+    fn broken_dates_never_lock_anyone_out() {
+        let junk = row("待设置", "");
+        assert_eq!(license_block_reason(Some(&junk), "2026-12-14"), None);
+    }
+
+    /// 走一遍真实的 SQL：`licenses` 是同步下来的镜像，列名/类型必须和 pull 对齐。
+    #[test]
+    fn reads_licence_row_from_the_sync_mirror() {
+        let connection = Connection::open_in_memory().expect("内存库");
+        connection
+            .execute_batch(
+                "CREATE TABLE licenses(
+                    account TEXT PRIMARY KEY,
+                    license_start TEXT NOT NULL,
+                    license_end TEXT NOT NULL,
+                    active INTEGER NOT NULL DEFAULT 1
+                );
+                CREATE TABLE manage_users(
+                    account TEXT PRIMARY KEY, name TEXT NOT NULL, commission TEXT NOT NULL,
+                    license_start TEXT NOT NULL, license_end TEXT NOT NULL,
+                    active INTEGER NOT NULL, position INTEGER NOT NULL
+                );
+                INSERT INTO licenses VALUES ('boss','2026-01-01','2026-03-01',1);
+                INSERT INTO manage_users VALUES ('c009','Nine','0.1','2026-01-01','3/1/2026',1,0);",
+            )
+            .expect("建表");
+
+        let boss = load_license(&connection, "boss").expect("管理员许可");
+        let reason = license_block_reason(Some(&boss), "2026-12-14").unwrap_or_default();
+        assert!(reason.contains("到期"), "got {reason}");
+
+        // 没有 licenses 行时退回员工档案行（新增账号还没来得及下发就是这样）。
+        assert!(load_license(&connection, "c009").is_none());
+        let staff = load_manage_license(&connection, "c009").expect("员工档案期限");
+        assert!(license_block_reason(Some(&staff), "2026-12-14").is_some());
+        assert_eq!(license_block_reason(Some(&staff), "2026-02-01"), None);
+    }
+
+    /// 完整走一遍登录闸门：真实建表 → 凭据通过 → 许可拦截。
+    #[test]
+    fn expired_account_is_rejected_at_login() {
+        let dir = std::env::temp_dir().join(format!("sb-license-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("sanbiao.db");
+        let _ = std::fs::remove_file(&path);
+        let connection = Connection::open(&path).expect("建库");
+        init_schema(&connection);
+        connection
+            .execute_batch(
+                "INSERT INTO accounts(username, password, store, role, position)
+                 VALUES ('c900','pw','中心店','employee',0);
+                 INSERT INTO licenses(account, license_start, license_end, active)
+                 VALUES ('c900','1/1/2026','12/1/2026',1);
+                 INSERT INTO accounts(username, password, store, role, position)
+                 VALUES ('c901','pw','中心店','employee',1);",
+            )
+            .expect("写入");
+
+        let accounts = load_accounts(Some(&connection));
+        let expired = authenticate_accounts(&accounts, "c900", "pw").expect("凭据本身是对的");
+        let row = load_license(&connection, &expired.username);
+        assert!(license_block_reason(row.as_ref(), "2026-12-14").is_some());
+
+        // 没有许可行（从没下发过）的账号照常放行，别把老板锁在门外。
+        let plain = authenticate_accounts(&accounts, "c901", "pw").expect("凭据通过");
+        let none = load_license(&connection, &plain.username);
+        assert_eq!(license_block_reason(none.as_ref(), "2026-12-14"), None);
+
+        let _ = std::fs::remove_file(&path);
     }
 }

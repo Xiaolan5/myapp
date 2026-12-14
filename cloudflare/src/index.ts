@@ -27,6 +27,9 @@ const TABLES: Record<string, TableMeta> = {
     cols: ['account', 'name', 'commission', 'license_start', 'license_end', 'active', 'position'],
   },
   user_limits: { pk: ['account', 'digits'], cols: ['account', 'digits', 'limit_value'] },
+  // 后台下发的登录许可，App 端只读。登录时 App 优先看它，没有行再退回
+  // manage_users 的期限（员工的档案行里也存了一份，供用户管理页显示）。
+  licenses: { pk: ['account'], cols: ['account', 'license_start', 'license_end', 'active'] },
   orders: {
     pk: ['id'],
     cols: ['id', 'date', 'seller', 'customer', 'total', 'commission', 'redeemed'],

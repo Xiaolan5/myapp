@@ -39,6 +39,18 @@ CREATE TABLE IF NOT EXISTS user_limits (
     PRIMARY KEY (account, digits)
 );
 
+-- 后台下发的登录许可，App 端只读。登录时 App 优先看这张表，没有行再退回
+-- manage_users 的期限（员工的档案行里也存着一份，供用户管理页显示）。
+CREATE TABLE IF NOT EXISTS licenses (
+    account       TEXT PRIMARY KEY,
+    license_start TEXT NOT NULL,
+    license_end   TEXT NOT NULL,
+    active        INTEGER NOT NULL DEFAULT 1,
+    updated_at    INTEGER NOT NULL,
+    deleted       INTEGER NOT NULL DEFAULT 0,
+    device_id     TEXT NOT NULL DEFAULT ''
+);
+
 CREATE TABLE IF NOT EXISTS orders (
     id         TEXT PRIMARY KEY,
     date       TEXT NOT NULL,
@@ -106,6 +118,7 @@ CREATE INDEX IF NOT EXISTS idx_tickets_updated     ON tickets(updated_at);
 CREATE INDEX IF NOT EXISTS idx_accounts_updated    ON accounts(updated_at);
 CREATE INDEX IF NOT EXISTS idx_users_updated       ON manage_users(updated_at);
 CREATE INDEX IF NOT EXISTS idx_limits_updated      ON user_limits(updated_at);
+CREATE INDEX IF NOT EXISTS idx_licenses_updated    ON licenses(updated_at);
 CREATE INDEX IF NOT EXISTS idx_sellers_updated     ON sellers(updated_at);
 CREATE INDEX IF NOT EXISTS idx_stores_updated      ON stores(updated_at);
 CREATE INDEX IF NOT EXISTS idx_settings_updated    ON settings(updated_at);
