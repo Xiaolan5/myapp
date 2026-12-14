@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>三标捞多D · 后台管理</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<!-- ───────────────────────── 登录 ───────────────────────── -->
+<section class="login" id="login-view" hidden>
+  <div class="login-art">
+    <div class="art-inner">
+      <div class="logo-row">
+        <div class="logo">三标</div>
+        <div class="logo-text">三标捞多D<small>会员后台</small></div>
+      </div>
+      <h1>把会员、权限与有效期<br>收在一张表里。</h1>
+      <p class="art-sub">管理员与员工两级账号，创建即生效，到期自动标红。数据与 App 的账号体系同构，后续可整行推到云端。</p>
+      <ul class="art-points">
+        <li><span></span>创建管理员 / 员工账号，设置登录密码</li>
+        <li><span></span>账号有效期、剩余天数与到期回收</li>
+        <li><span></span>启用 / 停用、软删除，操作全程留痕</li>
+      </ul>
+    </div>
+    <div class="art-foot">sanbiao-lite · admin console</div>
+  </div>
+
+  <div class="login-panel">
+    <form class="login-card" id="login-form" autocomplete="on">
+      <h2>后台登录</h2>
+      <p class="muted">仅限后台管理员账号</p>
+      <label class="field">
+        <span>账号</span>
+        <input id="login-user" name="username" type="text" autocomplete="username" placeholder="admin" required autofocus>
+      </label>
+      <label class="field">
+        <span>密码</span>
+        <input id="login-pass" name="password" type="password" autocomplete="current-password" placeholder="••••••" required>
+      </label>
+      <p class="form-error" id="login-error" hidden></p>
+      <button class="btn primary block" type="submit" id="login-submit">登录</button>
+      <p class="muted tiny center">默认账号 admin / 123456 · 登录后请立即修改</p>
+    </form>
+  </div>
+</section>
+
+<!-- ───────────────────────── 后台 ───────────────────────── -->
+<div class="app" id="app-view" hidden>
+  <div class="rail-scrim" id="rail-scrim"></div>
+
+  <aside class="rail" id="rail">
+    <div class="rail-brand">
+      <div class="logo small">三标</div>
+      <div class="rail-brand-text">三标捞多D<small>后台管理</small></div>
+    </div>
+
+    <nav class="rail-nav">
+      <p class="rail-group">会员</p>
+      <button class="nav-item active" data-view="all">
+        <svg viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/></svg>
+        <span>全部会员</span><em id="count-all">0</em>
+      </button>
+      <button class="nav-item" data-view="admin">
+        <svg viewBox="0 0 24 24"><path d="M12 3l7 3v6c0 4.2-2.9 7.6-7 9-4.1-1.4-7-4.8-7-9V6l7-3z"/><path d="M9.5 12l1.8 1.8 3.4-3.6"/></svg>
+        <span>管理员</span><em id="count-admin">0</em>
+      </button>
+      <button class="nav-item" data-view="employee">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.6"/><path d="M5 20c0-3.3 3.1-5.6 7-5.6s7 2.3 7 5.6"/></svg>
+        <span>员工</span><em id="count-employee">0</em>
+      </button>
+
+      <p class="rail-group">系统</p>
+      <button class="nav-item" data-view="sync">
+        <svg viewBox="0 0 24 24"><path d="M6 17h11a3.5 3.5 0 0 0 .4-6.98A5 5 0 0 0 7.7 8.5 3.75 3.75 0 0 0 6 17z"/><path d="M9.5 13.5l2 2 3.5-3.5"/></svg>
+        <span>云同步</span><em id="sync-badge" hidden>0</em>
+      </button>
+      <button class="nav-item" data-view="settings">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v2.4M12 18.8v2.4M4.9 4.9l1.7 1.7M17.4 17.4l1.7 1.7M2.8 12h2.4M18.8 12h2.4M4.9 19.1l1.7-1.7M17.4 6.6l1.7-1.7"/></svg>
+        <span>账号设置</span>
+      </button>
+      <button class="nav-item" data-view="audit">
+        <svg viewBox="0 0 24 24"><path d="M5 4h11l3 3v13H5z"/><path d="M9 11h6M9 15h6M9 7h3"/></svg>
+        <span>操作记录</span>
+      </button>
+    </nav>
+
+    <div class="rail-foot">
+      <div class="me">
+        <div class="avatar" id="me-avatar">管</div>
+        <div class="me-text"><b id="me-name">管理员</b><small id="me-role">后台管理员</small></div>
+      </div>
+      <button class="icon-btn ghost" id="logout-btn" title="退出登录">
+        <svg viewBox="0 0 24 24"><path d="M10 12h10M16 8l4 4-4 4"/><path d="M14 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h8"/></svg>
+      </button>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <button class="icon-btn menu-btn" id="menu-btn" title="菜单">
+        <svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+      </button>
+      <div class="topbar-text">
+        <h1 id="page-title">全部会员</h1>
+        <p id="page-sub">管理员与员工账号、有效期与状态</p>
+      </div>
+      <button class="btn primary" id="new-member-btn">
+        <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>新增会员
+      </button>
+    </header>
+
+    <section class="content" id="view-members">
+      <div class="stat-row">
+        <div class="stat"><span>会员总数</span><b id="stat-total">0</b><small id="stat-total-sub">—</small></div>
+        <div class="stat"><span>管理员</span><b id="stat-admins">0</b><small>Staff 创始账号</small></div>
+        <div class="stat"><span>启用中</span><b id="stat-active">0</b><small id="stat-active-sub">—</small></div>
+        <div class="stat warn"><span>30 天内到期</span><b id="stat-expiring">0</b><small id="stat-expiring-sub">—</small></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <div class="search">
+            <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.6-3.6"/></svg>
+            <input id="search-input" type="search" placeholder="搜索姓名、账号或门店">
+          </div>
+          <div class="seg" id="role-seg">
+            <button class="on" data-role="">全部</button>
+            <button data-role="admin">管理员</button>
+            <button data-role="employee">员工</button>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="members">
+            <thead>
+              <tr>
+                <th>会员</th><th>类型</th><th>门店</th><th>佣金</th>
+                <th>有效期</th><th>状态</th><th class="right">操作</th>
+              </tr>
+            </thead>
+            <tbody id="member-body"></tbody>
+          </table>
+          <div class="empty" id="member-empty" hidden>
+            <div class="empty-mark">◎</div>
+            <p>还没有符合条件的会员</p>
+            <button class="btn ghost" id="empty-new">新增一个</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="content" id="view-settings" hidden>
+      <div class="panel narrow">
+        <h2 class="panel-title">修改后台密码</h2>
+        <p class="muted">这是后台登录密码，与会员在 App 里用的密码相互独立。修改后其他端的登录状态不受影响。</p>
+        <form id="password-form" class="stack">
+          <label class="field"><span>原密码</span><input type="password" id="pw-old" autocomplete="current-password" required></label>
+          <label class="field"><span>新密码</span><input type="password" id="pw-new" autocomplete="new-password" minlength="6" required></label>
+          <label class="field"><span>确认新密码</span><input type="password" id="pw-new2" autocomplete="new-password" minlength="6" required></label>
+          <p class="form-error" id="pw-error" hidden></p>
+          <button class="btn primary" type="submit">保存新密码</button>
+        </form>
+      </div>
+    </section>
+
+    <section class="content" id="view-sync" hidden>
+      <div class="sync-grid">
+        <div class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">云端连接</h2>
+            <span class="pill" id="sync-pill">未配置</span>
+          </div>
+          <form id="sync-form" class="sync-body">
+            <label class="field">
+              <span>Worker 地址</span>
+              <input id="s-url" placeholder="https://sanbiao-lite-sync.xxxx.workers.dev" spellcheck="false">
+            </label>
+            <label class="field">
+              <span>同步令牌</span>
+              <input id="s-token" placeholder="未设置" autocomplete="off" spellcheck="false">
+              <p class="hint">与 cloudflare/.dev.vars 里的 SYNC_TOKEN 一致。已保存时显示打码值，留空表示不改。</p>
+            </label>
+            <label class="field">
+              <span>出网代理（可选）</span>
+              <input id="s-proxy" placeholder="socks5h://127.0.0.1:1080" spellcheck="false">
+              <p class="hint">国内直连 *.workers.dev 会被重置，填本机 SOCKS5 即可；留空走直连。</p>
+            </label>
+            <label class="switch-row">
+              <span>自动推送<small>保存会员后立刻把改动推到云端</small></span>
+              <input type="checkbox" id="s-enabled"><i class="switch"></i>
+            </label>
+            <div class="row-btns">
+              <button class="btn primary" type="submit">保存配置</button>
+              <button class="btn ghost" type="button" id="sync-test">测试连接</button>
+              <button class="btn ghost" type="button" id="sync-run">立即同步</button>
+            </div>
+            <p class="form-error" id="sync-error" hidden></p>
+            <p class="sync-note">「立即同步」= 先从云端拉取（首次会把云端现有账号导进来，覆盖从没编辑过的示例数据），再把本地待推的改动推上去。</p>
+          </form>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">同步状态</h2>
+            <span class="muted tiny" id="sync-via"></span>
+          </div>
+          <ul class="kv-list" id="sync-facts"></ul>
+        </div>
+      </div>
+    </section>
+
+    <section class="content" id="view-audit" hidden>
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">最近操作</h2>
+          <span class="muted tiny">仅保留本机记录</span>
+        </div>
+        <ul class="audit-list" id="audit-list"></ul>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- ───────────────────────── 会员弹窗 ───────────────────────── -->
+<div class="modal-mask" id="member-modal" hidden>
+  <div class="modal" role="dialog" aria-modal="true">
+    <header class="modal-head">
+      <h3 id="member-modal-title">新增会员</h3>
+      <button class="icon-btn ghost" data-close title="关闭">
+        <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </header>
+    <form id="member-form" class="modal-body">
+      <div class="field">
+        <span>账号类型</span>
+        <div class="seg big" id="role-pick">
+          <button type="button" data-role="employee" class="on">员工</button>
+          <button type="button" data-role="admin">管理员</button>
+        </div>
+        <p class="hint" id="role-hint">员工只能使用落单、兑奖等销售流程；管理员可进「用户管理」「月度总结」。</p>
+      </div>
+
+      <div class="grid-2">
+        <label class="field"><span>姓名</span><input id="f-name" maxlength="32" placeholder="如 红姐" required></label>
+        <label class="field"><span>登录账号</span><input id="f-account" maxlength="32" placeholder="如 c005" required></label>
+      </div>
+
+      <label class="field">
+        <span>登录密码</span>
+        <input id="f-password" type="text" autocomplete="off" placeholder="设置初始密码">
+        <p class="hint" id="password-hint">留空则保持原密码不变</p>
+      </label>
+
+      <div class="grid-2">
+        <label class="field"><span>门店</span><input id="f-store" maxlength="32" placeholder="中心店" value="中心店"></label>
+        <label class="field"><span>佣金比例</span><input id="f-commission" inputmode="decimal" placeholder="0.12" value="0.12"></label>
+      </div>
+
+      <div class="grid-2" id="limit-row">
+        <label class="field"><span>2 位数限额</span><input id="f-limit-two" inputmode="numeric" value="200"><p class="hint">App 里「2 位数限制」，0 表示不限这一档</p></label>
+        <label class="field"><span>4 位数限额</span><input id="f-limit-four" inputmode="numeric" value="10"><p class="hint">App 里「4 位数限制」</p></label>
+      </div>
+
+      <div class="field">
+        <span>账号有效期</span>
+        <div class="date-row">
+          <label class="date"><input id="f-start" type="date" required></label>
+          <span class="dash">→</span>
+          <label class="date"><input id="f-end" type="date" required></label>
+        </div>
+        <div class="quick-row">
+          <button type="button" class="chip" data-days="90">3 个月</button>
+          <button type="button" class="chip" data-days="180">半年</button>
+          <button type="button" class="chip" data-days="365">1 年</button>
+          <button type="button" class="chip" data-days="1095">3 年</button>
+          <span class="chip-note" id="days-preview">剩余 — 天</span>
+        </div>
+      </div>
+
+      <label class="field"><span>备注</span><input id="f-note" maxlength="200" placeholder="可选，例如 介绍人 / 岗位"></label>
+
+      <label class="switch-row">
+        <span>启用账号<small>停用后无法登录 App，但记录保留</small></span>
+        <input type="checkbox" id="f-active" checked>
+        <i class="switch"></i>
+      </label>
+
+      <p class="form-error" id="member-error" hidden></p>
+
+      <footer class="modal-foot">
+        <button type="button" class="btn ghost" data-close>取消</button>
+        <button type="submit" class="btn primary" id="member-save">保存</button>
+      </footer>
+    </form>
+  </div>
+</div>
+
+<!-- ───────────────────────── 删除确认 ───────────────────────── -->
+<div class="modal-mask" id="confirm-modal" hidden>
+  <div class="modal small" role="alertdialog" aria-modal="true">
+    <div class="confirm-icon">
+      <svg viewBox="0 0 24 24"><path d="M12 8v5M12 16.6v.4"/><circle cx="12" cy="12" r="9"/></svg>
+    </div>
+    <h3 id="confirm-title">删除会员</h3>
+    <p class="muted" id="confirm-text">删除后该账号无法登录，记录会保留在数据库里。</p>
+    <footer class="modal-foot center">
+      <button type="button" class="btn ghost" data-close>取消</button>
+      <button type="button" class="btn danger" id="confirm-ok">确认删除</button>
+    </footer>
+  </div>
+</div>
+
+<div class="toast" id="toast" hidden></div>
+
+<script src="/app.js"></script>
+</body>
+</html>

@@ -50,6 +50,10 @@ checks/
 # 真实配置里有 D1 的 database_id；仓库里放的是 wrangler.example.toml
 /cloudflare/wrangler.toml
 
+# ------------------------------------------------------------ 后台管理（admin/）
+# 本地库、会话密钥与首次启动的初始账号都不入库
+/admin/data/
+
 # ------------------------------------------- 逆向取证工作区（与产品代码无关）
 /investigation.cany/
 /craft.json
