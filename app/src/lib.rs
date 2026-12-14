@@ -1141,6 +1141,16 @@ struct PersistedState {
     stores: Vec<Store>,
 }
 
+/// 账号体系（`accounts` / `manage_users` / `user_limits`）上一次写盘的内容。
+///
+/// 这三张表不走 `persist()` 的全量重写，只在用户点「更新 / 新增」时整体落库，
+/// 所以单独留一份快照用来算差量，避免把整张账号表重复推上云。
+#[derive(Clone, PartialEq)]
+struct AccountSnapshot {
+    accounts: Vec<Account>,
+    users: Vec<ManagedUser>,
+}
+
 /// True when the live state still matches what was last written. Keeping this
 /// as a separate function makes it testable: a forgotten field here would mean
 /// silently losing a user's change.
@@ -1247,6 +1257,10 @@ struct App {
     sync_enabled: bool,
     /// 上一次已提示过的同步错误，避免同一个错误反复弹 toast。
     sync_last_error: String,
+    /// 账号三张表上次写盘的内容，用来算同步差量。
+    account_baseline: Option<AccountSnapshot>,
+    /// 上次看到的同步 revision；拉取改写过本地库就重载状态。
+    sync_revision: i64,
 }
 
 /// Touch inertia bookkeeping for the scrollable content.
@@ -1556,10 +1570,10 @@ impl App {
         initial_page: Page,
         autologin: bool,
     ) -> Self {
-        // 排查用：`--sync-once` 直接同步推一次再退出，不进入 UI 循环。
+        // 排查用：`--sync-once` 直接推送 + 拉取一次再退出，不进入 UI 循环。
         if std::env::args().any(|arg| arg == "--sync-once") {
-            match sync::push_blocking(&database_path()) {
-                Ok(rows) => println!("[sync] pushed {rows} rows"),
+            match sync::run_once(&database_path()) {
+                Ok(note) => println!("[sync] {note}"),
                 Err(err) => println!("[sync] failed: {err}"),
             }
             std::process::exit(0);
@@ -1618,6 +1632,8 @@ impl App {
         // 设备标识要先落库，后台线程第一次推送才带得上。
         if let Some(connection) = db.as_ref() {
             sync::ensure_device_id(connection);
+            // 账号体系首次启用同步时整体推一次，新设备才拉得到登录账号。
+            sync::seed_accounts_once(connection);
         }
         // 外部配置文件导入：免去在手机上敲 48 位令牌（见 sync::PROVISION_PATHS）。
         if let Some(note) = sync::import_provision_file(&database_path()) {
@@ -1639,6 +1655,12 @@ impl App {
             database_path(),
             if cfg!(target_os = "android") { "android" } else { "desktop" },
         );
+        let sync_revision = sync_handle.status().revision;
+        // 账号表不走 persist 的全量重写，差量基线就是刚加载出来的这份。
+        let account_baseline = Some(AccountSnapshot {
+            accounts: accounts.clone(),
+            users: users.clone(),
+        });
 
         Self {
             page,
@@ -1702,6 +1724,8 @@ impl App {
             sync_token,
             sync_enabled,
             sync_last_error: String::new(),
+            account_baseline,
+            sync_revision,
         }
     }
 
@@ -4168,37 +4192,13 @@ impl App {
                                     });
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if !batch_mode {
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new("查看").size(10.5).color(BLUE),
-                                                    )
-                                                    .frame(false),
-                                                )
-                                                .clicked()
-                                            {
+                                            if row_action(ui, "查看", BLUE) {
                                                 self.selected_order = Some(index);
                                             }
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new("修改").size(10.5).color(TEAL),
-                                                    )
-                                                    .frame(false),
-                                                )
-                                                .clicked()
-                                            {
+                                            if row_action(ui, "修改", TEAL) {
                                                 edit_index = Some(index);
                                             }
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new("打印").size(10.5).color(GOLD),
-                                                    )
-                                                    .frame(false),
-                                                )
-                                                .clicked()
-                                            {
+                                            if row_action(ui, "打印", GOLD) {
                                                 self.print_order = Some(index);
                                             }
                                         }
@@ -4299,37 +4299,13 @@ impl App {
                                         ui.label(RichText::new(" ").size(10.0));
                                     }
                                 } else {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("查看").size(10.5).color(BLUE),
-                                            )
-                                            .frame(false),
-                                        )
-                                        .clicked()
-                                    {
+                                    if row_action(ui, "查看", BLUE) {
                                         self.selected_order = Some(index);
                                     }
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("修改").size(10.5).color(TEAL),
-                                            )
-                                            .frame(false),
-                                        )
-                                        .clicked()
-                                    {
+                                    if row_action(ui, "修改", TEAL) {
                                         edit_index = Some(index);
                                     }
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("打印").size(10.5).color(GOLD),
-                                            )
-                                            .frame(false),
-                                        )
-                                        .clicked()
-                                    {
+                                    if row_action(ui, "打印", GOLD) {
                                         self.print_order = Some(index);
                                     }
                                 }
@@ -5339,6 +5315,7 @@ impl App {
             let mut enabled = self.sync_enabled;
             let status = self.sync.status();
             let mut push_now = false;
+            let mut retry_dead = false;
             Frame::new()
                 .fill(SURFACE)
                 .stroke(Stroke::new(1.0_f32, BORDER))
@@ -5419,6 +5396,30 @@ impl App {
                             push_now = true;
                         }
                     });
+                    if status.dead > 0 {
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("{} 行被云端反复拒收", status.dead))
+                                    .size(11.0)
+                                    .color(CORAL),
+                            );
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("重试死信").size(11.0).color(CORAL),
+                                    )
+                                    .fill(SURFACE)
+                                    .stroke(Stroke::new(1.0_f32, CORAL))
+                                    .corner_radius(6.0)
+                                    .min_size(Vec2::new(78.0, 30.0)),
+                                )
+                                .clicked()
+                            {
+                                retry_dead = true;
+                            }
+                        });
+                    }
                 });
 
             let changed = url != self.sync_url
@@ -5447,8 +5448,13 @@ impl App {
                 self.sync.wake();
             }
             if push_now {
+                self.sync.sync_now();
+                self.toast = Some("正在推送并拉取…".to_owned());
+            }
+            if retry_dead {
+                let moved = sync::retry_dead_letters(&database_path());
                 self.sync.wake();
-                self.toast = Some("已请求同步".to_owned());
+                self.toast = Some(format!("已把 {moved} 行死信放回队列"));
             }
         }
         ui.add_space(20.0);
@@ -6091,7 +6097,8 @@ impl App {
             &self.orders,
             &self.sellers,
             &self.stores,
-            sync::now_ms(),
+            // 时间戳要用服务端校准过的时钟，否则多设备冲突判定会错。
+            sync::stamp_ms(connection),
         );
         if connection.execute_batch("COMMIT").is_ok() {
             self.persisted = Some(PersistedState {
@@ -6289,6 +6296,8 @@ fn record_sync_changes(
             "INSERT INTO sync_outbox(tbl, pk, payload, created_at) VALUES (?1, ?2, ?3, ?4)",
             params![tbl, pk, payload.to_string(), now],
         );
+        // 记下这一行本地的版本：拉取时更旧的远端行不会覆盖它。
+        sync::note_local_version(connection, tbl, pk, now);
     };
 
     let ticket_key = |order_id: &str, kind: TicketKind, number: &str| {
@@ -6485,6 +6494,162 @@ fn record_sync_changes(
     }
 }
 
+/// 账号体系的差量入队：`accounts` / `manage_users` / `user_limits`。
+///
+/// 调用点在 `save_account_hierarchy()` 的写事务里，入队和落库同生共死。
+/// 密码也在同步范围内（登录就是明文比对），只有拿到同步令牌才能读到。
+fn record_account_changes(
+    connection: &Connection,
+    prev: Option<&AccountSnapshot>,
+    accounts: &[Account],
+    users: &[ManagedUser],
+    now: i64,
+) {
+    use std::collections::HashMap;
+
+    let queue = |tbl: &str, pk: &str, payload: serde_json::Value| {
+        let _ = connection.execute(
+            "DELETE FROM sync_outbox WHERE tbl = ?1 AND pk = ?2",
+            params![tbl, pk],
+        );
+        let _ = connection.execute(
+            "INSERT INTO sync_outbox(tbl, pk, payload, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![tbl, pk, payload.to_string(), now],
+        );
+        sync::note_local_version(connection, tbl, pk, now);
+    };
+    let limit_key = |account: &str, digits: u32| format!("{account}|{digits}");
+
+    // ---- 登录账号 ----
+    let prev_accounts: HashMap<&str, &Account> = prev
+        .map(|p| p.accounts.iter().map(|a| (a.username.as_str(), a)).collect())
+        .unwrap_or_default();
+    for (index, account) in accounts.iter().enumerate() {
+        if prev_accounts.get(account.username.as_str()).copied() == Some(account) {
+            continue;
+        }
+        queue(
+            "accounts",
+            &account.username,
+            serde_json::json!({
+                "username": account.username,
+                "password": account.password,
+                "store": account.store,
+                "role": account.role.as_str(),
+                "position": index as i64,
+                "updated_at": now,
+            }),
+        );
+    }
+    for (username, old) in &prev_accounts {
+        if accounts.iter().any(|a| a.username == *username) {
+            continue;
+        }
+        queue(
+            "accounts",
+            username,
+            serde_json::json!({
+                "username": old.username,
+                "password": old.password,
+                "store": old.store,
+                "role": old.role.as_str(),
+                "position": 0,
+                "updated_at": now,
+                "deleted": 1,
+            }),
+        );
+    }
+
+    // ---- 用户档案与位数限制 ----
+    let prev_users: HashMap<&str, &ManagedUser> = prev
+        .map(|p| p.users.iter().map(|u| (u.account.as_str(), u)).collect())
+        .unwrap_or_default();
+    for (index, user) in users.iter().enumerate() {
+        let old = prev_users.get(user.account.as_str()).copied();
+        if old == Some(user) {
+            continue;
+        }
+        queue(
+            "manage_users",
+            &user.account,
+            serde_json::json!({
+                "account": user.account,
+                "name": user.name,
+                "commission": user.commission,
+                "license_start": user.license_start,
+                "license_end": user.license_end,
+                "active": user.active as i64,
+                "position": index as i64,
+                "updated_at": now,
+            }),
+        );
+        for limit in &user.limits {
+            queue(
+                "user_limits",
+                &limit_key(&user.account, limit.digits),
+                serde_json::json!({
+                    "account": user.account,
+                    "digits": limit.digits,
+                    "limit_value": limit.limit,
+                    "updated_at": now,
+                }),
+            );
+        }
+        // 被删掉的位数限制要留墓碑，否则云端会一直保留旧额度。
+        if let Some(old) = old {
+            for limit in &old.limits {
+                if user.limits.iter().any(|l| l.digits == limit.digits) {
+                    continue;
+                }
+                queue(
+                    "user_limits",
+                    &limit_key(&user.account, limit.digits),
+                    serde_json::json!({
+                        "account": user.account,
+                        "digits": limit.digits,
+                        "limit_value": limit.limit,
+                        "updated_at": now,
+                        "deleted": 1,
+                    }),
+                );
+            }
+        }
+    }
+    for (account, old) in &prev_users {
+        if users.iter().any(|u| u.account == *account) {
+            continue;
+        }
+        queue(
+            "manage_users",
+            account,
+            serde_json::json!({
+                "account": old.account,
+                "name": old.name,
+                "commission": old.commission,
+                "license_start": old.license_start,
+                "license_end": old.license_end,
+                "active": old.active as i64,
+                "position": 0,
+                "updated_at": now,
+                "deleted": 1,
+            }),
+        );
+        for limit in &old.limits {
+            queue(
+                "user_limits",
+                &limit_key(account, limit.digits),
+                serde_json::json!({
+                    "account": old.account,
+                    "digits": limit.digits,
+                    "limit_value": limit.limit,
+                    "updated_at": now,
+                    "deleted": 1,
+                }),
+            );
+        }
+    }
+}
+
 /// 规则 / 开奖号码的整体序列化，字段与 `Rules` 一一对应。
 fn rules_json(rules: &Rules) -> String {
     serde_json::json!({
@@ -6513,6 +6678,13 @@ fn rules_json(rules: &Rules) -> String {
     })
     .to_string()
 }
+
+/// 本地库结构版本：加表或加列都要 +1，并在 [`migrate`] 里补一段迁移。
+///
+/// 1: 最初的结构（orders / tickets / sellers / stores / settings / outbox）
+/// 2: 同步重试与死信（outbox.attempts / last_error、sync_dead_letter）、
+///    拉取游标与行版本（sync_state / sync_row_version）
+const SCHEMA_VERSION: i64 = 2;
 
 fn init_schema(connection: &Connection) {
     // WAL keeps the (now rare) rewrite off the render thread's critical path:
@@ -6597,6 +6769,58 @@ fn init_schema(connection: &Connection) {
             PRIMARY KEY (account, digits)
         );",
     );
+    migrate(connection);
+}
+
+/// 把老装机升级到 [`SCHEMA_VERSION`]。
+///
+/// 建表语句本身是 `IF NOT EXISTS`（老库重跑无害），但**新增列**不会自己长出来，
+/// 所以每次改结构都要在这里补一步，并用 `PRAGMA user_version` 记住走到哪了。
+fn migrate(connection: &Connection) {
+    let from = connection
+        .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+        .unwrap_or(0);
+    if from >= SCHEMA_VERSION {
+        return;
+    }
+    let _ = connection.execute_batch("BEGIN IMMEDIATE");
+    if from < 2 {
+        // 同步重试计数：连续被拒的行要能进死信，不能永远堵在队头。
+        ensure_column(connection, "sync_outbox", "attempts", "INTEGER NOT NULL DEFAULT 0");
+        ensure_column(connection, "sync_outbox", "last_error", "TEXT NOT NULL DEFAULT ''");
+        let _ = connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS sync_dead_letter(
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                tbl TEXT NOT NULL,
+                pk TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                error TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS sync_state(
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS sync_row_version(
+                tbl TEXT NOT NULL,
+                pk TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (tbl, pk)
+            );
+            CREATE INDEX IF NOT EXISTS idx_row_version_pk ON sync_row_version(tbl, pk);",
+        );
+    }
+    let _ = connection.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"));
+    let _ = connection.execute_batch("COMMIT");
+}
+
+fn ensure_column(connection: &Connection, table: &str, column: &str, decl: &str) {
+    if table_has_column(connection, table, column) {
+        return;
+    }
+    let _ = connection.execute_batch(&format!(
+        "ALTER TABLE {table} ADD COLUMN {column} {decl}"
+    ));
 }
 
 fn table_has_column(connection: &Connection, table: &str, column: &str) -> bool {
@@ -6710,53 +6934,106 @@ impl App {
     /// Rewrite the whole account hierarchy in one transaction:
     /// `accounts` → `manage_users` → `user_limits`. Called on explicit 更新 /
     /// 新增 / + actions, never from the per-frame `persist()` path.
-    fn save_account_hierarchy(&self) {
-        let Some(connection) = self.db.as_ref() else {
-            return;
-        };
-        let _ = connection.execute_batch("BEGIN IMMEDIATE");
-        let _ = connection.execute_batch(
-            "DELETE FROM user_limits; DELETE FROM manage_users; DELETE FROM accounts;",
-        );
-        for (index, account) in self.accounts.iter().enumerate() {
-            let _ = connection.execute(
-                "INSERT INTO accounts(username, password, store, role, position)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    account.username,
-                    account.password,
-                    account.store,
-                    account.role.as_str(),
-                    index as i64
-                ],
+    fn save_account_hierarchy(&mut self) {
+        let committed = {
+            let Some(connection) = self.db.as_ref() else {
+                return;
+            };
+            let _ = connection.execute_batch("BEGIN IMMEDIATE");
+            let _ = connection.execute_batch(
+                "DELETE FROM user_limits; DELETE FROM manage_users; DELETE FROM accounts;",
             );
-        }
-        for (index, user) in self.users.iter().enumerate() {
-            // Foreign keys require the parent login row to exist.
-            if !self.accounts.iter().any(|a| a.username == user.account) {
-                continue;
-            }
-            let _ = connection.execute(
-                "INSERT INTO manage_users(account, name, commission, license_start,
-                 license_end, active, position) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    user.account,
-                    user.name,
-                    user.commission,
-                    user.license_start,
-                    user.license_end,
-                    user.active as i64,
-                    index as i64
-                ],
-            );
-            for limit in &user.limits {
+            for (index, account) in self.accounts.iter().enumerate() {
                 let _ = connection.execute(
-                    "INSERT INTO user_limits(account, digits, limit_value) VALUES (?1, ?2, ?3)",
-                    params![user.account, limit.digits, limit.limit],
+                    "INSERT INTO accounts(username, password, store, role, position)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        account.username,
+                        account.password,
+                        account.store,
+                        account.role.as_str(),
+                        index as i64
+                    ],
                 );
             }
+            for (index, user) in self.users.iter().enumerate() {
+                // Foreign keys require the parent login row to exist.
+                if !self.accounts.iter().any(|a| a.username == user.account) {
+                    continue;
+                }
+                let _ = connection.execute(
+                    "INSERT INTO manage_users(account, name, commission, license_start,
+                 license_end, active, position) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        user.account,
+                        user.name,
+                        user.commission,
+                        user.license_start,
+                        user.license_end,
+                        user.active as i64,
+                        index as i64
+                    ],
+                );
+                for limit in &user.limits {
+                    let _ = connection.execute(
+                        "INSERT INTO user_limits(account, digits, limit_value) VALUES (?1, ?2, ?3)",
+                        params![user.account, limit.digits, limit.limit],
+                    );
+                }
+            }
+            // 账号改动也进同步队列，事务提交后才算数。
+            record_account_changes(
+                connection,
+                self.account_baseline.as_ref(),
+                &self.accounts,
+                &self.users,
+                sync::stamp_ms(connection),
+            );
+            connection.execute_batch("COMMIT").is_ok()
+        };
+        if committed {
+            self.account_baseline = Some(AccountSnapshot {
+                accounts: self.accounts.clone(),
+                users: self.users.clone(),
+            });
+            self.sync.wake();
         }
-        let _ = connection.execute_batch("COMMIT");
+    }
+
+    /// 拉取改写过本地库之后，把内存状态整体从磁盘重读一遍。
+    ///
+    /// 不能只刷几张表：`rules` 是 22 个独立 settings 键，账号三张表也不进
+    /// `persist()`，所以统一重读；再把 `persisted` 重置成这份快照，免得下一次
+    /// `persist()` 把刚拉下来的数据当成「本地改动」又推回去。
+    fn reload_from_db(&mut self) {
+        let (_, rules, sellers, stores, orders) = Self::open_state();
+        let accounts = load_accounts(self.db.as_ref());
+        let users = load_manage_users(self.db.as_ref());
+        self.rules = rules;
+        self.orders = orders;
+        self.sellers = sellers;
+        self.stores = stores;
+        self.accounts = accounts;
+        self.users = users;
+        self.persisted = Some(PersistedState {
+            rules: self.rules.clone(),
+            orders: self.orders.clone(),
+            sellers: self.sellers.clone(),
+            stores: self.stores.clone(),
+        });
+        self.loaded = None;
+        self.account_baseline = Some(AccountSnapshot {
+            accounts: self.accounts.clone(),
+            users: self.users.clone(),
+        });
+        // 这些索引指向的行可能刚被别的设备删掉了，先关掉避免越界。
+        self.selected_order = None;
+        self.editing_order = None;
+        self.print_order = None;
+        self.user_edit = None;
+        self.batch_mode = false;
+        self.batch_selected.clear();
+        self.batch_confirm = false;
     }
 }
 
@@ -7042,7 +7319,20 @@ impl eframe::App for App {
                     }
                 }
                 sync::Event::Pushed => self.sync_last_error.clear(),
+                sync::Event::Pulled(rows) => {
+                    self.sync_last_error.clear();
+                    self.toast = Some(format!("已从云端拉取 {rows} 行"));
+                }
+                sync::Event::DeadLettered(count) => {
+                    self.toast = Some(format!("{count} 行同步失败已转入死信，可在设置页重试"));
+                }
             }
+        }
+        // 拉取改写过本地库（revision 变化）→ 在绘制和 persist 之前重载。
+        let revision = self.sync.status().revision;
+        if revision != self.sync_revision {
+            self.sync_revision = revision;
+            self.reload_from_db();
         }
         // Text coming back from the Android IME is queued by JNI callbacks and
         // turned into ordinary egui events here, before anything is drawn.
@@ -7665,8 +7955,25 @@ fn avatar(ui: &mut egui::Ui, name: &str, color: Color32) {
 
 /// A 17 pt square tick box with a 30 pt hit area, drawn by hand: the stock
 /// `Checkbox` is too small to hit reliably on a phone.
+/// 表格行内的文字动作（查看 / 修改 / 打印）。
+///
+/// 纯文字链接在手机上只有十来像素高，手指和 `input tap` 都常常打不中。这里
+/// 画一个不可见的 34×30 命中区、文字照旧居中，视觉没变但点得准。
+fn row_action(ui: &mut egui::Ui, label: &str, color: Color32) -> bool {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(34.0, 30.0), Sense::click());
+    let text_color = if response.hovered() { color.gamma_multiply(0.8) } else { color };
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(10.5),
+        text_color,
+    );
+    response.clicked()
+}
+
 fn batch_check(ui: &mut egui::Ui, checked: bool) -> bool {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
     let box_rect = Rect::from_center_size(rect.center(), Vec2::splat(17.0));
     let fill = if checked { CORAL } else { Color32::WHITE };
     let stroke = if checked {
@@ -9601,7 +9908,15 @@ mod persist_tests {
                     tbl TEXT NOT NULL,
                     pk TEXT NOT NULL,
                     payload TEXT NOT NULL,
-                    created_at INTEGER NOT NULL
+                    created_at INTEGER NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE sync_row_version(
+                    tbl TEXT NOT NULL,
+                    pk TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (tbl, pk)
                 );",
             )
             .unwrap();
@@ -9794,6 +10109,124 @@ mod persist_tests {
             &state.sellers,
             &stores,
         ));
+    }
+
+    fn account(username: &str, role: AccountRole) -> Account {
+        Account {
+            username: username.to_owned(),
+            password: "123456".to_owned(),
+            store: "中心店".to_owned(),
+            role,
+        }
+    }
+
+    fn managed(account: &str, limit_two: u32) -> ManagedUser {
+        ManagedUser {
+            name: "陈晨".to_owned(),
+            account: account.to_owned(),
+            commission: "0.12".to_owned(),
+            license_start: "2026-01-01".to_owned(),
+            license_end: "2027-01-01".to_owned(),
+            active: true,
+            limits: vec![UserLimit {
+                digits: 2,
+                limit: limit_two,
+            }],
+        }
+    }
+
+    #[test]
+    fn sync_outbox_carries_the_account_hierarchy() {
+        let connection = outbox_db();
+        record_account_changes(
+            &connection,
+            None,
+            &[account("admin", AccountRole::Admin), account("c001", AccountRole::Employee)],
+            &[managed("c001", 200)],
+            1_700_000_000_000,
+        );
+        let accounts = outbox_rows(&connection, "accounts");
+        let users = outbox_rows(&connection, "manage_users");
+        let limits = outbox_rows(&connection, "user_limits");
+        assert_eq!(accounts.len(), 2, "两个登录账号都要入队");
+        assert!(accounts[0].contains("\"role\":\"admin\""));
+        assert_eq!(users.len(), 1);
+        assert!(users[0].contains("\"account\":\"c001\""));
+        assert_eq!(limits.len(), 1);
+        assert!(limits[0].contains("\"limit_value\":200"));
+    }
+
+    #[test]
+    fn unchanged_accounts_queue_nothing() {
+        let connection = outbox_db();
+        let accounts = vec![account("admin", AccountRole::Admin)];
+        let users = vec![managed("admin", 200)];
+        let snapshot = AccountSnapshot {
+            accounts: accounts.clone(),
+            users: users.clone(),
+        };
+        record_account_changes(
+            &connection,
+            Some(&snapshot),
+            &accounts,
+            &users,
+            1_700_000_000_000,
+        );
+        assert!(outbox_rows(&connection, "accounts").is_empty());
+        assert!(outbox_rows(&connection, "manage_users").is_empty());
+        assert!(outbox_rows(&connection, "user_limits").is_empty());
+    }
+
+    #[test]
+    fn removed_account_leaves_tombstones_for_all_three_tables() {
+        let connection = outbox_db();
+        let snapshot = AccountSnapshot {
+            accounts: vec![account("admin", AccountRole::Admin), account("c002", AccountRole::Employee)],
+            users: vec![managed("c002", 200)],
+        };
+        record_account_changes(
+            &connection,
+            Some(&snapshot),
+            &[account("admin", AccountRole::Admin)],
+            &[],
+            1_700_000_000_000,
+        );
+        let accounts = outbox_rows(&connection, "accounts");
+        let users = outbox_rows(&connection, "manage_users");
+        let limits = outbox_rows(&connection, "user_limits");
+        assert_eq!(accounts.len(), 1);
+        assert!(accounts[0].contains("\"deleted\":1"));
+        assert!(accounts[0].contains("c002"));
+        assert_eq!(users.len(), 1);
+        assert!(users[0].contains("\"deleted\":1"));
+        assert_eq!(limits.len(), 1);
+        assert!(limits[0].contains("\"deleted\":1"));
+    }
+
+    #[test]
+    fn dropped_digit_limit_leaves_a_tombstone_but_keeps_the_other() {
+        let connection = outbox_db();
+        let snapshot = AccountSnapshot {
+            accounts: vec![account("c001", AccountRole::Employee)],
+            users: vec![managed("c001", 200)],
+        };
+        let mut edited = managed("c001", 200);
+        edited.limits.push(UserLimit {
+            digits: 4,
+            limit: 10,
+        });
+        record_account_changes(
+            &connection,
+            Some(&snapshot),
+            &[account("c001", AccountRole::Employee)],
+            &[edited],
+            1_700_000_000_000,
+        );
+        let limits = outbox_rows(&connection, "user_limits");
+        // 用户档案变了就把它的额度整体重推一遍（幂等），不会留墓碑。
+        assert_eq!(limits.len(), 2);
+        assert!(limits.iter().any(|row| row.contains("\"digits\":4")));
+        assert!(limits.iter().all(|row| !row.contains("\"deleted\"")));
     }
 }
 

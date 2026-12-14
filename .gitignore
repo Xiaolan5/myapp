@@ -2,7 +2,6 @@
 .workbuddy/
 # 画布/记录类临时文件（含截图索引，不可复现）
 *.miora
-
 # ---------------------------------------------------------------- 构建产物
 /app/target/
 /app/target-check/
@@ -48,6 +47,8 @@ checks/
 /cloudflare/.dev.vars
 /cloudflare/.dev.vars.*
 /cloudflare/node_modules/
+# 真实配置里有 D1 的 database_id；仓库里放的是 wrangler.example.toml
+/cloudflare/wrangler.toml
 
 # ------------------------------------------- 逆向取证工作区（与产品代码无关）
 /investigation.cany/

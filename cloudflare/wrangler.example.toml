@@ -1,0 +1,17 @@
+# 复制成 wrangler.toml 再填自己的资源 ID：
+#   cp wrangler.example.toml wrangler.toml
+# wrangler 不接受环境变量插值，所以真实的 database_id 只放在本地那份
+# （已加入 .gitignore，不入库）。查自己的 ID：
+#   wrangler d1 list
+name = "sanbiao-lite-sync"
+main = "src/index.ts"
+compatibility_date = "2026-12-14"
+
+# D1：与 App 本地 SQLite 同名同结构的 8 张表 + 3 个同步列
+[[d1_databases]]
+binding = "DB"
+database_name = "sanbiao-lite"
+database_id = "<your-d1-database-id>"
+
+[observability]
+enabled = true

@@ -115,9 +115,11 @@ async function push(req: Request, env: Env): Promise<Response> {
   }
 
   const now = Date.now();
-  const statements: any[] = [];
+  // 每条语句都要带上「属于哪张表的第几行」，被拒时客户端才能只留下那几行。
+  const statements: { stmt: any; table: string; index: number }[] = [];
   const applied: Record<string, number> = {};
   const rejected: Record<string, string> = {};
+  const rejectedRows: { table: string; index: number; error: string }[] = [];
 
   for (const [table, rows] of Object.entries<any>(changes)) {
     const meta = TABLES[table];
@@ -131,14 +133,17 @@ async function push(req: Request, env: Env): Promise<Response> {
     }
     const sql = upsertSql(table, meta);
     let count = 0;
-    for (const raw of rows) {
+    for (let index = 0; index < rows.length; index += 1) {
+      const raw = rows[index];
       try {
         const row = normalizeRow(table, meta, raw, deviceId, now);
         const values = [...meta.cols, ...SYNC_COLS].map((c) => row[c]);
-        statements.push(env.DB.prepare(sql).bind(...values));
+        statements.push({ stmt: env.DB.prepare(sql).bind(...values), table, index });
         count += 1;
       } catch (err: any) {
-        rejected[`${table}:${JSON.stringify(raw).slice(0, 80)}`] = String(err?.message || err);
+        const message = String(err?.message || err);
+        rejected[`${table}[${index}]`] = message;
+        rejectedRows.push({ table, index, error: message });
       }
     }
     applied[table] = count;
@@ -148,16 +153,18 @@ async function push(req: Request, env: Env): Promise<Response> {
   for (let i = 0; i < statements.length; i += CHUNK) {
     const batch = statements.slice(i, i + CHUNK);
     try {
-      await env.DB.batch(batch);
+      await env.DB.batch(batch.map((item) => item.stmt));
       written += batch.length;
-    } catch (err: any) {
-      // 整批失败时逐条重试，定位具体坏行，避免一条脏数据拖累整批
-      for (const stmt of batch) {
+    } catch {
+      // 整批失败时逐条重试：定位坏行的同时尽量把好行写进去。
+      for (const item of batch) {
         try {
-          await stmt.run();
+          await item.stmt.run();
           written += 1;
         } catch (inner: any) {
-          rejected[`batch:${String(inner?.message || inner).slice(0, 120)}`] = '写入失败';
+          const message = String(inner?.message || inner);
+          rejected[`${item.table}[${item.index}]`] = message;
+          rejectedRows.push({ table: item.table, index: item.index, error: message });
         }
       }
     }
@@ -179,14 +186,48 @@ async function push(req: Request, env: Env): Promise<Response> {
       .run();
   }
 
-  return json({ ok: true, server_time: now, written, applied, rejected });
+  // 墓碑（软删除行）只用来告诉其他设备「这一行没了」，留太久只会让增量越来越大。
+  await pruneTombstones(env, now);
+
+  return json({
+    ok: true,
+    server_time: now,
+    written,
+    applied,
+    rejected,
+    rejected_rows: rejectedRows,
+  });
+}
+
+/// 半年以前的墓碑可以清掉；离线超过半年的设备重新上线会把它们当成新行。
+const TOMBSTONE_TTL_MS = 180 * 24 * 60 * 60 * 1000;
+
+async function pruneTombstones(env: Env, now: number): Promise<void> {
+  const cutoff = now - TOMBSTONE_TTL_MS;
+  for (const table of Object.keys(TABLES)) {
+    try {
+      await env.DB.prepare(
+        `DELETE FROM ${table} WHERE deleted = 1 AND updated_at < ?1`,
+      )
+        .bind(cutoff)
+        .run();
+    } catch {
+      // 清理失败不影响推送结果。
+    }
+  }
 }
 
 async function pull(url: URL, env: Env): Promise<Response> {
   const since = Math.max(0, Number(url.searchParams.get('since') || '0') || 0);
+  const requested = Number(url.searchParams.get('limit') || PULL_LIMIT) || PULL_LIMIT;
+  const limit = Math.min(Math.max(Math.floor(requested), 1), PULL_LIMIT);
   const changes: Record<string, any[]> = {};
   const counts: Record<string, number> = {};
-  let nextSince = since;
+  // 有任何一张表被 limit 截断就得让客户端再来一次；next_since 取各表最大
+  // 已发时间的**最小值**，保证不会越过还没发出去的历史。
+  let hasMore = false;
+  let maxAll = since;
+  let minOfMax = Number.MAX_SAFE_INTEGER;
 
   for (const [table, meta] of Object.entries(TABLES)) {
     const { results } = await env.DB.prepare(
@@ -194,17 +235,31 @@ async function pull(url: URL, env: Env): Promise<Response> {
         .map((p) => `${p} ASC`)
         .join(', ')} LIMIT ?2`,
     )
-      .bind(since, PULL_LIMIT)
+      .bind(since, limit)
       .all();
     const rows = results || [];
     changes[table] = rows.map((r: any) => ({ ...r, deleted: r.deleted ? 1 : 0 }));
     counts[table] = rows.length;
+    if (rows.length === 0) continue;
+    if (rows.length >= limit) hasMore = true;
+    let tableMax = since;
     for (const r of rows) {
-      if (r.updated_at > nextSince) nextSince = r.updated_at;
+      if (r.updated_at > tableMax) tableMax = r.updated_at;
     }
+    if (tableMax > maxAll) maxAll = tableMax;
+    if (tableMax < minOfMax) minOfMax = tableMax;
   }
+  const nextSince = hasMore && minOfMax !== Number.MAX_SAFE_INTEGER ? minOfMax : maxAll;
 
-  return json({ ok: true, server_time: Date.now(), since, next_since: nextSince, counts, changes });
+  return json({
+    ok: true,
+    server_time: Date.now(),
+    since,
+    next_since: nextSince,
+    has_more: hasMore,
+    counts,
+    changes,
+  });
 }
 
 async function overview(env: Env): Promise<Response> {

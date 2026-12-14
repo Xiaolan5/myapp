@@ -9,11 +9,23 @@
 | Worker | `sanbiao-lite-sync` |
 | 入口 | `https://sanbiao-lite-sync.2411762397.workers.dev` |
 | D1 库 | `sanbiao-lite` |
-| D1 ID | `242b04ec-650e-446d-b3ef-5d8a7e5c0846` |
+| D1 ID | 见本地 `wrangler.toml`（不入库） |
 | 账号 | `2411762397@qq.com's Account`（`57e907861d530172358c3dffb1efadf7`） |
 | Region | WNAM（首次查询后按访问位置就近路由） |
 
 > 注意：`*.workers.dev` 在部分国内网络会被 RST / DNS 污染，需要自定义域名或可访问的网络环境。
+
+### 首次在新机器上部署
+
+```bash
+cd cloudflare
+cp wrangler.example.toml wrangler.toml     # 填上自己的 database_id（wrangler d1 list 查）
+wrangler d1 execute sanbiao-lite --remote --file schema.sql
+wrangler deploy
+wrangler secret put SYNC_TOKEN             # 粘贴 .dev.vars 里那个值
+```
+
+`wrangler` 不支持环境变量插值，所以真实的 `wrangler.toml` 只留在本地（已 gitignore）。
 
 ## 令牌
 
@@ -78,7 +90,28 @@ POST /v1/devices/register    登记设备
 - 删除 → 推 `deleted: 1` + 更新的 `updated_at`
 - 单批建议 ≤ 500 行；Worker 内部按 40 条一组 `batch()` 提交
 
-拉取响应含 `next_since`，下次带上它即增量；`changes` 里 `deleted: 1` 表示本地要删。
+推送响应会逐行回报结果：
+
+```json
+{ "ok": true, "written": 2,
+  "rejected": { "accounts[1]": "accounts.password 缺失" },
+  "rejected_rows": [{ "table": "accounts", "index": 1, "error": "accounts.password 缺失" }] }
+```
+
+`rejected_rows` 里的 `index` 是该表数组内的下标，客户端据此**只删掉被收下的行**，
+被拒的行留在本地队列里重试；连续失败 5 次进 `sync_dead_letter`，不再堵队头。
+
+拉取响应：
+
+```json
+{ "ok": true, "since": 0, "next_since": 1765000123456, "has_more": false,
+  "counts": { "orders": 5, "tickets": 8 },
+  "changes": { "orders": [ ... ], "tickets": [ ... ] } }
+```
+
+- `next_since` 下次带上它即增量；`changes` 里 `deleted: 1` 表示本地要删
+- `has_more` 为真说明某张表被 `limit` 截断（默认 5000），客户端会继续翻页
+- 墓碑（`deleted = 1`）保留 180 天后在下次推送时清掉
 
 ## 常用命令
 
@@ -97,7 +130,24 @@ wrangler dev --port 8787                          # 本地跑（本地 D1 + .dev
 wrangler d1 execute sanbiao-lite --local --file schema.sql
 ```
 
-## 已通过的验证（2026-12-14）
+## 已通过的验证
+
+### 2026-12-14 双向同步（0.6.0）
+
+本地 `wrangler dev` + 桌面 App 端到端：
+
+- 缺列行 → `rejected_rows` 精确到 `{table, index}`，好行照常入库（`written: 1`）
+- `pull?since=0` 返回账号行，`has_more: false`
+- 用返回的 `next_since` 再拉 → 0 行（游标正确、无重复）
+- 推墓碑 → 增量里 `deleted: 1`
+- `limit=1` → 只回 1 行且 `has_more: true`
+- 错误 token → 401
+- 桌面 App `--sync-once`：首推 17 行账号（5 accounts / 4 manage_users / 8 user_limits）
+- 云端插一条订单 → App 拉取 2 行（1 单 + 1 票），本地库出现该单，`pull_since` 前进
+- 云端把该行 `updated_at` 改旧 → 拉取 0 行，本地保持原值（LWW 生效）
+- 云端把该行标 `deleted=1` → 拉取 1 行，本地删单并清掉它的票
+
+### 2026-12-14 单向推送
 
 - 无 token → 401；带 token → 正常
 - push 4 类数据 → `written: 5`，`applied` 分表计数正确
@@ -140,8 +190,27 @@ adb shell am force-stop com.sanbiao.lite && adb shell am start -n com.sanbiao.li
 > 界面上的表现是「同步失败：io: failed to lookup address information」，
 > 极易被误判成 DNS / 墙的问题。
 
+## 本地库的同步元数据
+
+App 侧新增三张内部表（不进同步范围）：
+
+| 表 | 用途 |
+|---|---|
+| `sync_outbox` | 待推队列。`attempts` / `last_error` 记录失败次数与原因 |
+| `sync_dead_letter` | 连续 5 次被拒的行，可在设置页「重试死信」搬回队列 |
+| `sync_state` | `pull_since` 游标、`revision`（UI 重载信号）、`clock_offset`、`accounts_seeded` |
+| `sync_row_version` | 每行最后已知的 `updated_at`，拉取时用来判断谁更新 |
+
+冲突规则三条：
+
+1. 本机这一行还在 `sync_outbox` 里没推出去 → 一律以本地为准
+2. 远端 `updated_at` 不比本地记录的新 → 跳过
+3. 否则应用远端（含 `deleted` 的删除）
+
+`clock_offset` 用每次响应里的 `server_time` 校准，避免设备时间偏差让某台机器永远赢。
+
 ## 尚未完成
 
-- **拉取（pull）方向**：目前只有 push。另一台设备要读到云端变化，需要再做
-  `GET /v1/pull?since=` 的合并逻辑（接口与增量游标已就绪）。
 - **自定义域名**：`*.workers.dev` 在部分网络被阻断，配个自有域名最省事。
+- **`has_more` 的边界**：单表一次超过 5000 行、且这些行时间戳完全相同时，
+  分页边界上的行可能被跳过。当前数据量离这个量级很远。

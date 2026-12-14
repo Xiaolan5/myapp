@@ -1,6 +1,6 @@
 # 三标捞多D · sanbiao-lite
 
-多店铺彩票「三标」落单与结算系统。原版为 Flutter 应用，本项目是用 **Rust + egui/eframe** 重写的桌面端与 Android 端实现，单进程本地运行、数据落在本地 SQLite、无需联网。
+多店铺彩票「三标」落单与结算系统。原版为 Flutter 应用，本项目是用 **Rust + egui/eframe** 重写的桌面端与 Android 端实现，单进程本地运行、数据落在本地 SQLite；**不联网也能用**，开启云同步后多台设备按行合并。
 
 ## 功能
 
@@ -17,11 +17,13 @@
 | 规则设置 | 期数、开奖号码、单价、限购数量、佣金比例 |
 | 月度总结 | 按年份 / 月份 / 团体口径查看销售额、客户赢、佣金、余额与 12 个月台账 |
 | 用户管理 | 账号与授权列表、已分配位数限制合计，点击铅笔弹出用户名 / 账号 / 密码 / 佣金 / 限制编辑卡片 |
+| 云同步 | 可选：把订单票单、账号权限、店铺规则、开奖兑奖推送到 Cloudflare D1，并从云端拉取其他设备的改动（按行 last-write-wins + 软删除） |
 
 ## 技术栈
 
 - **UI**：`eframe` / `egui` 0.31.1，自绘界面（无系统控件），桌面与手机共用同一套页面代码，按可用宽度切换单列卡片 / 多列表格布局
-- **数据**：`rusqlite`（bundled SQLite），本地库文件
+- **数据**：`rusqlite`（bundled SQLite），本地库文件是权威源；`sync_outbox` 队列负责把变更推上云
+- **云同步**：`ureq` + `rustls`（ring 后端）→ Cloudflare Worker + D1，代码在 `cloudflare/`
 - **Android**：`winit` + `android-activity` 的 `NativeActivity` 后端，Rust 编成 `cdylib` 由 Gradle 打进 APK
 
 ## 目录结构

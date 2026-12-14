@@ -1,29 +1,71 @@
-//! 云同步：把本地 SQLite 的变更（outbox）批量推送到 Cloudflare Worker。
+//! 云同步：outbox 增量推送 + 游标拉取。
 //!
-//! 设计上本地库仍是唯一权威：只有显式的用户操作（落单、删单、改规则…）
-//! 才会在 `persist()` 里 diff 出变更写进 `sync_outbox`，后台线程按批取走、
-//! 推送成功后删除对应行。渲染线程永远不会等待网络。
+//! 设计上本地库仍是唯一权威：只有显式的用户操作（落单、删单、改规则…）才会
+//! 在 `persist()` / `save_account_hierarchy()` 里 diff 出变更写进 `sync_outbox`，
+//! 后台线程按批取走、推送成功后删除对应行。渲染线程永远不会等待网络。
+//!
+//! 拉取方向补上之后，两台设备的改动按行合并：每行记一个 `updated_at`
+//! （毫秒，已用服务端时间校准），云端与本地谁新谁赢；本机还有未推出去的
+//! 改动时，那一行一律以本地为准，等推送成功再接受远端版本。
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 use serde_json::{json, Map, Value};
 
 /// 默认云端地址；可在设置页「云同步」里改，改后存进 settings 表。
 pub const DEFAULT_BASE_URL: &str = "https://sanbiao-lite-sync.2411762397.workers.dev";
 
 const PUSH_BATCH: usize = 200;
+const PULL_PAGE: i64 = 5_000;
+const MAX_PULL_PAGES: usize = 20;
+/// 同一行连续失败这么多次就进死信，不再堵在队头。
+const MAX_ATTEMPTS: i64 = 5;
 const IDLE_WAIT: Duration = Duration::from_secs(25);
 const RETRY_WAIT: Duration = Duration::from_secs(15);
+/// 连续失败时的退避上限：断网的手机不该每 15 秒重连一次。
+const RETRY_MAX: Duration = Duration::from_secs(300);
+/// 两次拉取的最小间隔（空闲时别把请求打得太密）。
+const PULL_EVERY_MS: i64 = 20_000;
+
+/// 云端 `settings` 里只认这些规则键，避免拉取时被别的键（比如同步令牌）覆盖。
+const RULE_KEYS: &[&str] = &[
+    "price_two",
+    "price_four",
+    "limit_two",
+    "limit_four",
+    "seller_commission",
+    "chance_first",
+    "chance_second",
+    "chance_third",
+    "four_first_full",
+    "four_first_three",
+    "four_first_two",
+    "four_first_last",
+    "four_second_full",
+    "four_second_three",
+    "four_second_two",
+    "four_third_full",
+    "four_third_three",
+    "four_third_two",
+    "drawn_first",
+    "drawn_second",
+    "drawn_third",
+    "event_name",
+];
 
 /// 后台线程上报给 UI 的结果。
 #[derive(Clone, Debug)]
 pub enum Event {
     Pushed,
+    Pulled(usize),
     Failed(String),
+    /// 有行连续失败被移出队列。
+    DeadLettered(usize),
 }
 
 /// UI 直接读的运行状态。
@@ -32,9 +74,15 @@ pub struct Status {
     pub enabled: bool,
     pub configured: bool,
     pub pending: usize,
+    /// 进死信的行数（需要人看一眼）。
+    pub dead: usize,
     pub last_ok_ms: i64,
+    pub last_pull_ms: i64,
     pub last_error: String,
     pub last_rows: usize,
+    pub last_pulled: usize,
+    /// `sync_state.revision`：变了说明本地库被拉取改写过，UI 要重载。
+    pub revision: i64,
 }
 
 impl Status {
@@ -48,22 +96,41 @@ impl Status {
         if !self.last_error.is_empty() {
             return format!("同步失败：{}", self.last_error);
         }
+        let mut parts: Vec<String> = Vec::new();
         if self.last_ok_ms > 0 {
-            let ago = (now_ms() - self.last_ok_ms).max(0) / 1000;
-            if self.pending > 0 {
-                return format!("{} 秒前同步 {} 行，待推 {} 行", ago, self.last_rows, self.pending);
-            }
-            return format!("{} 秒前已同步", ago);
+            parts.push(format!("{}前推送 {} 行", ago_text(self.last_ok_ms), self.last_rows));
+        }
+        if self.last_pull_ms > 0 {
+            parts.push(format!("{}前拉取 {} 行", ago_text(self.last_pull_ms), self.last_pulled));
         }
         if self.pending > 0 {
-            return format!("待推 {} 行", self.pending);
+            parts.push(format!("待推 {} 行", self.pending));
         }
-        "等待首次同步".to_owned()
+        if self.dead > 0 {
+            parts.push(format!("死信 {} 行", self.dead));
+        }
+        if parts.is_empty() {
+            return "等待首次同步".to_owned();
+        }
+        parts.join(" · ")
+    }
+}
+
+fn ago_text(ms: i64) -> String {
+    let seconds = (now_ms() - ms).max(0) / 1000;
+    if seconds < 60 {
+        format!("{seconds} 秒")
+    } else if seconds < 3_600 {
+        format!("{} 分钟", seconds / 60)
+    } else {
+        format!("{} 小时", seconds / 3_600)
     }
 }
 
 enum Command {
     Wake,
+    /// 立即推 + 拉（设置页「立即同步」）。
+    SyncNow,
     Stop,
 }
 
@@ -74,19 +141,14 @@ pub struct SyncHandle {
 }
 
 impl SyncHandle {
-    /// 读一次配置并启动后台线程；未配置时不启动，`status()` 会显示原因。
+    /// 读一次配置并启动后台线程；未配置时线程空转，`status()` 会显示原因。
     pub fn start(db_path: PathBuf, platform: &'static str) -> Self {
         let (cmd_tx, cmd_rx) = channel::<Command>();
         let (evt_tx, evt_rx) = channel::<Event>();
         let status = Arc::new(Mutex::new(Status::default()));
 
         let cfg = read_config(&db_path);
-        {
-            let mut s = status.lock().unwrap_or_else(|e| e.into_inner());
-            s.configured = cfg.is_some();
-            s.enabled = cfg.as_ref().map(|c| c.enabled).unwrap_or(false);
-            s.pending = count_outbox(&db_path);
-        }
+        refresh_status(&status, &cfg, &db_path);
 
         // 线程总是起来：配置在设置页里改完立刻生效，不需要重启 App。
         {
@@ -107,6 +169,13 @@ impl SyncHandle {
     pub fn wake(&self) {
         if let Some(tx) = &self.tx {
             let _ = tx.send(Command::Wake);
+        }
+    }
+
+    /// 立刻推一次再拉一次（不等空闲周期）。
+    pub fn sync_now(&self) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(Command::SyncNow);
         }
     }
 
@@ -155,6 +224,9 @@ fn worker(
     install_crypto();
     let mut wait = IDLE_WAIT;
     let mut first_round = true;
+    let mut last_pull_ms = 0_i64;
+    // 指数退避：15s → 30s → 60s → 120s → 300s，一旦成功就复位。
+    let mut backoff = RETRY_WAIT;
     loop {
         // 启动后的第一轮直接推，不等 25 秒超时：手机上打开 App 就能把积压的改动送出去。
         if first_round {
@@ -162,83 +234,176 @@ fn worker(
         } else {
             match rx.recv_timeout(wait) {
                 Ok(Command::Stop) => break,
-                Ok(Command::Wake) => {}
+                // 有新改动时缩短退避，但不必立刻重连。
+                Ok(Command::Wake) => backoff = RETRY_WAIT,
+                Ok(Command::SyncNow) => last_pull_ms = 0,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
 
         let cfg = read_config(&db_path);
-        {
-            let mut s = status.lock().unwrap_or_else(|e| e.into_inner());
-            s.configured = cfg.is_some();
-            s.enabled = cfg.as_ref().map(|c| c.enabled).unwrap_or(false);
-            s.pending = count_outbox(&db_path);
-            drop(s);
-        }
+        refresh_status(&status, &cfg, &db_path);
         let Some(cfg) = cfg.filter(|c| c.enabled) else {
             wait = IDLE_WAIT;
             continue;
         };
 
-        let pending = match push_once(&db_path, &cfg, platform) {
-            Ok(rows) => {
+        // ---- 推送 ----
+        match push_once(&db_path, &cfg, platform) {
+            Ok(outcome) => {
                 let left = count_outbox(&db_path);
-                let mut s = status.lock().unwrap_or_else(|e| e.into_inner());
-                s.pending = left;
-                s.last_rows = rows;
-                if rows > 0 {
-                    s.last_ok_ms = now_ms();
-                    s.last_error.clear();
+                {
+                    let mut s = status.lock().unwrap_or_else(|e| e.into_inner());
+                    s.pending = left;
+                    s.last_rows = outcome.accepted;
+                    if outcome.accepted > 0 {
+                        s.last_ok_ms = now_ms();
+                        s.last_error.clear();
+                    }
+                    s.dead = outcome.dead_total;
+                    drop(s);
                 }
-                drop(s);
-                if rows > 0 {
-                    log_line(&format!("[sync] pushed {rows} rows, {left} left"));
+                if outcome.dead > 0 {
+                    log_line(&format!(
+                        "[sync] {} 行连续失败进死信（共 {}）",
+                        outcome.dead, outcome.dead_total
+                    ));
+                    let _ = tx.send(Event::DeadLettered(outcome.dead_total));
+                }
+                if outcome.accepted > 0 {
+                    log_line(&format!(
+                        "[sync] pushed {} rows, {left} left",
+                        outcome.accepted
+                    ));
                     let _ = tx.send(Event::Pushed);
                 }
                 wait = IDLE_WAIT;
-                left
+                backoff = RETRY_WAIT;
             }
             Err(err) => {
                 log_line(&format!("[sync] push failed: {err}"));
                 let mut s = status.lock().unwrap_or_else(|e| e.into_inner());
                 s.last_error = err.clone();
                 s.pending = count_outbox(&db_path);
+                s.dead = dead_letter_count(&db_path);
                 drop(s);
                 let _ = tx.send(Event::Failed(err));
-                wait = RETRY_WAIT;
-                count_outbox(&db_path)
+                wait = backoff;
+                backoff = (backoff * 2).min(RETRY_MAX);
+                continue;
             }
-        };
+        }
 
-        if pending == 0 {
-            // 空转时多睡一会儿，避免无意义唤醒。
-            wait = IDLE_WAIT;
+        // ---- 拉取 ----
+        if now_ms() - last_pull_ms >= PULL_EVERY_MS {
+            last_pull_ms = now_ms();
+            match pull_all(&db_path, &cfg) {
+                Ok(rows) => {
+                    let revision = read_revision(&db_path);
+                    {
+                        let mut s = status.lock().unwrap_or_else(|e| e.into_inner());
+                        s.last_pull_ms = now_ms();
+                        s.last_pulled = rows;
+                        s.revision = revision;
+                        s.last_error.clear();
+                        drop(s);
+                    }
+                    if rows > 0 {
+                        log_line(&format!("[sync] pulled {rows} rows"));
+                        let _ = tx.send(Event::Pulled(rows));
+                    }
+                }
+                Err(err) => {
+                    log_line(&format!("[sync] pull failed: {err}"));
+                    let mut s = status.lock().unwrap_or_else(|e| e.into_inner());
+                    s.last_error = err.clone();
+                    drop(s);
+                    let _ = tx.send(Event::Failed(err));
+                    wait = backoff;
+                    backoff = (backoff * 2).min(RETRY_MAX);
+                }
+            }
         }
     }
 }
 
-/// 排查 / 手动同步用：一次性把 outbox 推完，返回行数。
-pub fn push_blocking(db_path: &PathBuf) -> Result<usize, String> {
+fn refresh_status(status: &Arc<Mutex<Status>>, cfg: &Option<Config>, db_path: &PathBuf) {
+    let (pending, dead, revision) = snapshot_counts(db_path);
+    let mut s = status.lock().unwrap_or_else(|e| e.into_inner());
+    s.configured = cfg.is_some();
+    s.enabled = cfg.as_ref().map(|c| c.enabled).unwrap_or(false);
+    s.pending = pending;
+    s.dead = dead;
+    s.revision = revision;
+}
+
+fn snapshot_counts(db_path: &PathBuf) -> (usize, usize, i64) {
+    let Ok(connection) = Connection::open(db_path) else {
+        return (0, 0, 0);
+    };
+    let pending = connection
+        .query_row("SELECT COUNT(*) FROM sync_outbox", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .map(|n| n.max(0) as usize)
+        .unwrap_or(0);
+    let dead = connection
+        .query_row("SELECT COUNT(*) FROM sync_dead_letter", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .map(|n| n.max(0) as usize)
+        .unwrap_or(0);
+    let revision = read_state_i64(&connection, "revision");
+    (pending, dead, revision)
+}
+
+/// 排查 / 手动同步用：推一次再拉一次，返回一句人话。
+pub fn run_once(db_path: &PathBuf) -> Result<String, String> {
     install_crypto();
+    // `--sync-once` 走的是 UI 之前的入口，库结构还没人初始化过，先补一遍。
+    {
+        let connection = Connection::open(db_path).map_err(|e| format!("打开本地库失败：{e}"))?;
+        crate::init_schema(&connection);
+        // 账号体系首次同步时整份推上去（正常启动流程里也会调，幂等）。
+        seed_accounts_once(&connection);
+    }
+    // 命令行入口可能还没走过启动流程，顺手把外置配置导入一次。
+    let _ = import_provision_file(db_path);
     let Some(cfg) = read_config(db_path) else {
         return Err("未配置同步令牌".to_owned());
     };
     if !cfg.enabled {
         return Err("同步未启用".to_owned());
     }
-    push_once(db_path, &cfg, "manual")
+    let pushed = push_once(db_path, &cfg, "manual")?;
+    let pulled = pull_all(db_path, &cfg)?;
+    Ok(format!(
+        "推送 {} 行（死信 +{}），拉取 {} 行",
+        pushed.accepted, pushed.dead, pulled
+    ))
 }
 
-/// 取一批 outbox，推送成功才删除；失败原样保留等下次重试。
-fn push_once(db_path: &PathBuf, cfg: &Config, platform: &str) -> Result<usize, String> {
+struct PushOutcome {
+    accepted: usize,
+    dead: usize,
+    dead_total: usize,
+}
+
+/// 取一批 outbox，推送成功后按行删除。
+///
+/// 服务端会逐行回报是否收下（`rejected_rows`）：被拒的行不能删，累计失败
+/// 到 `MAX_ATTEMPTS` 就移进 `sync_dead_letter`，免得一条脏数据永远堵住队头。
+fn push_once(db_path: &PathBuf, cfg: &Config, platform: &str) -> Result<PushOutcome, String> {
     let connection = Connection::open(db_path).map_err(|e| format!("打开本地库失败：{e}"))?;
     let _ = connection.busy_timeout(Duration::from_millis(3_000));
 
-    let mut rows: Vec<(i64, String, String)> = Vec::new();
+    let mut rows: Vec<(i64, String, String, i64)> = Vec::new();
     {
         let mut stmt = connection
-            .prepare("SELECT seq, tbl, payload FROM sync_outbox ORDER BY seq LIMIT ?1")
+            .prepare(
+                "SELECT seq, tbl, payload, attempts FROM sync_outbox ORDER BY seq LIMIT ?1",
+            )
             .map_err(|e| format!("读取 outbox 失败：{e}"))?;
         let mapped = stmt
             .query_map([PUSH_BATCH as i64], |row| {
@@ -246,6 +411,7 @@ fn push_once(db_path: &PathBuf, cfg: &Config, platform: &str) -> Result<usize, S
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3).unwrap_or(0),
                 ))
             })
             .map_err(|e| format!("读取 outbox 失败：{e}"))?;
@@ -253,13 +419,19 @@ fn push_once(db_path: &PathBuf, cfg: &Config, platform: &str) -> Result<usize, S
             rows.push(item);
         }
     }
+    let dead_total = dead_letter_count(db_path);
     if rows.is_empty() {
-        return Ok(0);
+        return Ok(PushOutcome {
+            accepted: 0,
+            dead: 0,
+            dead_total,
+        });
     }
 
     let mut changes: Map<String, Value> = Map::new();
-    let mut seqs: Vec<i64> = Vec::with_capacity(rows.len());
-    for (seq, tbl, payload) in &rows {
+    // 每张表里 payload 的顺序必须和发送的数组一致，服务端才好用下标回报被拒的行。
+    let mut order: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
+    for (seq, tbl, payload, attempts) in &rows {
         let value: Value = serde_json::from_str(payload)
             .map_err(|e| format!("outbox 内容损坏（seq {seq}）：{e}"))?;
         changes
@@ -267,7 +439,7 @@ fn push_once(db_path: &PathBuf, cfg: &Config, platform: &str) -> Result<usize, S
             .or_insert_with(|| Value::Array(Vec::new()))
             .as_array_mut()
             .map(|list| list.push(value));
-        seqs.push(*seq);
+        order.entry(tbl.clone()).or_default().push((*seq, *attempts));
     }
 
     let body = json!({
@@ -288,15 +460,580 @@ fn push_once(db_path: &PathBuf, cfg: &Config, platform: &str) -> Result<usize, S
             .unwrap_or("云端拒绝")
             .to_owned());
     }
+    note_clock(&connection, &parsed);
 
-    // 只有确认落库才删本地队列，宁可重推也不丢数据。
+    // ---- 哪些行被拒 ----
+    let mut rejected: HashMap<String, Vec<i64>> = HashMap::new();
+    if let Some(list) = parsed.get("rejected_rows").and_then(Value::as_array) {
+        for item in list {
+            let table = item
+                .get("table")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            if let Some(index) = index_of(item) {
+                rejected.entry(table).or_default().push(index);
+            }
+        }
+    }
+    let reported = parsed
+        .get("rejected")
+        .and_then(Value::as_object)
+        .map(|map| {
+            map.iter()
+                .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("被拒").to_owned()))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    // 老版本 Worker 没有 rejected_rows：退化成按表拒收（整表都不删）。
+    if rejected.is_empty() && !reported.is_empty() {
+        for (key, _) in &reported {
+            let table = key.split(':').next().unwrap_or(key).to_owned();
+            if let Some(list) = order.get(&table) {
+                rejected
+                    .entry(table)
+                    .or_default()
+                    .extend(0..list.len() as i64);
+            }
+        }
+    }
+    let reason: String = reported
+        .first()
+        .map(|(k, v)| format!("{k} → {v}"))
+        .unwrap_or_else(|| "云端拒收".to_owned());
+
+    // ---- 按行结算 ----
+    let mut accepted: Vec<i64> = Vec::new();
+    let mut retry: Vec<(i64, i64)> = Vec::new();
+    let mut dead: Vec<i64> = Vec::new();
+    for (table, list) in &order {
+        let rejected_indexes = rejected.get(table).cloned().unwrap_or_default();
+        for (index, (seq, attempts)) in list.iter().enumerate() {
+            if rejected_indexes.contains(&(index as i64)) {
+                if attempts + 1 >= MAX_ATTEMPTS {
+                    dead.push(*seq);
+                } else {
+                    retry.push((*seq, attempts + 1));
+                }
+            } else {
+                accepted.push(*seq);
+            }
+        }
+    }
+
+    let accepted_count = accepted.len();
+    let dead_count = dead.len();
     let _ = connection.execute_batch("BEGIN IMMEDIATE");
-    for seq in &seqs {
+    for seq in &accepted {
+        let _ = connection.execute("DELETE FROM sync_outbox WHERE seq = ?1", [seq]);
+    }
+    for (seq, attempts) in &retry {
+        let _ = connection.execute(
+            "UPDATE sync_outbox SET attempts = ?1, last_error = ?2 WHERE seq = ?3",
+            params![attempts, reason, seq],
+        );
+    }
+    for seq in &dead {
+        let _ = connection.execute(
+            "INSERT INTO sync_dead_letter(tbl, pk, payload, error, created_at)
+             SELECT tbl, pk, payload, ?2, ?3 FROM sync_outbox WHERE seq = ?1",
+            params![seq, reason, now_ms()],
+        );
         let _ = connection.execute("DELETE FROM sync_outbox WHERE seq = ?1", [seq]);
     }
     let _ = connection.execute_batch("COMMIT");
 
-    Ok(seqs.len())
+    Ok(PushOutcome {
+        accepted: accepted_count,
+        dead: dead_count,
+        dead_total: dead_letter_count(db_path),
+    })
+}
+
+fn index_of(item: &Value) -> Option<i64> {
+    item.get("index").and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_f64().map(|f| f as i64))
+            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+    })
+}
+
+/// 拉取到本地为止的全部增量，返回应用了多少行。
+fn pull_all(db_path: &PathBuf, cfg: &Config) -> Result<usize, String> {
+    let connection = Connection::open(db_path).map_err(|e| format!("打开本地库失败：{e}"))?;
+    let _ = connection.busy_timeout(Duration::from_millis(3_000));
+    let mut since = read_state_i64(&connection, "pull_since");
+    let mut total = 0_usize;
+
+    for _ in 0..MAX_PULL_PAGES {
+        let url = format!(
+            "{}/v1/pull?since={since}&limit={PULL_PAGE}",
+            cfg.base_url.trim_end_matches('/')
+        );
+        let text = http_get(&url, &cfg.token)?;
+        let parsed: Value = serde_json::from_str(&text).map_err(|e| format!("响应不是 JSON：{e}"))?;
+        if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(parsed
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("云端拒绝")
+                .to_owned());
+        }
+        note_clock(&connection, &parsed);
+
+        let next_since = parsed
+            .get("next_since")
+            .and_then(Value::as_i64)
+            .unwrap_or(since);
+        let applied = match parsed.get("changes").and_then(Value::as_object) {
+            Some(changes) if !changes.is_empty() => apply_changes(&connection, changes)?,
+            _ => 0,
+        };
+        total += applied;
+        // 先落游标再下一页：中途崩了最多重放一页，合并是幂等的。
+        write_state_i64(&connection, "pull_since", next_since);
+        since = next_since;
+        if !parsed.get("has_more").and_then(Value::as_bool).unwrap_or(false) {
+            break;
+        }
+    }
+
+    if total > 0 {
+        bump_revision(&connection);
+    }
+    Ok(total)
+}
+
+/// 把一批远端行合并进本地库：本地还有未推送的改动时一律以本地为准。
+fn apply_changes(connection: &Connection, changes: &Map<String, Value>) -> Result<usize, String> {
+    let started = connection.execute_batch("BEGIN IMMEDIATE");
+    if started.is_err() {
+        return Err("本地库忙，稍后重试".to_owned());
+    }
+    let mut applied = 0_usize;
+    for (table, rows) in changes {
+        let Some(rows) = rows.as_array() else {
+            continue;
+        };
+        for row in rows {
+            let key = row_key(table, row);
+            if key.is_empty() {
+                continue;
+            }
+            // 本机这一行还没推出去 → 本地更新，忽略远端。
+            if has_pending(connection, table, &key) {
+                continue;
+            }
+            let remote_ts = row
+                .get("updated_at")
+                .and_then(Value::as_i64)
+                .unwrap_or_default();
+            if remote_ts <= local_version(connection, table, &key) {
+                continue;
+            }
+            let deleted = row.get("deleted").and_then(Value::as_i64).unwrap_or(0) == 1;
+            let outcome = if deleted {
+                delete_row(connection, table, row)
+            } else {
+                upsert_row(connection, table, row)
+            };
+            if outcome.is_err() {
+                let _ = connection.execute_batch("ROLLBACK");
+                return Ok(applied);
+            }
+            set_version(connection, table, &key, remote_ts);
+            applied += 1;
+        }
+    }
+    if connection.execute_batch("COMMIT").is_err() {
+        let _ = connection.execute_batch("ROLLBACK");
+        return Err("提交拉取结果失败".to_owned());
+    }
+    Ok(applied)
+}
+
+/// 各表的主键拼成一个字符串，和 outbox 里 `pk` 的写法保持一致。
+pub fn row_key(table: &str, row: &Value) -> String {
+    let text = |key: &str| {
+        row.get(key)
+            .map(|v| match v {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                other => other.to_string(),
+            })
+            .unwrap_or_default()
+    };
+    match table {
+        "orders" => text("id"),
+        "tickets" => format!(
+            "{}|{}|{}",
+            text("order_id"),
+            text("kind"),
+            text("number")
+        ),
+        "sellers" | "stores" => text("name"),
+        "accounts" => text("username"),
+        "manage_users" => text("account"),
+        "user_limits" => format!("{}|{}", text("account"), text("digits")),
+        "settings" => text("key"),
+        _ => String::new(),
+    }
+}
+
+fn upsert_row(connection: &Connection, table: &str, row: &Value) -> rusqlite::Result<()> {
+    let s = |key: &str| {
+        row.get(key)
+            .map(|v| match v {
+                Value::String(text) => text.clone(),
+                Value::Null => String::new(),
+                other => other.to_string(),
+            })
+            .unwrap_or_default()
+    };
+    let f = |key: &str| row.get(key).and_then(Value::as_f64).unwrap_or_default();
+    let i = |key: &str| {
+        row.get(key)
+            .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|x| x as i64)))
+            .unwrap_or_default()
+    };
+    match table {
+        "orders" => connection.execute(
+            "INSERT INTO orders(id, date, seller, customer, total, commission, redeemed)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+                date = excluded.date, seller = excluded.seller, customer = excluded.customer,
+                total = excluded.total, commission = excluded.commission,
+                redeemed = excluded.redeemed",
+            params![s("id"), s("date"), s("seller"), s("customer"), f("total"), f("commission"), i("redeemed")],
+        ),
+        "tickets" => {
+            // 本地 tickets 的自增 id 没有业务含义，先删同号再插，避免重复行。
+            connection.execute(
+                "DELETE FROM tickets WHERE order_id = ?1 AND kind = ?2 AND number = ?3",
+                params![s("order_id"), s("kind"), s("number")],
+            )?;
+            connection.execute(
+                "INSERT INTO tickets(order_id, kind, number, quantity) VALUES (?1, ?2, ?3, ?4)",
+                params![s("order_id"), s("kind"), s("number"), i("quantity")],
+            )
+        }
+        "sellers" => connection.execute(
+            "INSERT INTO sellers(name, store, commission_rate, active) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(name) DO UPDATE SET
+                store = excluded.store, commission_rate = excluded.commission_rate,
+                active = excluded.active",
+            params![s("name"), s("store"), f("commission_rate"), i("active")],
+        ),
+        "stores" => connection.execute(
+            "INSERT INTO stores(name, manager, license_end, monthly_sales)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(name) DO UPDATE SET
+                manager = excluded.manager, license_end = excluded.license_end,
+                monthly_sales = excluded.monthly_sales",
+            params![s("name"), s("manager"), s("license_end"), f("monthly_sales")],
+        ),
+        "accounts" => connection.execute(
+            "INSERT INTO accounts(username, password, store, role, position)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(username) DO UPDATE SET
+                password = excluded.password, store = excluded.store,
+                role = excluded.role, position = excluded.position",
+            params![s("username"), s("password"), s("store"), s("role"), i("position")],
+        ),
+        "manage_users" => connection.execute(
+            "INSERT INTO manage_users(account, name, commission, license_start, license_end, active, position)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(account) DO UPDATE SET
+                name = excluded.name, commission = excluded.commission,
+                license_start = excluded.license_start, license_end = excluded.license_end,
+                active = excluded.active, position = excluded.position",
+            params![
+                s("account"),
+                s("name"),
+                s("commission"),
+                s("license_start"),
+                s("license_end"),
+                i("active"),
+                i("position")
+            ],
+        ),
+        "user_limits" => connection.execute(
+            "INSERT INTO user_limits(account, digits, limit_value) VALUES (?1, ?2, ?3)
+             ON CONFLICT(account, digits) DO UPDATE SET limit_value = excluded.limit_value",
+            params![s("account"), i("digits"), i("limit_value")],
+        ),
+        "settings" => {
+            let key = s("key");
+            if key == "rules" {
+                apply_rules(connection, &s("value"))?;
+                Ok(0)
+            } else if key.starts_with("sync") {
+                // 同步配置跟着设备走，不跨设备覆盖。
+                Ok(0)
+            } else {
+                connection.execute(
+                    "INSERT INTO settings(key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![key, s("value")],
+                )
+            }
+        }
+        _ => Ok(0),
+    }
+    .map(|_| ())
+}
+
+fn delete_row(connection: &Connection, table: &str, row: &Value) -> rusqlite::Result<()> {
+    let s = |key: &str| {
+        row.get(key)
+            .map(|v| match v {
+                Value::String(text) => text.clone(),
+                other => other.to_string(),
+            })
+            .unwrap_or_default()
+    };
+    let i = |key: &str| {
+        row.get(key)
+            .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|x| x as i64)))
+            .unwrap_or_default()
+    };
+    match table {
+        "orders" => {
+            // tickets 没有外键，删单时一起清。
+            connection.execute("DELETE FROM tickets WHERE order_id = ?1", params![s("id")])?;
+            connection.execute("DELETE FROM orders WHERE id = ?1", params![s("id")])
+        }
+        "tickets" => connection.execute(
+            "DELETE FROM tickets WHERE order_id = ?1 AND kind = ?2 AND number = ?3",
+            params![s("order_id"), s("kind"), s("number")],
+        ),
+        "sellers" => connection.execute("DELETE FROM sellers WHERE name = ?1", params![s("name")]),
+        "stores" => connection.execute("DELETE FROM stores WHERE name = ?1", params![s("name")]),
+        "accounts" => {
+            // 外键级联只在本机开着 foreign_keys 时生效，这里显式清一遍更保险。
+            connection.execute("DELETE FROM user_limits WHERE account = ?1", params![s("username")])?;
+            connection.execute(
+                "DELETE FROM manage_users WHERE account = ?1",
+                params![s("username")],
+            )?;
+            connection.execute("DELETE FROM accounts WHERE username = ?1", params![s("username")])
+        }
+        "manage_users" => {
+            connection.execute("DELETE FROM user_limits WHERE account = ?1", params![s("account")])?;
+            connection.execute(
+                "DELETE FROM manage_users WHERE account = ?1",
+                params![s("account")],
+            )
+        }
+        "user_limits" => connection.execute(
+            "DELETE FROM user_limits WHERE account = ?1 AND digits = ?2",
+            params![s("account"), i("digits")],
+        ),
+        "settings" => Ok(0),
+        _ => Ok(0),
+    }
+    .map(|_| ())
+}
+
+/// 把 `settings.rules` 的整体 JSON 拆回各个键；只认白名单，避免被别的键覆盖。
+fn apply_rules(connection: &Connection, text: &str) -> rusqlite::Result<()> {
+    let Ok(parsed) = serde_json::from_str::<Value>(text) else {
+        return Ok(());
+    };
+    let Some(map) = parsed.as_object() else {
+        return Ok(());
+    };
+    for key in RULE_KEYS {
+        let Some(value) = map.get(*key) else {
+            continue;
+        };
+        let text = match value {
+            Value::String(text) => text.clone(),
+            Value::Number(number) => number.to_string(),
+            Value::Bool(flag) => (if *flag { "1" } else { "0" }).to_owned(),
+            _ => continue,
+        };
+        connection.execute(
+            "INSERT INTO settings(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, text],
+        )?;
+    }
+    Ok(())
+}
+
+fn has_pending(connection: &Connection, table: &str, key: &str) -> bool {
+    connection
+        .query_row(
+            "SELECT 1 FROM sync_outbox WHERE tbl = ?1 AND pk = ?2 LIMIT 1",
+            params![table, key],
+            |_| Ok(()),
+        )
+        .is_ok()
+}
+
+fn local_version(connection: &Connection, table: &str, key: &str) -> i64 {
+    connection
+        .query_row(
+            "SELECT updated_at FROM sync_row_version WHERE tbl = ?1 AND pk = ?2",
+            params![table, key],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+}
+
+fn set_version(connection: &Connection, table: &str, key: &str, ts: i64) {
+    let _ = connection.execute(
+        "INSERT INTO sync_row_version(tbl, pk, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(tbl, pk) DO UPDATE SET updated_at = excluded.updated_at",
+        params![table, key, ts],
+    );
+}
+
+/// 本地改了某一行：记下它的版本，之后拉取时更旧的远端行就不会覆盖它。
+pub fn note_local_version(connection: &Connection, table: &str, key: &str, ts: i64) {
+    set_version(connection, table, key, ts);
+}
+
+fn read_state_i64(connection: &Connection, key: &str) -> i64 {
+    connection
+        .query_row(
+            "SELECT value FROM sync_state WHERE key = ?1",
+            [key],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|text| text.parse::<i64>().ok())
+        .unwrap_or(0)
+}
+
+fn write_state_i64(connection: &Connection, key: &str, value: i64) {
+    let _ = connection.execute(
+        "INSERT INTO sync_state(key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value.to_string()],
+    );
+}
+
+fn read_revision(db_path: &PathBuf) -> i64 {
+    let Ok(connection) = Connection::open(db_path) else {
+        return 0;
+    };
+    read_state_i64(&connection, "revision")
+}
+
+fn bump_revision(connection: &Connection) {
+    let next = read_state_i64(connection, "revision") + 1;
+    write_state_i64(connection, "revision", next);
+}
+
+/// 用服务端时间校准本机时钟偏差，写进 `sync_state.clock_offset`。
+///
+/// 冲突判定全看 `updated_at`，设备时间偏几分钟就会永远赢（或永远输）。
+fn note_clock(connection: &Connection, parsed: &Value) {
+    let Some(server) = parsed.get("server_time").and_then(Value::as_i64) else {
+        return;
+    };
+    let drift = server - now_ms();
+    // 网络往返有几十到几百毫秒误差，超过 2 秒才认为真的偏了。
+    if drift.abs() > 2_000 {
+        write_state_i64(connection, "clock_offset", drift);
+    }
+}
+
+/// 打时间戳用：本机时间 + 校准过的偏差。
+pub fn stamp_ms(connection: &Connection) -> i64 {
+    now_ms() + read_state_i64(connection, "clock_offset")
+}
+
+/// 首次启用同步时把账号体系整体推一次，否则新设备拉不到登录账号。
+pub fn seed_accounts_once(connection: &Connection) {
+    if read_state_i64(connection, "accounts_seeded") == 1 {
+        return;
+    }
+    let now = stamp_ms(connection);
+    let _ = connection.execute_batch("BEGIN IMMEDIATE");
+    let mut queued = 0_usize;
+    {
+        let mut collect = |table: &str, sql: &str, key_of: &dyn Fn(&rusqlite::Row) -> (String, Value)| {
+            let Ok(mut stmt) = connection.prepare(sql) else {
+                return;
+            };
+            let Ok(rows) = stmt.query_map([], |row| Ok(key_of(row))) else {
+                return;
+            };
+            for (key, mut payload) in rows.flatten() {
+                if let Some(map) = payload.as_object_mut() {
+                    map.insert("updated_at".to_owned(), json!(now));
+                }
+                let _ = connection.execute(
+                    "DELETE FROM sync_outbox WHERE tbl = ?1 AND pk = ?2",
+                    params![table, key],
+                );
+                let _ = connection.execute(
+                    "INSERT INTO sync_outbox(tbl, pk, payload, created_at) VALUES (?1, ?2, ?3, ?4)",
+                    params![table, key, payload.to_string(), now],
+                );
+                set_version(connection, table, &key, now);
+                queued += 1;
+            }
+        };
+        collect(
+            "accounts",
+            "SELECT username, password, store, role, position FROM accounts ORDER BY position",
+            &|row| {
+                (
+                    row.get::<_, String>(0).unwrap_or_default(),
+                    json!({
+                        "username": row.get::<_, String>(0).unwrap_or_default(),
+                        "password": row.get::<_, String>(1).unwrap_or_default(),
+                        "store": row.get::<_, String>(2).unwrap_or_default(),
+                        "role": row.get::<_, String>(3).unwrap_or_default(),
+                        "position": row.get::<_, i64>(4).unwrap_or_default(),
+                    }),
+                )
+            },
+        );
+        collect(
+            "manage_users",
+            "SELECT account, name, commission, license_start, license_end, active, position
+             FROM manage_users ORDER BY position",
+            &|row| {
+                (
+                    row.get::<_, String>(0).unwrap_or_default(),
+                    json!({
+                        "account": row.get::<_, String>(0).unwrap_or_default(),
+                        "name": row.get::<_, String>(1).unwrap_or_default(),
+                        "commission": row.get::<_, String>(2).unwrap_or_default(),
+                        "license_start": row.get::<_, String>(3).unwrap_or_default(),
+                        "license_end": row.get::<_, String>(4).unwrap_or_default(),
+                        "active": row.get::<_, i64>(5).unwrap_or_default(),
+                        "position": row.get::<_, i64>(6).unwrap_or_default(),
+                    }),
+                )
+            },
+        );
+        collect(
+            "user_limits",
+            "SELECT account, digits, limit_value FROM user_limits",
+            &|row| {
+                let account = row.get::<_, String>(0).unwrap_or_default();
+                let digits = row.get::<_, i64>(1).unwrap_or_default();
+                (
+                    format!("{account}|{digits}"),
+                    json!({
+                        "account": account,
+                        "digits": digits,
+                        "limit_value": row.get::<_, i64>(2).unwrap_or_default(),
+                    }),
+                )
+            },
+        );
+    }
+    write_state_i64(connection, "accounts_seeded", 1);
+    if connection.execute_batch("COMMIT").is_ok() && queued > 0 {
+        log_line(&format!("[sync] seeded {queued} account rows"));
+    }
 }
 
 fn install_crypto() {
@@ -304,7 +1041,7 @@ fn install_crypto() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
-fn http_post(url: &str, token: &str, body: &str) -> Result<String, String> {
+fn agent() -> ureq::Agent {
     let tls = ureq::tls::TlsConfig::builder()
         .root_certs(ureq::tls::RootCerts::WebPki)
         .build();
@@ -312,14 +1049,32 @@ fn http_post(url: &str, token: &str, body: &str) -> Result<String, String> {
         .tls_config(tls)
         .timeout_global(Some(Duration::from_secs(20)))
         .build();
-    let agent: ureq::Agent = config.into();
-    let mut response = agent
+    config.into()
+}
+
+fn http_post(url: &str, token: &str, body: &str) -> Result<String, String> {
+    let mut response = agent()
         .post(url)
         .header("Authorization", &format!("Bearer {token}"))
         .header("Content-Type", "application/json")
         .send(body)
         .map_err(|e| describe(&e))?;
-    response.body_mut().read_to_string().map_err(|e| format!("读取响应失败：{e}"))
+    response
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("读取响应失败：{e}"))
+}
+
+fn http_get(url: &str, token: &str) -> Result<String, String> {
+    let mut response = agent()
+        .get(url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .call()
+        .map_err(|e| describe(&e))?;
+    response
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("读取响应失败：{e}"))
 }
 
 fn describe(err: &ureq::Error) -> String {
@@ -390,6 +1145,36 @@ pub fn count_outbox(db_path: &PathBuf) -> usize {
         })
         .map(|n| n.max(0) as usize)
         .unwrap_or(0)
+}
+
+pub fn dead_letter_count(db_path: &PathBuf) -> usize {
+    let Ok(connection) = Connection::open(db_path) else {
+        return 0;
+    };
+    connection
+        .query_row("SELECT COUNT(*) FROM sync_dead_letter", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .map(|n| n.max(0) as usize)
+        .unwrap_or(0)
+}
+
+/// 把死信搬回 outbox 重试，返回搬了多少行。
+pub fn retry_dead_letters(db_path: &PathBuf) -> usize {
+    let Ok(connection) = Connection::open(db_path) else {
+        return 0;
+    };
+    let _ = connection.execute_batch("BEGIN IMMEDIATE");
+    let moved = connection
+        .execute(
+            "INSERT INTO sync_outbox(tbl, pk, payload, created_at)
+             SELECT tbl, pk, payload, ?1 FROM sync_dead_letter",
+            params![now_ms()],
+        )
+        .unwrap_or(0);
+    let _ = connection.execute("DELETE FROM sync_dead_letter", []);
+    let _ = connection.execute_batch("COMMIT");
+    moved
 }
 
 /// 配置导入的候选位置。
@@ -532,5 +1317,178 @@ mod tests {
             apply_provision_json(&connection, r#"{"url":"https://example.test"}"#).unwrap_err();
         assert!(err.contains("token"), "{err}");
         assert!(value(&connection, "sync_token").is_empty());
+    }
+
+    /// 完整的最小本地库，用来测拉取合并。
+    fn sync_db() -> Connection {
+        let connection = Connection::open_in_memory().expect("open memory db");
+        connection
+            .execute_batch(
+                "CREATE TABLE orders(id TEXT PRIMARY KEY, date TEXT NOT NULL, seller TEXT NOT NULL,
+                    customer TEXT NOT NULL, total REAL NOT NULL, commission REAL NOT NULL,
+                    redeemed INTEGER NOT NULL);
+                 CREATE TABLE tickets(id INTEGER PRIMARY KEY AUTOINCREMENT, order_id TEXT NOT NULL,
+                    kind TEXT NOT NULL, number TEXT NOT NULL, quantity INTEGER NOT NULL);
+                 CREATE TABLE sellers(name TEXT PRIMARY KEY, store TEXT NOT NULL,
+                    commission_rate REAL NOT NULL, active INTEGER NOT NULL);
+                 CREATE TABLE stores(name TEXT PRIMARY KEY, manager TEXT NOT NULL,
+                    license_end TEXT NOT NULL, monthly_sales REAL NOT NULL);
+                 CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE sync_outbox(seq INTEGER PRIMARY KEY AUTOINCREMENT, tbl TEXT NOT NULL,
+                    pk TEXT NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '');
+                 CREATE TABLE sync_dead_letter(seq INTEGER PRIMARY KEY AUTOINCREMENT, tbl TEXT NOT NULL,
+                    pk TEXT NOT NULL, payload TEXT NOT NULL, error TEXT NOT NULL,
+                    created_at INTEGER NOT NULL);
+                 CREATE TABLE sync_state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE sync_row_version(tbl TEXT NOT NULL, pk TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL, PRIMARY KEY(tbl, pk));",
+            )
+            .expect("schema");
+        connection
+    }
+
+    fn order_row(id: &str, total: f64, updated_at: i64) -> Value {
+        json!({
+            "id": id, "date": "2026-12-14 10:00", "seller": "陈晨", "customer": "散客",
+            "total": total, "commission": 0.25, "redeemed": 0, "updated_at": updated_at,
+        })
+    }
+
+    fn changes(rows: Value) -> Map<String, Value> {
+        let mut map = Map::new();
+        map.insert("orders".to_owned(), rows);
+        map
+    }
+
+    fn count_orders(connection: &Connection) -> i64 {
+        connection
+            .query_row("SELECT COUNT(*) FROM orders", [], |row| row.get(0))
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn pull_inserts_new_rows_and_records_version() {
+        let connection = sync_db();
+        let applied =
+            apply_changes(&connection, &changes(json!([order_row("127-1", 2.5, 1_000)])))
+                .expect("apply");
+        assert_eq!(applied, 1);
+        assert_eq!(count_orders(&connection), 1);
+        assert_eq!(local_version(&connection, "orders", "127-1"), 1_000);
+    }
+
+    #[test]
+    fn pull_keeps_newer_local_row() {
+        let connection = sync_db();
+        connection
+            .execute(
+                "INSERT INTO orders VALUES ('127-1','2026-12-14 10:00','陈晨','散客',2.5,0.25,0)",
+                [],
+            )
+            .expect("seed");
+        set_version(&connection, "orders", "127-1", 5_000);
+        apply_changes(&connection, &changes(json!([order_row("127-1", 9.9, 4_000)])))
+            .expect("apply");
+        let total: f64 = connection
+            .query_row("SELECT total FROM orders WHERE id='127-1'", [], |row| row.get(0))
+            .expect("row");
+        assert_eq!(total, 2.5);
+    }
+
+    #[test]
+    fn pull_skips_rows_with_pending_local_change() {
+        let connection = sync_db();
+        connection
+            .execute(
+                "INSERT INTO sync_outbox(tbl, pk, payload, created_at) VALUES ('orders','127-1','{}',1)",
+                [],
+            )
+            .expect("outbox");
+        let applied =
+            apply_changes(&connection, &changes(json!([order_row("127-1", 3.0, 9_000)])))
+                .expect("apply");
+        assert_eq!(applied, 0);
+        assert_eq!(count_orders(&connection), 0);
+    }
+
+    #[test]
+    fn pull_applies_tombstone_as_delete() {
+        let connection = sync_db();
+        connection
+            .execute(
+                "INSERT INTO orders VALUES ('127-1','2026-12-14 10:00','陈晨','散客',2.5,0.25,0)",
+                [],
+            )
+            .expect("seed");
+        connection
+            .execute("INSERT INTO tickets(order_id,kind,number,quantity) VALUES ('127-1','two','27',1)", [])
+            .expect("ticket");
+        set_version(&connection, "orders", "127-1", 1_000);
+        apply_changes(
+            &connection,
+            &changes(json!([{
+                "id": "127-1", "date": "2026-12-14 10:00", "seller": "陈晨", "customer": "散客",
+                "total": 2.5, "commission": 0.25, "redeemed": 0,
+                "updated_at": 2_000, "deleted": 1,
+            }])),
+        )
+        .expect("apply");
+        assert_eq!(count_orders(&connection), 0);
+        let tickets: i64 = connection
+            .query_row("SELECT COUNT(*) FROM tickets", [], |row| row.get(0))
+            .unwrap_or(0);
+        assert_eq!(tickets, 0);
+    }
+
+    #[test]
+    fn pulled_rules_only_touch_whitelisted_keys() {
+        let connection = sync_db();
+        write_setting(&connection, "sync_token", "keep-me");
+        let mut map = Map::new();
+        map.insert(
+            "settings".to_owned(),
+            json!([{
+                "key": "rules",
+                "value": serde_json::json!({"price_two": 0.5, "drawn_first": "9999",
+                    "sync_token": "hacked"}).to_string(),
+                "updated_at": 10,
+            }]),
+        );
+        apply_changes(&connection, &map).expect("apply");
+        assert_eq!(value(&connection, "price_two"), "0.5");
+        assert_eq!(value(&connection, "drawn_first"), "9999");
+        assert_eq!(value(&connection, "sync_token"), "keep-me");
+    }
+
+    #[test]
+    fn row_key_matches_outbox_pk_for_every_table() {
+        assert_eq!(row_key("orders", &json!({"id": "127-1"})), "127-1");
+        assert_eq!(
+            row_key("tickets", &json!({"order_id": "127-1", "kind": "two", "number": "27"})),
+            "127-1|two|27"
+        );
+        assert_eq!(row_key("sellers", &json!({"name": "陈晨"})), "陈晨");
+        assert_eq!(row_key("stores", &json!({"name": "中心店"})), "中心店");
+        assert_eq!(row_key("accounts", &json!({"username": "admin"})), "admin");
+        assert_eq!(row_key("manage_users", &json!({"account": "c001"})), "c001");
+        assert_eq!(
+            row_key("user_limits", &json!({"account": "c001", "digits": 2})),
+            "c001|2"
+        );
+        assert_eq!(row_key("settings", &json!({"key": "rules"})), "rules");
+    }
+
+    #[test]
+    fn clock_offset_shifts_stamp() {
+        let connection = sync_db();
+        let before = stamp_ms(&connection);
+        note_clock(&connection, &json!({"server_time": now_ms() + 60_000}));
+        let after = stamp_ms(&connection);
+        assert!(after - before > 50_000, "{before} -> {after}");
+        // 几毫秒的抖动不算偏移。
+        write_state_i64(&connection, "clock_offset", 0);
+        note_clock(&connection, &json!({"server_time": now_ms() + 500}));
+        assert_eq!(read_state_i64(&connection, "clock_offset"), 0);
     }
 }
