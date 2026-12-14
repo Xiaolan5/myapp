@@ -1230,6 +1230,8 @@ struct App {
     batch_selected: std::collections::BTreeSet<usize>,
     /// Set when the user asks to delete the ticked rows.
     batch_confirm: bool,
+    /// Set by either 退出登录 button; the dialog confirms before wiping the session.
+    logout_confirm: bool,
     /// Bumped on every page change: text fields compare it against the epoch
     /// they were focused in, so changing tabs never re-opens the keyboard.
     focus_epoch: u64,
@@ -1729,6 +1731,7 @@ impl App {
             batch_mode: false,
             batch_selected: std::collections::BTreeSet::new(),
             batch_confirm: false,
+            logout_confirm: std::env::args().any(|arg| arg == "--logout-confirm"),
             focus_epoch: 0,
             pending_focus_reset: false,
             ime_enter_pending: false,
@@ -2123,7 +2126,76 @@ impl App {
         self.clear_auth_fields();
         self.auth_error = None;
         self.readonly_reason = None;
+        self.logout_confirm = false;
         self.page = Page::Summary;
+    }
+
+    /// Confirmation for the two manual 退出登录 buttons. A mis-tap on the phone
+    /// should not silently end the session and lose unsaved form state.
+    fn logout_window(&mut self, ctx: &egui::Context) {
+        if !self.logout_confirm {
+            return;
+        }
+        let mut open = true;
+        let mut confirmed = false;
+        let mut cancelled = false;
+        egui::Window::new("退出登录")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(290.0);
+                ui.label(
+                    RichText::new("确定要退出登录吗？")
+                        .size(14.5)
+                        .strong()
+                        .color(INK),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("退出后需要重新输入账号和密码。")
+                        .size(11.5)
+                        .color(MUTED),
+                );
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    let button_width = ((ui.available_width() - 8.0) / 2.0).max(96.0);
+                    if ui
+                        .add_sized(
+                            [button_width, 34.0],
+                            egui::Button::new(RichText::new("取消").size(12.5).color(INK))
+                                .fill(Color32::from_rgb(242, 242, 237))
+                                .corner_radius(7.0),
+                        )
+                        .clicked()
+                    {
+                        cancelled = true;
+                    }
+                    if ui
+                        .add_sized(
+                            [button_width, 34.0],
+                            egui::Button::new(
+                                RichText::new("确认退出")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(CORAL)
+                            .corner_radius(7.0),
+                        )
+                        .clicked()
+                    {
+                        confirmed = true;
+                    }
+                });
+            });
+
+        if confirmed {
+            self.logout();
+        } else if cancelled || !open {
+            self.logout_confirm = false;
+        }
     }
 
     /// 云同步可能在会话中途下发新期限：定期重算只读状态，续期后自动解锁。
@@ -2316,7 +2388,7 @@ impl App {
             RED_FIG,
         );
         if response.clicked() {
-            self.logout();
+            self.logout_confirm = true;
         }
     }
 
@@ -2370,7 +2442,7 @@ impl App {
                             )
                             .clicked()
                         {
-                            self.logout();
+                            self.logout_confirm = true;
                         }
                         ui.add_space(10.0);
                         if bluetooth_icon_button(ui).clicked() {
@@ -2694,6 +2766,78 @@ impl App {
                 }
             });
         ui.add_space(18.0);
+
+        // 管理员汇总页底部：每个销售员一张蓝色销量卡片，员工看不到这一区。
+        if self.is_admin() {
+            self.seller_sales_cards(ui);
+        }
+    }
+
+    /// One compact blue card per seller with orders in the current summary
+    /// filter. Mirrors the reference screenshot: 日期 / 销售员 / 总销量 /
+    /// 佣金 X% / 中奖金额合计 / 收入, each seller using their own rate.
+    fn seller_sales_cards(&self, ui: &mut egui::Ui) {
+        let picked = self.summary_orders();
+        // Keep first-seen order, so cards follow the natural entry order.
+        let mut groups: Vec<(String, Vec<&Order>)> = Vec::new();
+        for order in &picked {
+            match groups.iter_mut().find(|(name, _)| name == &order.seller) {
+                Some((_, rows)) => rows.push(*order),
+                None => groups.push((order.seller.clone(), vec![*order])),
+            }
+        }
+        if groups.is_empty() {
+            return;
+        }
+        for (name, rows) in groups {
+            let rate = self
+                .sellers
+                .iter()
+                .find(|seller| seller.name == name)
+                .map(|seller| seller.commission_rate)
+                .unwrap_or(self.rules.seller_commission);
+            let mut sales = 0.0_f64;
+            let mut winnings = 0.0_f64;
+            for order in &rows {
+                for ticket in &order.tickets {
+                    let quantity = ticket.quantity as f64;
+                    sales += match ticket.kind {
+                        TicketKind::TwoDigit => quantity * self.rules.price_two,
+                        TicketKind::FourDigit => quantity * self.rules.price_four,
+                    };
+                    winnings += self.ticket_winnings(ticket);
+                }
+            }
+            let commission = sales * rate;
+            let income = sales - commission;
+            draw_table(
+                ui,
+                &[
+                    TRow::pair_blue("日期:", self.summary_date.clone()),
+                    TRow::pair_blue("销售员:", name.clone()),
+                    TRow::new(
+                        vec![
+                            TCell::label("总销量").tint(CARD_BLUE),
+                            TCell::label(format!("佣金 {}%", (rate * 100.0).round() as i64))
+                                .tint(CARD_BLUE),
+                            TCell::label("中奖金额合计").tint(CARD_BLUE),
+                            TCell::label("收入").tint(CARD_BLUE),
+                        ],
+                        40.0,
+                    ),
+                    TRow::new(
+                        vec![
+                            TCell::figure(plain(sales)).tint(CARD_BLUE),
+                            TCell::figure(plain(commission)).tint(CARD_BLUE),
+                            TCell::figure(plain(winnings)).tint(CARD_BLUE),
+                            TCell::figure(plain(income)).tint(CARD_BLUE),
+                        ],
+                        40.0,
+                    ),
+                ],
+            );
+            ui.add_space(8.0);
+        }
     }
 
     /// Date / store / seller filters, laid out like the reference: one wide date
@@ -4865,63 +5009,33 @@ impl App {
                     .show(ui, |ui| {
                         section_heading(ui, "当前开奖号码", &event_name);
                         ui.add_space(12.0);
-                        for (label, value, color, soft) in [
-                            ("一标", &display_first, GOLD, GOLD_SOFT),
-                            ("二标", &display_second, TEAL, TEAL_SOFT),
-                            ("三标", &display_third, BLUE, BLUE_SOFT),
-                        ] {
-                            Frame::new()
-                                .fill(soft)
-                                .corner_radius(8.0)
-                                .inner_margin(Margin::same(13))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.vertical(|ui| {
-                                            ui.label(
-                                                RichText::new(label)
-                                                    .size(10.5)
-                                                    .color(MUTED),
-                                            );
-                                            ui.label(
-                                                RichText::new(value)
-                                                    .size(27.0)
-                                                    .monospace()
-                                                    .strong()
-                                                    .color(color),
-                                            );
-                                        });
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "Chance 后两位 {}",
-                                                        suffix(value, 2)
-                                                    ))
-                                                    .size(11.0)
-                                                    .strong()
-                                                    .color(color),
-                                                );
-                                            },
+                        ui.columns(3, |columns| {
+                            for (column, (label, value, color, soft)) in
+                                columns.iter_mut().zip([
+                                    ("一标", &display_first, GOLD, GOLD_SOFT),
+                                    ("二标", &display_second, TEAL, TEAL_SOFT),
+                                    ("三标", &display_third, BLUE, BLUE_SOFT),
+                                ])
+                            {
+                                Frame::new()
+                                    .fill(soft)
+                                    .corner_radius(8.0)
+                                    .inner_margin(Margin::same(13))
+                                    .show(column, |ui| {
+                                        ui.label(
+                                            RichText::new(label).size(10.5).color(MUTED),
+                                        );
+                                        ui.label(
+                                            RichText::new(value)
+                                                .size(27.0)
+                                                .monospace()
+                                                .strong()
+                                                .color(color),
                                         );
                                     });
-                                });
-                            ui.add_space(8.0);
-                        }
+                            }
+                        });
                         ui.add_space(8.0);
-                        Frame::new()
-                            .fill(BLUE_SOFT)
-                            .corner_radius(7.0)
-                            .inner_margin(Margin::same(12))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(
-                                        "Chance 比三组号码的最后两位；Billete 从第一位起按顺序比一标、二标、三标，尾数不派奖",
-                                    )
-                                        .size(11.0)
-                                        .color(Color32::from_rgb(47, 82, 106)),
-                                );
-                            });
                     });
             },
             |ui| {
@@ -4933,35 +5047,33 @@ impl App {
                     .show(ui, |ui| {
                         section_heading(ui, "更新开奖号码", "保存后自动重算");
                         ui.add_space(14.0);
-                        field_label(ui, "一标");
-                        soft_text_field_styled(
-                            ui,
-                            egui::Id::new("drawn_first"),
-                            &mut draft[0],
-                            "",
-                            false,
-                            FieldStyle::new().height(40.0).mono_size(18.0).numeric(),
-                        );
-                        ui.add_space(12.0);
-                        field_label(ui, "二标");
-                        soft_text_field_styled(
-                            ui,
-                            egui::Id::new("drawn_second"),
-                            &mut draft[1],
-                            "",
-                            false,
-                            FieldStyle::new().height(40.0).mono_size(18.0).numeric(),
-                        );
-                        ui.add_space(12.0);
-                        field_label(ui, "三标");
-                        soft_text_field_styled(
-                            ui,
-                            egui::Id::new("drawn_third"),
-                            &mut draft[2],
-                            "",
-                            false,
-                            FieldStyle::new().height(40.0).mono_size(18.0).numeric(),
-                        );
+                        ui.columns(3, |columns| {
+                            for (index, (column, (label, id))) in columns
+                                .iter_mut()
+                                .zip([
+                                    ("一标", "drawn_first"),
+                                    ("二标", "drawn_second"),
+                                    ("三标", "drawn_third"),
+                                ])
+                                .enumerate()
+                            {
+                                field_label(column, label);
+                                column.add_space(4.0);
+                                let width = column.available_width();
+                                soft_text_field_styled(
+                                    column,
+                                    egui::Id::new(id),
+                                    &mut draft[index],
+                                    "",
+                                    false,
+                                    FieldStyle::new()
+                                        .width(width)
+                                        .height(40.0)
+                                        .mono_size(18.0)
+                                        .numeric(),
+                                );
+                            }
+                        });
                         ui.add_space(16.0);
                         if ui
                             .add_sized(
@@ -7748,6 +7860,9 @@ impl eframe::App for App {
                 });
         }
 
+        // Manual logout confirmation (both entry points live in the logged-in
+        // view). Placed after both branches so it is never missed.
+        self.logout_window(ctx);
         self.handle_screenshot(ctx);
 
         #[cfg(target_os = "android")]
