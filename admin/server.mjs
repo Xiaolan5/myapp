@@ -92,6 +92,9 @@ function readSession(req) {
   try {
     const payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
     if (!payload?.uid || !payload?.exp || payload.exp < Date.now()) return null;
+    if (!payload.pv) return null;
+    const row = db.prepare('SELECT password_hash FROM admins WHERE id = ?').get(payload.uid);
+    if (!row || row.password_hash.slice(0, 16) !== payload.pv) return null;
     return payload;
   } catch {
     return null;
@@ -285,7 +288,60 @@ async function apiSession(req, res) {
   });
 }
 
+/* ─────────────── 登录防护：公网暴露（Cloudflare 隧道）后必备 ─────────────── */
+
+// 同一来源连续失败 5 次即锁 60 秒，挡住暴力破解。放在内存里，重启即清零。
+const LOGIN_MAX_FAILS = 5;
+const LOGIN_LOCK_MS = 60_000;
+const loginFails = new Map();
+
+function clientIp(req) {
+  const raw = req.headers['cf-connecting-ip']
+    || req.headers['x-forwarded-for']
+    || req.socket.remoteAddress
+    || '';
+  return String(raw).split(',')[0].trim();
+}
+
+function loginLockSeconds(ip) {
+  const e = loginFails.get(ip);
+  if (!e || !e.until) return 0;
+  const left = e.until - Date.now();
+  if (left > 0) return Math.ceil(left / 1000);
+  loginFails.delete(ip);
+  return 0;
+}
+
+function noteLoginFail(ip) {
+  if (loginFails.size > 500) {
+    const t = Date.now();
+    for (const [k, v] of loginFails) if (!v.until || v.until < t) loginFails.delete(k);
+  }
+  const e = loginFails.get(ip) || { n: 0, until: 0 };
+  e.n += 1;
+  if (e.n >= LOGIN_MAX_FAILS) {
+    e.until = Date.now() + LOGIN_LOCK_MS;
+    e.n = 0;
+  }
+  loginFails.set(ip, e);
+}
+
+// 走隧道时 Cloudflare 会带 x-forwarded-proto: https，此时才给 Cookie 加 Secure。
+// 局域网用 http 直连时不能加，否则浏览器会直接丢掉这个 Cookie。
+function isSecureReq(req) {
+  return req.headers['x-forwarded-proto'] === 'https' || !!req.socket.encrypted;
+}
+
+function sessionCookie(req, token, maxAgeSec) {
+  const secure = isSecureReq(req) ? '; Secure' : '';
+  return `sb_admin=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}${secure}`;
+}
+
 async function apiLogin(req, res) {
+  const ip = clientIp(req);
+  const lock = loginLockSeconds(ip);
+  if (lock > 0) return fail(res, 429, `失败次数过多，请 ${lock} 秒后再试`);
+
   const body = await readBody(req);
   const username = String(body.username || '').trim();
   const password = String(body.password || '');
@@ -293,15 +349,23 @@ async function apiLogin(req, res) {
 
   const admin = db.prepare('SELECT * FROM admins WHERE username = ?').get(username);
   if (!admin || !verifyPassword(password, admin.password_hash)) {
+    noteLoginFail(ip);
     return fail(res, 401, '账号或密码不正确');
   }
+  loginFails.delete(ip);
   const exp = now() + SESSION_DAYS * DAY_MS;
   db.prepare('UPDATE admins SET last_login_at = ? WHERE id = ?').run(now(), admin.id);
-  audit(username, 'login', '-', req.headers['user-agent']?.slice(0, 80) || '');
-  const token = signSession({ uid: admin.id, u: admin.username, exp });
+  audit(username, 'login', '-', (req.headers['user-agent']?.slice(0, 80) || '') + ` [${ip}]`);
+  const token = signSession({
+    uid: admin.id,
+    u: admin.username,
+    exp,
+    // 密码指纹：改密码后旧会话自动失效，避免"密码换了但对方仍在线"。
+    pv: admin.password_hash.slice(0, 16),
+  });
   res.writeHead(200, {
     'Content-Type': 'application/json; charset=utf-8',
-    'Set-Cookie': `sb_admin=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_DAYS * 86400}`,
+    'Set-Cookie': sessionCookie(req, token, SESSION_DAYS * 86400),
   });
   res.end(JSON.stringify({ ok: true, admin: { username: admin.username, display_name: admin.display_name } }));
 }
@@ -311,7 +375,7 @@ async function apiLogout(req, res) {
   if (session) audit(session.u, 'logout', '-');
   res.writeHead(200, {
     'Content-Type': 'application/json; charset=utf-8',
-    'Set-Cookie': 'sb_admin=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0',
+    'Set-Cookie': sessionCookie(req, '', 0),
   });
   res.end(JSON.stringify({ ok: true }));
 }

@@ -58,6 +58,10 @@ checks/
 /admin/android/app/build/
 /admin/android/.gradle/
 /admin/android/local.properties
+# cloudflared 可执行文件（54MB）与本机隧道配置，按需下载/生成
+/cloudflare/bin/cloudflared.exe
+/cloudflare/bin/config.yml
+/cloudflare/bin/*.json
 
 # ------------------------------------------- 逆向取证工作区（与产品代码无关）
 /investigation.cany/

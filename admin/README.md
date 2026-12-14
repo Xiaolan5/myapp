@@ -124,9 +124,52 @@ node --no-warnings admin/server.mjs --host 0.0.0.0   # 局域网可访问
 
 小米/红米会直接返回 `INSTALL_FAILED_USER_RESTRICTED`。打开 **设置 → 更多设置 → 开发者选项 → USB 安装**（可能需要登录小米账号），然后重新 `adb install -r` 即可。
 
+## 公网访问（Cloudflare 隧道）
+
+手机上要"随时随地"打开后台，本机必须能被公网访问。8080/8788 这类端口**不要**直接映射出去（明文 HTTP），用 Cloudflare 隧道把流量加密转发：
+
+```
+手机 → https://你的地址 → Cloudflare 边缘 → 加密隧道 → 本机 127.0.0.1:8788
+```
+
+本机 **不需要公网 IP、不用开端口、不用改路由**，只要出网能连 Cloudflare 就行。
+
+### 两种隧道
+
+| | 临时隧道（免费，零配置） | 固定隧道（推荐长期用） |
+| --- | --- | --- |
+| 启动 | `admin\start-public.cmd` | `admin\start-public-named.cmd` |
+| 地址 | `https://<随机词>.trycloudflare.com` | `https://admin.你的域名` |
+| 稳定性 | **每次重启都变**；Cloudflare 对同一 IP 有创建频率限制，会返回 `429` | 固定不变 |
+| 前提 | 无 | 一个域名，NS 已指向 Cloudflare |
+
+临时隧道适合"先跑起来看看"，**不适合当日常入口**——地址一变，手机 App 里存的地址就失效了。
+
+### 配置固定隧道（一次性）
+
+```powershell
+# 1. 先确认域名已接入 Cloudflare（NS 生效）
+# 2. 一条命令完成登录授权、建隧道、绑 DNS、写配置
+powershell -ExecutionPolicy Bypass -File .\admin\setup-tunnel.ps1 -Domain example.com
+
+# 3. 之后每次启动
+admin\start-public-named.cmd
+```
+
+`setup-tunnel.ps1` 会打开浏览器让你授权（选域名所在的同一账号），然后生成 `cloudflare/bin/config.yml`。域名开销一般在每年几十元，是这个方案里唯一的成本。
+
+### 暴露到公网后的安全约束
+
+- **必须改掉默认密码** `admin/123456`。后台已内置防护：同一 IP 连续失败 5 次锁 60 秒（返回 `429`）。
+- 会话 Cookie 会按协议自动加 `Secure`：走隧道（https）时加，局域网 http 直连时不加，两种情况都能正常登录。
+- 改密码会让**所有已登录设备立即掉线**（会话里绑了密码指纹），换密码后记得各处重新登录。
+- 会员密码在库里是明文（沿用 App / D1 的现状），这个后台不要外发给无关人员。
+- 想再加一层门：Cloudflare Zero Trust 的 Access 可以在隧道前加邮箱/OTP 验证，免费版够用。
+
 ## 安全须知
 
-- 只在本机或内网跑，**不要直接把 8788 端口暴露到公网**（无 HTTPS、会话 Cookie 无 Secure）。
+- 不打算对外时只在本机或内网跑；要对外就走 Cloudflare 隧道，**不要把 8788 端口直接映射到公网**（明文 HTTP、无 TLS）。
+- 走公网前先改掉默认密码；登录已有限流（5 次失败锁 60 秒），改密码会踢掉所有旧会话。
 - 会员密码是明文存储，这是沿用 App / D1 的现状；后台里能改密码，别把库文件外发。
 - 后台账号（`admins` 表）与会员账号（`members`）完全分离，会员改密码不会影响后台登录。
 
@@ -138,6 +181,9 @@ admin/
 ├── sync.mjs            # 云同步：拆行/拼行、push、pull、出网（curl/fetch）
 ├── schema.sql          # admins / members / audit_log / sync_outbox / sync_state
 ├── start.cmd           # 双击启动
+├── start-public.cmd    # 后台 + 临时公网隧道（地址每次变）
+├── start-public-named.cmd  # 后台 + 固定域名隧道
+├── setup-tunnel.ps1    # 一次性配置固定域名隧道
 ├── build-admin-apk.ps1 # 打安卓包
 ├── public/
 │   ├── index.html      # 登录页 + 后台布局 + 弹窗 + 云同步页
