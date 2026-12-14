@@ -1208,6 +1208,9 @@ struct App {
     auth_username: String,
     auth_password: String,
     auth_error: Option<String>,
+    /// 管理员有效期到了仍能进页面，但业务写入全部锁住；员工不会用到这个字段
+    /// （他们到期直接被挡在登录页）。云端下发新期限后会自动刷新。
+    readonly_reason: Option<String>,
     db: Option<Connection>,
     /// Last state actually written to disk; `None` until the first persist.
     persisted: Option<PersistedState>,
@@ -1586,17 +1589,22 @@ impl App {
         let users = load_manage_users(db.as_ref());
         // `--login` 也得过同一道期限闸门，否则截图脚本能绕过「到期登不上」。
         let mut harness_error = None;
+        let mut harness_readonly = None;
         let auto_account = if autologin {
-            authenticate_accounts(&accounts, "admin", "123456")
+            authenticate_accounts(&accounts, "admin", "123456").map(|account| {
+                harness_readonly = license_gate(db.as_ref(), &account.username, account.role).1;
+                account
+            })
         } else {
             login_argument().and_then(|(user, pass)| {
                 let account = authenticate_accounts(&accounts, &user, &pass)?;
-                match license_block_for(db.as_ref(), &account.username) {
-                    Some(reason) => {
-                        harness_error = Some(reason);
-                        None
-                    }
-                    None => Some(account),
+                let (blocked, readonly) = license_gate(db.as_ref(), &account.username, account.role);
+                if let Some(reason) = blocked {
+                    harness_error = Some(reason);
+                    None
+                } else {
+                    harness_readonly = readonly;
+                    Some(account)
                 }
             })
         };
@@ -1710,6 +1718,7 @@ impl App {
             auth_username: String::new(),
             auth_password: String::new(),
             auth_error: harness_error,
+            readonly_reason: harness_readonly,
             db,
             persisted: None,
             loaded,
@@ -2077,12 +2086,17 @@ impl App {
         let username = self.auth_username.trim().to_owned();
         let password = self.auth_password.clone();
         if let Some(account) = self.authenticate(&username, &password) {
-            // 密码对了还要看期限：过期账号连汇总页都不该进得去。
-            if let Some(reason) = license_block_for(self.db.as_ref(), &account.username) {
+            // 密码对了还要看期限：员工到期直接挡在门外；管理员只是身份，
+            // 到期照样能进页面，但改成只读，不能再落单/开奖/改资料。
+            let (blocked, readonly) =
+                license_gate(self.db.as_ref(), &account.username, account.role);
+            if let Some(reason) = blocked {
                 self.auth_password.clear();
+                self.readonly_reason = None;
                 self.auth_error = Some(reason);
                 return;
             }
+            self.readonly_reason = readonly;
             self.current_user = Some(account.username.clone());
             self.current_store = account.store;
             self.auth_error = None;
@@ -2108,7 +2122,37 @@ impl App {
         self.current_store.clear();
         self.clear_auth_fields();
         self.auth_error = None;
+        self.readonly_reason = None;
         self.page = Page::Summary;
+    }
+
+    /// 云同步可能在会话中途下发新期限：定期重算只读状态，续期后自动解锁。
+    fn refresh_readonly(&mut self) {
+        let Some(user) = self.current_user.clone() else {
+            return;
+        };
+        let role = self
+            .accounts
+            .iter()
+            .find(|a| a.username == user)
+            .map(|a| a.role)
+            .unwrap_or(AccountRole::Employee);
+        let (blocked, readonly) = license_gate(self.db.as_ref(), &user, role);
+        if let Some(reason) = blocked {
+            // 停用（或员工到期）是硬闸门：会话中途下发也要立刻踢回登录页。
+            self.logout();
+            self.auth_error = Some(reason);
+            return;
+        }
+        if readonly != self.readonly_reason {
+            self.readonly_reason = readonly;
+            // 切进只读的瞬间把已打开的编辑窗收起来，别留一个还能写的后门。
+            if self.current_user.is_some() && self.readonly_reason.is_some() {
+                self.user_edit = None;
+                self.editing_order = None;
+                self.batch_confirm = false;
+            }
+        }
     }
 
     /// Wide-screen rail: the same panel as the phone drawer, minus the slide.
@@ -3973,6 +4017,11 @@ impl App {
     }
 
     fn save_order(&mut self) {
+        // 管理员到期只读：即使某个 UI 入口漏过了禁用，也不能真的落单。
+        if self.readonly_reason.is_some() {
+            self.toast = Some("账号已到期，当前为只读模式，不能落单".to_owned());
+            return;
+        }
         // The 15:00 draw is a hard cutoff: never persist an order afterwards.
         if draw_countdown_seconds() <= 0 {
             self.toast = Some("今日 15:00 已开奖，不能继续落单".to_owned());
@@ -5968,6 +6017,11 @@ impl App {
         let Some(connection) = self.db.as_ref() else {
             return;
         };
+        // 只读模式最后一道闸：开奖号码、订单、用户资料等一律不写盘。
+        // 云端下发的新许可由同步线程自己的连接落库，不受这里影响。
+        if self.readonly_reason.is_some() {
+            return;
+        }
         // `update()` runs on the render thread, so a full rewrite every frame
         // (DELETE 5 tables + INSERT every row + ~20 settings, each its own
         // journal/fsync) is what makes the phone feel sluggish. Idle frames —
@@ -6951,6 +7005,8 @@ fn load_manage_users(connection: Option<&Connection>) -> Vec<ManagedUser> {
 struct LicenseRow {
     license_start: String,
     license_end: String,
+    /// 后台的「停用」开关。停用与到期是两回事：停用立刻生效、不看日期。
+    active: bool,
 }
 
 /// `M/D/YYYY`（App 与 D1 的既有写法）和 `YYYY-MM-DD`（后台表单）都认，解析不出
@@ -6997,37 +7053,85 @@ fn days_from_civil((year, month, day): (i64, u32, u32)) -> i64 {
 
 /// 拦截原因；`None` 表示放行。截止日**当天仍然可用**，与后台列表的「剩余 0 天 /
 /// 今天到期」口径一致。没设期限或格式认不出来也放行。
-fn license_block_reason(row: Option<&LicenseRow>, today_text: &str) -> Option<String> {
+#[derive(Clone, Debug, PartialEq)]
+struct LicenseReason {
+    text: String,
+    /// 停用是硬闸门：不管管理员还是员工，都不让进登录后的页面。
+    /// 日期到期/未生效则软处理——管理员只读，员工拦登录。
+    hard_stop: bool,
+}
+
+fn license_reason(row: Option<&LicenseRow>, today_text: &str) -> Option<LicenseReason> {
     let row = row?;
+    // 「停用」优先于日期：后台按下停用就立刻挡人，不用等到期。
+    if !row.active {
+        return Some(LicenseReason {
+            text: "账号已停用，请联系管理员".to_string(),
+            hard_stop: true,
+        });
+    }
     let today = days_from_civil(parse_license_date(today_text)?);
     if let Some(end) = parse_license_date(&row.license_end) {
         if today > days_from_civil(end) {
-            return Some(format!(
-                "账号已于 {} 到期，请联系管理员续期",
-                row.license_end.trim()
-            ));
+            return Some(LicenseReason {
+                text: format!(
+                    "账号已于 {} 到期，请联系管理员续期",
+                    row.license_end.trim()
+                ),
+                hard_stop: false,
+            });
         }
     }
     if let Some(start) = parse_license_date(&row.license_start) {
         if today < days_from_civil(start) {
-            return Some(format!(
-                "账号未生效（{} 起可用）",
-                row.license_start.trim()
-            ));
+            return Some(LicenseReason {
+                text: format!("账号未生效（{} 起可用）", row.license_start.trim()),
+                hard_stop: false,
+            });
         }
     }
     None
 }
 
+fn license_block_reason(row: Option<&LicenseRow>, today_text: &str) -> Option<String> {
+    license_reason(row, today_text).map(|reason| reason.text)
+}
+
+/// 登录闸门 + 只读闸门的唯一分流口，返回 `(拦登录的原因, 只读模式的原因)`。
+///
+/// 管理员在后台只是「身份」，到期不该被关在门外：给只读，不给写。
+/// 员工仍按原口径到期禁登。停用则是硬闸门，所有人一律拦登录。
+fn license_decision(
+    connection: Option<&Connection>,
+    account: &str,
+    role: AccountRole,
+    today_text: &str,
+) -> (Option<String>, Option<String>) {
+    let Some(connection) = connection else {
+        return (None, None);
+    };
+    let row =
+        load_license(connection, account).or_else(|| load_manage_license(connection, account));
+    let Some(reason) = license_reason(row.as_ref(), today_text) else {
+        return (None, None);
+    };
+    if reason.hard_stop || !role.is_admin() {
+        (Some(reason.text), None)
+    } else {
+        (None, Some(reason.text))
+    }
+}
+
 fn load_license(connection: &Connection, account: &str) -> Option<LicenseRow> {
     connection
         .query_row(
-            "SELECT license_start, license_end FROM licenses WHERE account = ?1",
+            "SELECT license_start, license_end, active FROM licenses WHERE account = ?1",
             params![account],
             |row| {
                 Ok(LicenseRow {
                     license_start: row.get(0)?,
                     license_end: row.get(1)?,
+                    active: row.get::<_, i64>(2)? != 0,
                 })
             },
         )
@@ -7037,26 +7141,29 @@ fn load_license(connection: &Connection, account: &str) -> Option<LicenseRow> {
 fn load_manage_license(connection: &Connection, account: &str) -> Option<LicenseRow> {
     connection
         .query_row(
-            "SELECT license_start, license_end FROM manage_users WHERE account = ?1",
+            "SELECT license_start, license_end, active FROM manage_users WHERE account = ?1",
             params![account],
             |row| {
                 Ok(LicenseRow {
                     license_start: row.get(0)?,
                     license_end: row.get(1)?,
+                    active: row.get::<_, i64>(2)? != 0,
                 })
             },
         )
         .ok()
 }
 
-/// 登录闸门的唯一入口：真实登录界面和 `--login` 截图脚本都走这里。
+/// 登录/只读闸门的唯一入口：真实登录界面和 `--login` 截图脚本都走这里。
 ///
 /// 先看后台下发的 `licenses`（管理员只有这一条），没有行再退回员工档案。
 /// 读不到库（纯种子模式）就不拦，宁可放行也不能把老板锁在门外。
-fn license_block_for(connection: Option<&Connection>, account: &str) -> Option<String> {
-    let connection = connection?;
-    let row = load_license(connection, account).or_else(|| load_manage_license(connection, account));
-    license_block_reason(row.as_ref(), &local_date_string())
+fn license_gate(
+    connection: Option<&Connection>,
+    account: &str,
+    role: AccountRole,
+) -> (Option<String>, Option<String>) {
+    license_decision(connection, account, role, &local_date_string())
 }
 
 impl App {
@@ -7489,6 +7596,10 @@ impl eframe::App for App {
         if self.sync.status().enabled {
             ctx.request_repaint_after(Duration::from_millis(1_000));
         }
+        // 后台改了期限/停用状态后，会话里也要跟着变，别等下次登录。
+        if self.current_user.is_some() && self.frame_count % 30 == 0 {
+            self.refresh_readonly();
+        }
         // Text coming back from the Android IME is queued by JNI callbacks and
         // turned into ordinary egui events here, before anything is drawn.
         #[cfg(target_os = "android")]
@@ -7565,6 +7676,22 @@ impl eframe::App for App {
                 .show(ctx, |ui| {
                     self.top_bar(ui);
                     self.toast(ui);
+                    if let Some(reason) = self.readonly_reason.clone() {
+                        egui::Frame::new()
+                            .fill(Color32::from_rgb(255, 244, 224))
+                            .stroke(Stroke::new(1.0, Color32::from_rgb(230, 170, 80)))
+                            .inner_margin(Margin::symmetric(12, 9))
+                            .corner_radius(8.0)
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "只读模式 · {reason}\n可查看数据、切换页面，但不能落单、开奖或修改资料"
+                                    ))
+                                    .color(Color32::from_rgb(120, 72, 12)),
+                                );
+                            });
+                        ui.add_space(8.0);
+                    }
                     let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
                     if let Some(offset) = self.initial_scroll {
                         scroll = scroll.vertical_scroll_offset(offset);
@@ -7577,17 +7704,24 @@ impl eframe::App for App {
                             if !self.page.allowed(self.current_role()) {
                                 self.page = Page::Summary;
                             }
-                            match self.page {
-                                Page::Summary => self.summary_page(ui),
-                                Page::NewOrder => self.new_order_page(ui),
-                                Page::Orders => self.orders_page(ui),
-                                Page::Redeem => self.redeem_page(ui),
-                                Page::Winners => self.winners_page(ui),
-                                Page::People => self.people_page(ui),
-                                Page::Settings => self.settings_page(ui),
-                                Page::MonthlySummary => self.monthly_summary_page(ui),
-                                Page::UserManagement => self.user_management_page(ui),
-                            }
+                            // 管理员到期只丢写权限、不丢看权限：整页控件在 egui
+                            // 层统一禁用，顶部页签与侧栏仍可切换查看。
+                            ui.scope(|ui| {
+                                if self.readonly_reason.is_some() {
+                                    ui.disable();
+                                }
+                                match self.page {
+                                    Page::Summary => self.summary_page(ui),
+                                    Page::NewOrder => self.new_order_page(ui),
+                                    Page::Orders => self.orders_page(ui),
+                                    Page::Redeem => self.redeem_page(ui),
+                                    Page::Winners => self.winners_page(ui),
+                                    Page::People => self.people_page(ui),
+                                    Page::Settings => self.settings_page(ui),
+                                    Page::MonthlySummary => self.monthly_summary_page(ui),
+                                    Page::UserManagement => self.user_management_page(ui),
+                                }
+                            });
                         });
                 });
             if mobile {
@@ -9125,27 +9259,46 @@ fn num(value: f64) -> String {
     }
 }
 
+thread_local! {
+    // `Context::load_texture` allocates a fresh texture id on every call, so
+    // decoding inside update() would leak one 128x128 texture per frame.
+    static BLUETOOTH_TEXTURE: std::cell::RefCell<Option<egui::TextureHandle>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn bluetooth_icon_button(ui: &mut egui::Ui) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
-    let painter = ui.painter().clone();
-    let center = rect.center();
-    let stroke = Stroke::new(1.7_f32, INK);
-    let top = Pos2::new(center.x, center.y - 9.0);
-    let bottom = Pos2::new(center.x, center.y + 9.0);
-    let right_up = Pos2::new(center.x + 5.5, center.y - 4.5);
-    let right_down = Pos2::new(center.x + 5.5, center.y + 4.5);
-    let left_up = Pos2::new(center.x - 5.5, center.y - 4.5);
-    let left_down = Pos2::new(center.x - 5.5, center.y + 4.5);
-    for (from, to) in [
-        (top, right_up),
-        (right_up, left_down),
-        (left_down, bottom),
-        (bottom, left_up),
-        (left_up, right_down),
-        (right_down, top),
-        (top, bottom),
-    ] {
-        painter.line_segment([from, to], stroke);
+    // Draw the classic glyph as a texture. Hand-painting it with line_segment
+    // produces a crooked scribble: egui's strokes have butt caps and the
+    // diagonals never merge into the solid rune. reference/picture-3.png is
+    // the exact icon the user wants, so use it pixel-for-pixel.
+    let texture = BLUETOOTH_TEXTURE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            if let Ok(rgba) =
+                image::load_from_memory(include_bytes!("../../reference/picture-3.png"))
+                    .map(|loaded| loaded.to_rgba8())
+            {
+                let (w, h) = rgba.dimensions();
+                *slot = Some(ui.ctx().load_texture(
+                    "bluetooth-classic",
+                    egui::ColorImage::from_rgba_unmultiplied(
+                        [w as usize, h as usize],
+                        rgba.as_raw(),
+                    ),
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+        }
+        slot.clone()
+    });
+    if let Some(texture) = texture {
+        ui.painter().image(
+            texture.id(),
+            Rect::from_center_size(rect.center(), Vec2::splat(24.0)),
+            Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
     }
     response
 }
@@ -9962,20 +10115,35 @@ fn paint_lnb_watermark(painter: &egui::Painter, c: Pos2, scale: f32) {
     );
 }
 
-/// Small tilted pencil used by the 用户管理 rows.
+/// Classic tilted pencil used by the 用户管理 rows: graphite tip at the
+/// lower-left, eraser at the upper-right. (The old glyph had its triangle at
+/// the upper-right, so it read as a pushpin rather than a pencil.)
 fn paint_user_pencil(painter: &egui::Painter, c: Pos2, s: f32) {
-    let tail = Pos2::new(c.x - 8.0 * s, c.y + 8.0 * s);
-    let head = Pos2::new(c.x + 6.0 * s, c.y - 6.0 * s);
-    painter.line_segment([tail, head], Stroke::new(4.2 * s, INK));
+    let u = Vec2::new(0.70710678, -0.70710678);
+    let v = Vec2::new(0.70710678, 0.70710678);
+    let p = |along: f32, across: f32| c + u * (along * s) + v * (across * s);
+    let w = 2.8_f32;
     painter.add(egui::Shape::convex_polygon(
-        vec![
-            Pos2::new(c.x + 4.0 * s, c.y - 4.0 * s),
-            Pos2::new(c.x + 10.0 * s, c.y - 10.0 * s),
-            Pos2::new(c.x + 8.5 * s, c.y - 1.5 * s),
-        ],
+        vec![p(-11.0, 0.0), p(-5.0, -w), p(-5.0, w)],
         INK,
         Stroke::NONE,
     ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![p(-5.0, -w), p(6.0, -w), p(6.0, w), p(-5.0, w)],
+        INK,
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            p(6.0, -w),
+            p(10.0, -w * 0.82),
+            p(10.0, w * 0.82),
+            p(6.0, w),
+        ],
+        MUTED,
+        Stroke::NONE,
+    ));
+    painter.line_segment([p(6.0, -w), p(6.0, w)], Stroke::new(1.0 * s, SURFACE));
 }
 
 /// Numeric popup entries are free-form strings; an invalid value means zero.
@@ -10613,6 +10781,14 @@ mod license_tests {
         LicenseRow {
             license_start: start.to_owned(),
             license_end: end.to_owned(),
+            active: true,
+        }
+    }
+
+    fn disabled(start: &str, end: &str) -> LicenseRow {
+        LicenseRow {
+            active: false,
+            ..row(start, end)
         }
     }
 
@@ -10657,6 +10833,18 @@ mod license_tests {
         assert_eq!(license_block_reason(Some(&junk), "2026-12-14"), None);
     }
 
+    /// 停用不看日期：有效期还有大半年，只要后台按了停用就进不去。
+    #[test]
+    fn disabled_account_is_blocked_even_inside_its_date_range() {
+        let stopped = disabled("2026-01-01", "2027-12-31");
+        let reason = license_block_reason(Some(&stopped), "2026-12-14").unwrap_or_default();
+        assert!(reason.contains("停用"), "got {reason}");
+
+        // 日期全是脏数据也照拦：停用的判定排在解析日期之前。
+        let stopped_junk = disabled("待设置", "");
+        assert!(license_block_reason(Some(&stopped_junk), "2026-12-14").is_some());
+    }
+
     /// 走一遍真实的 SQL：`licenses` 是同步下来的镜像，列名/类型必须和 pull 对齐。
     #[test]
     fn reads_licence_row_from_the_sync_mirror() {
@@ -10688,6 +10876,67 @@ mod license_tests {
         let staff = load_manage_license(&connection, "c009").expect("员工档案期限");
         assert!(license_block_reason(Some(&staff), "2026-12-14").is_some());
         assert_eq!(license_block_reason(Some(&staff), "2026-02-01"), None);
+    }
+
+    /// 管理员只是后台给的身份：到期不拦登录，改成只读；员工到期仍禁登。
+    #[test]
+    fn expired_admin_is_read_only_but_expired_employee_is_blocked() {
+        let connection = Connection::open_in_memory().expect("内存库");
+        connection
+            .execute_batch(
+                "CREATE TABLE licenses(account TEXT PRIMARY KEY, license_start TEXT NOT NULL,
+                    license_end TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1);
+                 CREATE TABLE manage_users(account TEXT PRIMARY KEY, name TEXT NOT NULL,
+                    commission TEXT NOT NULL, license_start TEXT NOT NULL,
+                    license_end TEXT NOT NULL, active INTEGER NOT NULL, position INTEGER NOT NULL);
+                 INSERT INTO licenses VALUES
+                    ('boss','2026-01-01','2026-12-01',1),
+                    ('staff','2026-01-01','2026-12-01',1),
+                    ('stopped','2026-01-01','2027-12-01',0),
+                    ('fresh','2026-12-01','2027-12-01',1);",
+            )
+            .expect("建表");
+        let today = "2026-12-14";
+
+        let (admin_login, admin_readonly) =
+            license_decision(Some(&connection), "boss", AccountRole::Admin, today);
+        assert_eq!(admin_login, None, "管理员到期仍要能进页面");
+        assert!(
+            admin_readonly.unwrap_or_default().contains("到期"),
+            "管理员到期应进入只读模式"
+        );
+
+        let (staff_login, staff_readonly) =
+            license_decision(Some(&connection), "staff", AccountRole::Employee, today);
+        assert!(staff_login.unwrap_or_default().contains("到期"));
+        assert_eq!(staff_readonly, None, "员工被拦在登录页，用不到只读模式");
+
+        // 停用是硬闸门，管理员同样进不去。
+        let (stopped_login, _) =
+            license_decision(Some(&connection), "stopped", AccountRole::Admin, today);
+        assert!(stopped_login.unwrap_or_default().contains("停用"));
+
+        // 仍在有效期内的管理员什么限制都没有。
+        let (fresh_login, fresh_readonly) =
+            license_decision(Some(&connection), "fresh", AccountRole::Admin, today);
+        assert_eq!((fresh_login, fresh_readonly), (None, None));
+    }
+
+    /// 管理员「未生效」也按软处理：能看，不能写。
+    #[test]
+    fn not_yet_valid_admin_is_read_only() {
+        let connection = Connection::open_in_memory().expect("内存库");
+        connection
+            .execute_batch(
+                "CREATE TABLE licenses(account TEXT PRIMARY KEY, license_start TEXT NOT NULL,
+                    license_end TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1);
+                 INSERT INTO licenses VALUES ('boss','2027-01-01','2027-12-01',1);",
+            )
+            .expect("建表");
+        let (login, readonly) =
+            license_decision(Some(&connection), "boss", AccountRole::Admin, "2026-12-14");
+        assert_eq!(login, None);
+        assert!(readonly.unwrap_or_default().contains("未生效"));
     }
 
     /// 完整走一遍登录闸门：真实建表 → 凭据通过 → 许可拦截。
