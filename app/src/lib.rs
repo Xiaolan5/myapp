@@ -7322,6 +7322,8 @@ impl eframe::App for App {
                 sync::Event::Pulled(rows) => {
                     self.sync_last_error.clear();
                     self.toast = Some(format!("已从云端拉取 {rows} 行"));
+                    // 事件本身就说明本地库被改过：直接重载，别等 revision 比对。
+                    self.reload_from_db();
                 }
                 sync::Event::DeadLettered(count) => {
                     self.toast = Some(format!("{count} 行同步失败已转入死信，可在设置页重试"));
@@ -7333,6 +7335,11 @@ impl eframe::App for App {
         if revision != self.sync_revision {
             self.sync_revision = revision;
             self.reload_from_db();
+        }
+        // 不碰屏幕时 egui 不再出帧，后台拉到的改动就永远显示不出来：
+        // 同步开着时每秒补一帧，让云端改动自己浮上来。
+        if self.sync.status().enabled {
+            ctx.request_repaint_after(Duration::from_millis(1_000));
         }
         // Text coming back from the Android IME is queued by JNI callbacks and
         // turned into ordinary egui events here, before anything is drawn.

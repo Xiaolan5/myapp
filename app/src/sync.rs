@@ -81,6 +81,9 @@ pub struct Status {
     pub last_error: String,
     pub last_rows: usize,
     pub last_pulled: usize,
+    /// 进程启动以来的累计行数：单次拉取常常是 0，只有累计数能说明「同步确实跑过」。
+    pub pushed_total: usize,
+    pub pulled_total: usize,
     /// `sync_state.revision`：变了说明本地库被拉取改写过，UI 要重载。
     pub revision: i64,
 }
@@ -98,10 +101,18 @@ impl Status {
         }
         let mut parts: Vec<String> = Vec::new();
         if self.last_ok_ms > 0 {
-            parts.push(format!("{}前推送 {} 行", ago_text(self.last_ok_ms), self.last_rows));
+            let mut text = format!("{}前推送 {} 行", ago_text(self.last_ok_ms), self.last_rows);
+            if self.pushed_total > self.last_rows {
+                text.push_str(&format!("（累计 {} 行）", self.pushed_total));
+            }
+            parts.push(text);
         }
         if self.last_pull_ms > 0 {
-            parts.push(format!("{}前拉取 {} 行", ago_text(self.last_pull_ms), self.last_pulled));
+            let mut text = format!("{}前拉取 {} 行", ago_text(self.last_pull_ms), self.last_pulled);
+            if self.pulled_total > self.last_pulled {
+                text.push_str(&format!("（累计 {} 行）", self.pulled_total));
+            }
+            parts.push(text);
         }
         if self.pending > 0 {
             parts.push(format!("待推 {} 行", self.pending));
@@ -257,6 +268,7 @@ fn worker(
                     let mut s = status.lock().unwrap_or_else(|e| e.into_inner());
                     s.pending = left;
                     s.last_rows = outcome.accepted;
+                    s.pushed_total = s.pushed_total.saturating_add(outcome.accepted);
                     if outcome.accepted > 0 {
                         s.last_ok_ms = now_ms();
                         s.last_error.clear();
@@ -305,6 +317,7 @@ fn worker(
                         let mut s = status.lock().unwrap_or_else(|e| e.into_inner());
                         s.last_pull_ms = now_ms();
                         s.last_pulled = rows;
+                        s.pulled_total = s.pulled_total.saturating_add(rows);
                         s.revision = revision;
                         s.last_error.clear();
                         drop(s);
@@ -1477,6 +1490,35 @@ mod tests {
             "c001|2"
         );
         assert_eq!(row_key("settings", &json!({"key": "rules"})), "rules");
+    }
+
+    /// 单次拉取经常是 0 行，卡片必须靠累计数才看得出「同步确实跑过」。
+    #[test]
+    fn summary_carries_cumulative_row_counts() {
+        let status = Status {
+            configured: true,
+            enabled: true,
+            last_ok_ms: now_ms(),
+            last_rows: 0,
+            pushed_total: 17,
+            last_pull_ms: now_ms(),
+            last_pulled: 0,
+            pulled_total: 18,
+            ..Status::default()
+        };
+        let text = status.summary();
+        assert!(text.contains("累计 17 行"), "{text}");
+        assert!(text.contains("累计 18 行"), "{text}");
+        // 单次就等于累计时不再重复括号，避免「1 行（累计 1 行）」这种噪音。
+        let fresh = Status {
+            configured: true,
+            enabled: true,
+            last_pull_ms: now_ms(),
+            last_pulled: 3,
+            pulled_total: 3,
+            ..Status::default()
+        };
+        assert!(!fresh.summary().contains("累计"), "{}", fresh.summary());
     }
 
     #[test]
