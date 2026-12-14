@@ -11,6 +11,8 @@ use eframe::egui::{
 };
 use rusqlite::{params, Connection};
 
+mod sync;
+
 // Palette lifted from the reference screenshots: a warm near-white page, pure
 // white chrome, flat grey tables with a wide sand-yellow band as the section
 // header, and only four accent fills (green = gain, salmon = loss block, light
@@ -63,6 +65,21 @@ const ENTRY_ORDER_RED: Color32 = Color32::from_rgb(225, 82, 65);
 const ENTRY_GREY: Color32 = Color32::from_rgb(224, 224, 224);
 const ENTRY_PURPLE: Color32 = Color32::from_rgb(140, 50, 165);
 const ENTRY_AMOUNT_RED: Color32 = Color32::from_rgb(195, 63, 58);
+/// Green used by the 月度总结 bars and positive figures.
+const MONTH_GREEN: Color32 = Color32::from_rgb(86, 178, 96);
+/// 用户管理：按钮蓝、下划线灰、状态点配色。
+const USER_BLUE: Color32 = Color32::from_rgb(73, 145, 232);
+const USER_UNDERLINE: Color32 = Color32::from_rgb(186, 186, 186);
+const USER_GREEN: Color32 = Color32::from_rgb(94, 175, 88);
+/// 全站位数限制上限，页面顶部显示「已分配 / 上限」。
+const USER_LIMIT_CAP_TWO: u32 = 20_000;
+const USER_LIMIT_CAP_FOUR: u32 = 100;
+/// 落单查询票据弹窗：西语提示文字的蓝色与金色印章配色。
+const RECEIPT_BLUE: Color32 = Color32::from_rgb(52, 150, 224);
+const RECEIPT_BLUE_DEEP: Color32 = Color32::from_rgb(41, 132, 214);
+const SEAL_GOLD: Color32 = Color32::from_rgb(234, 195, 91);
+const SEAL_GOLD_EDGE: Color32 = Color32::from_rgb(186, 142, 38);
+const SEAL_RED: Color32 = Color32::from_rgb(174, 46, 40);
 
 /// Directory that holds writable app data. On desktop this stays empty and the
 /// db lives next to the executable; on Android it is the app's internal dir.
@@ -94,7 +111,9 @@ mod ime {
 
     pub enum Msg {
         /// Whole host text plus caret index, mirrored from the Java EditText.
-        Text(String, usize),
+        /// The third value is the host epoch at enqueue time: snapshots queued
+        /// before Rust cleared the buffer are stale echoes and must be dropped.
+        Text(String, usize, u64),
         Enter,
     }
 
@@ -110,10 +129,43 @@ mod ime {
     }
 
     pub fn take() -> Vec<Msg> {
-        queue()
+        let mut messages = queue()
             .lock()
             .map(|mut q| std::mem::take(&mut *q))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // TextWatcher callbacks already in flight when Rust cleared a field
+        // describe the OLD buffer. Replaying them would resurrect the number.
+        let epoch = HOST_SEQ.load(Ordering::SeqCst);
+        messages.retain(|msg| match msg {
+            Msg::Text(_, _, at) => *at >= epoch,
+            Msg::Enter => true,
+        });
+        if let Some(Msg::Text(text, _, _)) = messages
+            .iter()
+            .rev()
+            .find(|msg| matches!(msg, Msg::Text(..)))
+        {
+            if let Ok(mut host) = host_text().lock() {
+                *host = text.clone();
+            }
+        }
+        messages
+    }
+
+    /// Bumped whenever Rust changes a buffer behind the IME's back.
+    static HOST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    /// Last text known to be held by the hidden EditText.
+    fn host_text() -> &'static Mutex<String> {
+        static HOST: OnceLock<Mutex<String>> = OnceLock::new();
+        HOST.get_or_init(|| Mutex::new(String::new()))
+    }
+
+    fn bump_host() {
+        HOST_SEQ.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut host) = host_text().lock() {
+            host.clear();
+        }
     }
 
     static WANT: AtomicBool = AtomicBool::new(false);
@@ -123,6 +175,11 @@ mod ime {
     /// user taps around does not slam the keyboard shut.
     static MISSES: AtomicU32 = AtomicU32::new(0);
     const HIDE_AFTER_FRAMES: u32 = 12;
+
+    /// Set when the IME was dismissed by the user (back key / hide button), as
+    /// opposed to Rust calling hide(). Rust must not immediately reopen it:
+    /// only a fresh tap on a field does that.
+    static USER_HIDDEN: AtomicBool = AtomicBool::new(false);
 
     // Raw global refs; the JVM keeps them alive for the process lifetime.
     static VM: OnceLock<usize> = OnceLock::new();
@@ -174,8 +231,9 @@ mod ime {
         }
     }
 
-    /// `MainActivity.show(String text, int cursor)` — seed the IME host and raise it.
-    fn call_show(text: &str, caret: usize) {
+    /// `MainActivity.show(String text, int cursor, boolean numeric)` — seed the
+    /// IME host with the matching input type and raise it.
+    fn call_show(text: &str, caret: usize, numeric: bool) {
         let Some((env, class)) = class_and_env() else {
             crate::input_log("ime: show before install");
             return;
@@ -186,7 +244,7 @@ mod ime {
         let Ok(value) = std::ffi::CString::new(text) else {
             return;
         };
-        let signature = c"(Ljava/lang/String;I)V";
+        let signature = c"(Ljava/lang/String;IZ)V";
         unsafe {
             let (Some(get_id), Some(call_a), Some(new_string)) = (
                 (**env).GetStaticMethodID,
@@ -208,10 +266,60 @@ mod ime {
             let args = [
                 jvalue { l: arg },
                 jvalue { i: caret as jint },
+                jvalue { z: numeric as u8 },
             ];
             call_a(env, class, mid, args.as_ptr());
             describe_exception(env, "show");
         }
+    }
+
+    /// `MainActivity.syncText(String)` — mirror Rust's buffer into the IME host
+    /// without moving focus or restarting the IME, so an in-flight composing
+    /// session is not torn down.
+    fn call_sync_text(text: &str) {
+        let Some((env, class)) = class_and_env() else {
+            return;
+        };
+        let Ok(name) = std::ffi::CString::new("syncText") else {
+            return;
+        };
+        let Ok(value) = std::ffi::CString::new(text) else {
+            return;
+        };
+        let signature = c"(Ljava/lang/String;)V";
+        unsafe {
+            let (Some(get_id), Some(call_a), Some(new_string)) = (
+                (**env).GetStaticMethodID,
+                (**env).CallStaticVoidMethodA,
+                (**env).NewStringUTF,
+            ) else {
+                return;
+            };
+            let mid = get_id(env, class, name.as_ptr(), signature.as_ptr());
+            if mid.is_null() {
+                crate::input_log("ime: syncText missing");
+                describe_exception(env, "syncText");
+                return;
+            }
+            let arg = new_string(env, value.as_ptr());
+            if arg.is_null() {
+                return;
+            }
+            let args = [jvalue { l: arg }];
+            call_a(env, class, mid, args.as_ptr());
+            describe_exception(env, "syncText");
+        }
+    }
+
+    /// Rust changed the focused buffer programmatically (submit clears it,
+    /// ticket-kind switch, prefilled value...). Mirror the new value into the
+    /// hidden EditText and invalidate snapshots queued for the old one.
+    pub fn set_host_text(text: &str) {
+        bump_host();
+        if let Ok(mut host) = host_text().lock() {
+            *host = text.to_owned();
+        }
+        call_sync_text(text);
     }
 
     /// Logs (and clears) any pending Java exception so one failure cannot poison
@@ -293,17 +401,45 @@ mod ime {
         }
     }
 
-    /// A text field is focused this frame: make sure the keyboard is up and its
-    /// hidden EditText mirrors what Rust draws. Re-seeded whenever a different
-    /// field takes over, otherwise the stale host text would be replayed.
-    pub fn want(id: u64, text: &str, caret: usize) {
+    /// Explicit user tap on a field. This is the ONLY action that may raise the
+    /// keyboard again after the user dismissed it, and it always re-seeds the
+    /// hidden EditText with the buffer Rust currently draws.
+    pub fn focus(id: u64, text: &str, caret: usize, numeric: bool) {
+        USER_HIDDEN.store(false, Ordering::Relaxed);
+        MISSES.store(0, Ordering::Relaxed);
+        FOCUS_ID.store(id, Ordering::Relaxed);
+        SHOWN.store(true, Ordering::Relaxed);
+        call_show(text, caret, numeric);
+    }
+
+    /// A text field is focused this frame. Rust never writes back into the IME
+    /// host from here: the hidden EditText is the text authority while the
+    /// keyboard is up, and any setText() tears down the IME's composing session
+    /// (that was the per-keystroke stutter). Only a genuine focus change, or a
+    /// field that took focus while the keyboard was down, re-seeds it.
+    pub fn want(id: u64, text: &str, caret: usize, numeric: bool) {
         WANT.store(true, Ordering::Relaxed);
-        let same_field = FOCUS_ID.load(Ordering::Relaxed) == id;
-        let was_shown = SHOWN.swap(true, Ordering::Relaxed);
-        if !was_shown || !same_field {
-            FOCUS_ID.store(id, Ordering::Relaxed);
-            call_show(text, caret);
+        if USER_HIDDEN.load(Ordering::Relaxed) {
+            return;
         }
+        if FOCUS_ID.load(Ordering::Relaxed) != id || !SHOWN.load(Ordering::Relaxed) {
+            FOCUS_ID.store(id, Ordering::Relaxed);
+            SHOWN.store(true, Ordering::Relaxed);
+            call_show(text, caret, numeric);
+        }
+    }
+
+    /// True when the Java host is currently serving this field, even if egui's
+    /// own focus bookkeeping dropped it for a frame (a common cause of lost
+    /// Enter / typed characters on NativeActivity).
+    pub fn is_active(id: u64) -> bool {
+        FOCUS_ID.load(Ordering::Relaxed) == id && SHOWN.load(Ordering::Relaxed)
+    }
+
+    /// The system IME went away without Rust asking (back key / hide button).
+    pub fn on_ime_hidden() {
+        SHOWN.store(false, Ordering::Relaxed);
+        USER_HIDDEN.store(true, Ordering::Relaxed);
     }
 
     pub fn start_frame() {
@@ -327,6 +463,8 @@ mod ime {
         if misses >= HIDE_AFTER_FRAMES && SHOWN.swap(false, Ordering::Relaxed) {
             FOCUS_ID.store(0, Ordering::Relaxed);
             call_void("hide");
+            bump_host();
+            USER_HIDDEN.store(false, Ordering::Relaxed);
         }
     }
 
@@ -341,6 +479,8 @@ mod ime {
         if SHOWN.swap(false, Ordering::Relaxed) {
             FOCUS_ID.store(0, Ordering::Relaxed);
             call_void("hide");
+            bump_host();
+            USER_HIDDEN.store(false, Ordering::Relaxed);
         }
     }
 
@@ -372,7 +512,11 @@ mod ime {
         cursor: jint,
     ) {
         let value = unsafe { read_string(env, text) };
-        push(Msg::Text(value, cursor.max(0) as usize));
+        push(Msg::Text(
+            value,
+            cursor.max(0) as usize,
+            HOST_SEQ.load(Ordering::SeqCst),
+        ));
     }
 
     #[no_mangle]
@@ -396,7 +540,58 @@ mod ime {
     ) {
         push(Msg::Enter);
     }
+
+    /// The IME inset dropped to zero without Rust requesting a hide (the user
+    /// pressed back or the keyboard's own hide button). Remember that so the
+    /// next field tap is treated as a fresh request.
+    #[no_mangle]
+    pub extern "system" fn Java_com_sanbiao_lite_MainActivity_onImeHidden(
+        _env: *mut JNIEnv,
+        _class: jobject,
+    ) {
+        on_ime_hidden();
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Reproduces the reported bug: enter submits "123", Rust clears the
+        /// buffer, but a TextWatcher snapshot of "123" was already queued.
+        #[test]
+        fn stale_host_text_does_not_replay_after_submit() {
+            push(Msg::Text(
+                "123".to_owned(),
+                3,
+                HOST_SEQ.load(Ordering::SeqCst),
+            ));
+            set_host_text("");
+            assert!(
+                take().is_empty(),
+                "a snapshot from before the clear must not resurrect the number"
+            );
+
+            // The next keystroke arrives on the new epoch and is kept.
+            push(Msg::Text("5".to_owned(), 1, HOST_SEQ.load(Ordering::SeqCst)));
+            let messages = take();
+            assert!(
+                matches!(messages.as_slice(), [Msg::Text(text, 1, _)] if text == "5"),
+                "fresh keystrokes must still reach the field"
+            );
+            assert_eq!(*host_text().lock().unwrap(), "5");
+        }
+    }
 }
+
+/// Mirror a programmatic buffer change into the Android IME host. Desktop has
+/// no Java EditText to keep in sync, so it is a no-op there.
+#[cfg(target_os = "android")]
+fn sync_ime_host(text: &str) {
+    ime::set_host_text(text);
+}
+
+#[cfg(not(target_os = "android"))]
+fn sync_ime_host(_text: &str) {}
 
 /// NativeActivity entry point (called by `android-activity` on a dedicated thread).
 #[cfg(target_os = "android")]
@@ -493,6 +688,8 @@ fn page_argument() -> Page {
         Some("winners") => Page::Winners,
         Some("people") => Page::People,
         Some("settings") => Page::Settings,
+        Some("monthly") => Page::MonthlySummary,
+        Some("users") => Page::UserManagement,
         _ => Page::Summary,
     }
 }
@@ -510,6 +707,72 @@ fn autologin_argument() -> bool {
     std::env::args().any(|arg| arg == "--autologin")
 }
 
+/// Credential lookup shared by the login screen and the dev harness.
+fn authenticate_accounts(accounts: &[Account], username: &str, password: &str) -> Option<Account> {
+    accounts
+        .iter()
+        .find(|account| account.username == username && account.password == password)
+        .cloned()
+}
+
+/// Dev-only: `--login <user>:<password>` logs in through the same credential
+/// lookup as the real screen, so role-restricted layouts can be captured.
+fn login_argument() -> Option<(String, String)> {
+    let args: Vec<String> = std::env::args().collect();
+    args.windows(2)
+        .find(|pair| pair[0] == "--login")
+        .and_then(|pair| {
+            pair[1]
+                .split_once(':')
+                .map(|(user, pass)| (user.trim().to_owned(), pass.to_owned()))
+        })
+}
+
+/// Dev-only: `--user-edit <index>` opens the edit popup on a chosen account so
+/// the second reference screen can be captured by the screenshot harness.
+fn user_edit_argument() -> Option<usize> {
+    let args: Vec<String> = std::env::args().collect();
+    args.windows(2)
+        .find(|pair| pair[0] == "--user-edit")
+        .and_then(|pair| pair[1].trim().parse().ok())
+}
+
+/// Dev-only: `--new-user` opens the same popup in 新增 mode.
+fn new_user_argument() -> bool {
+    std::env::args().any(|arg| arg == "--new-user")
+}
+
+/// Dev-only: `--receipt-scroll <pt>` seeds the receipt scroll offset for screenshots.
+fn receipt_scroll_argument() -> Option<f32> {
+    let args: Vec<String> = std::env::args().collect();
+    args.windows(2)
+        .find(|pair| pair[0] == "--receipt-scroll")
+        .and_then(|pair| pair[1].trim().parse().ok())
+}
+
+/// Dev-only: `--order-detail <index>` opens the receipt popup for screenshot checks.
+fn order_detail_argument() -> Option<usize> {
+    let args: Vec<String> = std::env::args().collect();
+    args.windows(2)
+        .find(|pair| pair[0] == "--order-detail")
+        .and_then(|pair| pair[1].trim().parse().ok())
+}
+
+fn blank_user_edit(users: &[ManagedUser]) -> UserEdit {
+    UserEdit {
+        index: users.len(),
+        is_new: true,
+        name: String::new(),
+        account: String::new(),
+        password: String::new(),
+        commission: "0.12".to_owned(),
+        limit_two: "200".to_owned(),
+        limit_four: "10".to_owned(),
+        new_digits: String::new(),
+        new_limit: String::new(),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Summary,
@@ -519,6 +782,8 @@ enum Page {
     Winners,
     People,
     Settings,
+    MonthlySummary,
+    UserManagement,
 }
 
 impl Page {
@@ -531,6 +796,20 @@ impl Page {
             Self::Winners => "中奖号码",
             Self::People => "个人销售",
             Self::Settings => "规则设置",
+            // The reference screen calls this page "余额" in the top bar.
+            Self::MonthlySummary => "余额",
+            // The 用户管理 screenshot includes the ">>" chevrons in the title.
+            Self::UserManagement => "用户管理››",
+        }
+    }
+
+    /// Label inside the corner drawer. The new entry is called 月度总结 there,
+    /// matching the user's request, while the top bar mirrors the screenshot.
+    fn menu_label(self) -> &'static str {
+        match self {
+            Self::MonthlySummary => "月度总结",
+            Self::UserManagement => "用户管理",
+            _ => self.title(),
         }
     }
 
@@ -543,11 +822,13 @@ impl Page {
             Self::Winners => "录入开奖号码并查看当前中奖结果",
             Self::People => "维护销售人员和门店资料",
             Self::Settings => "集中调整价格、限量、赔率与佣金",
+            Self::MonthlySummary => "按月查看销售额、支出与余额",
+            Self::UserManagement => "维护用户账号、佣金与位数限制",
         }
     }
 
     /// Menu order inside the corner drawer, mirroring the reference screenshot.
-    fn menu() -> [Page; 7] {
+    fn menu() -> [Page; 9] {
         [
             Self::Summary,
             Self::NewOrder,
@@ -556,7 +837,28 @@ impl Page {
             Self::Winners,
             Self::People,
             Self::Settings,
+            Self::MonthlySummary,
+            Self::UserManagement,
         ]
+    }
+
+    /// Pages an 员工 account must never reach: management, accounting and the
+    /// draw-number entry are administrator-only in the reference app.
+    fn admin_only(self) -> bool {
+        matches!(
+            self,
+            Self::MonthlySummary | Self::UserManagement | Self::Winners
+        )
+    }
+
+    fn allowed(self, role: AccountRole) -> bool {
+        !self.admin_only() || role.is_admin()
+    }
+
+    /// Drawer entries for the current account. Returned as a Vec so the two
+    /// roles can share one list source instead of duplicating the order.
+    fn menu_for(role: AccountRole) -> Vec<Page> {
+        Self::menu().into_iter().filter(|page| page.allowed(role)).collect()
     }
 }
 
@@ -582,14 +884,14 @@ impl TicketKind {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Ticket {
     kind: TicketKind,
     number: String,
     quantity: u32,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Order {
     id: String,
     date: String,
@@ -601,6 +903,7 @@ struct Order {
     redeemed: bool,
 }
 
+#[derive(Clone, PartialEq)]
 struct Seller {
     name: String,
     store: String,
@@ -608,7 +911,7 @@ struct Seller {
     active: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Store {
     name: String,
     manager: String,
@@ -624,6 +927,7 @@ struct SellerRow {
     commission: f64,
 }
 
+#[derive(Clone, PartialEq)]
 struct Rules {
     price_two: f64,
     price_four: f64,
@@ -685,11 +989,172 @@ enum OrderFilter {
     Redeemed,
 }
 
-#[derive(Clone)]
+/// Login-account hierarchy: 管理员 sees every page, 员工 only the sales
+/// workflow. Persisted in `accounts.role`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AccountRole {
+    Admin,
+    Employee,
+}
+
+impl AccountRole {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Admin => "admin",
+            Self::Employee => "employee",
+        }
+    }
+
+    fn from_str(value: &str) -> Self {
+        if value == "admin" {
+            Self::Admin
+        } else {
+            Self::Employee
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Admin => "管理员",
+            Self::Employee => "员工",
+        }
+    }
+
+    fn is_admin(self) -> bool {
+        self == Self::Admin
+    }
+}
+
+#[derive(Clone, PartialEq)]
 struct Account {
     username: String,
     password: String,
     store: String,
+    role: AccountRole,
+}
+
+/// One per-digit quota of a 用户管理 account, e.g. `2 位数限制: 200`.
+#[derive(Clone, PartialEq)]
+struct UserLimit {
+    digits: u32,
+    limit: u32,
+}
+
+/// Profile shown on the 用户管理 page. `account` is the key of the parent
+/// `accounts` row; passwords live only in that table (the popup's 密码 field is
+/// "set a new password", empty means unchanged). Commission is kept as text so
+/// the reference's `0.12` / `0.2` spellings survive a round-trip unchanged.
+#[derive(Clone, PartialEq)]
+struct ManagedUser {
+    name: String,
+    account: String,
+    commission: String,
+    license_start: String,
+    license_end: String,
+    active: bool,
+    limits: Vec<UserLimit>,
+}
+
+impl ManagedUser {
+    fn limit_for(&self, digits: u32) -> u32 {
+        self.limits
+            .iter()
+            .find(|l| l.digits == digits)
+            .map(|l| l.limit)
+            .unwrap_or(0)
+    }
+
+    fn set_limit(&mut self, digits: u32, limit: u32) {
+        if let Some(entry) = self.limits.iter_mut().find(|l| l.digits == digits) {
+            entry.limit = limit;
+        } else {
+            self.limits.push(UserLimit { digits, limit });
+            self.limits.sort_by_key(|l| l.digits);
+        }
+    }
+}
+
+/// Editable copy of one row while the 用户管理 popup is open.
+#[derive(Clone)]
+struct UserEdit {
+    index: usize,
+    /// `true` when opened from "+ 新增账号": index == users.len().
+    is_new: bool,
+    /// Blank = keep the current password, exactly like the reference popup.
+    name: String,
+    account: String,
+    password: String,
+    commission: String,
+    limit_two: String,
+    limit_four: String,
+    new_digits: String,
+    new_limit: String,
+}
+
+fn seed_manage_users() -> Vec<ManagedUser> {
+    let license_start = "2/6/2026".to_owned();
+    let license_end = "2/6/2027".to_owned();
+    vec![
+        ManagedUser {
+            name: "YAJAYRA".to_owned(),
+            account: "c002".to_owned(),
+            commission: "0.12".to_owned(),
+            license_start: license_start.clone(),
+            license_end: license_end.clone(),
+            active: false,
+            limits: vec![UserLimit { digits: 2, limit: 200 }, UserLimit { digits: 4, limit: 10 }],
+        },
+        ManagedUser {
+            name: "红姐".to_owned(),
+            account: "c003".to_owned(),
+            commission: "0.2".to_owned(),
+            license_start: license_start.clone(),
+            license_end: license_end.clone(),
+            active: true,
+            limits: vec![UserLimit { digits: 2, limit: 200 }, UserLimit { digits: 4, limit: 10 }],
+        },
+        ManagedUser {
+            name: "Yesica".to_owned(),
+            account: "c004".to_owned(),
+            commission: "0.13".to_owned(),
+            license_start,
+            license_end,
+            active: true,
+            limits: vec![UserLimit { digits: 2, limit: 200 }, UserLimit { digits: 4, limit: 10 }],
+        },
+    ]
+}
+
+/// Sum of every account's quota for one digit count, shown in the page header.
+fn allocated_limit(users: &[ManagedUser], digits: u32) -> u32 {
+    users.iter().map(|u| u.limit_for(digits)).sum()
+}
+
+/// Snapshot of everything `persist()` writes. Comparing the live state with
+/// the last written snapshot lets idle frames (scrolling, animations, caret
+/// blink) skip a full database rewrite.
+#[derive(Clone, PartialEq)]
+struct PersistedState {
+    rules: Rules,
+    orders: Vec<Order>,
+    sellers: Vec<Seller>,
+    stores: Vec<Store>,
+}
+
+/// True when the live state still matches what was last written. Keeping this
+/// as a separate function makes it testable: a forgotten field here would mean
+/// silently losing a user's change.
+fn persisted_state_unchanged(
+    last: &PersistedState,
+    rules: &Rules,
+    orders: &[Order],
+    sellers: &[Seller],
+    stores: &[Store],
+) -> bool {
+    last.rules == *rules
+        && last.orders.as_slice() == orders
+        && last.sellers.as_slice() == sellers
+        && last.stores.as_slice() == stores
 }
 
 struct App {
@@ -734,6 +1199,12 @@ struct App {
     auth_password: String,
     auth_error: Option<String>,
     db: Option<Connection>,
+    /// Last state actually written to disk; `None` until the first persist.
+    persisted: Option<PersistedState>,
+    /// State as loaded from disk at startup. The first `persist()` diffs against
+    /// this instead of an empty snapshot, otherwise that first write would look
+    /// like "every row is new" and re-push the whole database to the cloud.
+    loaded: Option<PersistedState>,
     screenshot_path: Option<PathBuf>,
     frame_count: u64,
     screenshot_requested: bool,
@@ -751,11 +1222,31 @@ struct App {
     focus_epoch: u64,
     /// Set by `set_page`; applied at the start of the next frame.
     pending_focus_reset: bool,
+    /// A real IME Enter was reported this frame. Consumed directly by the order
+    /// page so a submit cannot be lost if the injected egui key event is
+    /// filtered by focus bookkeeping on NativeActivity.
+    ime_enter_pending: bool,
     /// Inertia for the main scroll area (touch fling).
     fling: Fling,
     /// `--scroll <px>`: pins the scroll offset so a tall page can be captured
     /// in several screenshots. Only set by the dev screenshot path.
     initial_scroll: Option<f32>,
+    /// Filters of the 月度总结 page: year, month (Chinese name) and scope.
+    monthly_year: String,
+    monthly_month: String,
+    monthly_scope: String,
+    /// Accounts on the 用户管理 page; persisted in their own tables.
+    users: Vec<ManagedUser>,
+    /// `Some` while the edit popup is open; holds a working copy of the row.
+    user_edit: Option<UserEdit>,
+    /// 云端同步：后台线程句柄 + 状态；未配置时为空转，不影响本地使用。
+    sync: sync::SyncHandle,
+    /// 设置页里的同步表单，改动即写回 settings 表。
+    sync_url: String,
+    sync_token: String,
+    sync_enabled: bool,
+    /// 上一次已提示过的同步错误，避免同一个错误反复弹 toast。
+    sync_last_error: String,
 }
 
 /// Touch inertia bookkeeping for the scrollable content.
@@ -774,6 +1265,290 @@ struct Fling {
     scroll: Vec2,
 }
 
+/// Chinese month labels, in calendar order, for the 月度总结 filters.
+const MONTH_NAMES: [&str; 12] = [
+    "一月", "二月", "三月", "四月", "五月", "六月",
+    "七月", "八月", "九月", "十月", "十一月", "十二月",
+];
+
+fn month_index(name: &str) -> usize {
+    MONTH_NAMES
+        .iter()
+        .position(|m| *m == name)
+        .map(|i| i + 1)
+        .unwrap_or(12)
+}
+
+/// `2026-01` — the date prefix orders of a given month share.
+fn month_prefix(year: &str, month: usize) -> String {
+    format!("{year}-{month:02}")
+}
+
+/// Sales, customer winnings and seller commission for one period. The
+/// reference screen calls `sales - expense` the 余额 (balance).
+#[derive(Clone, Copy, Default)]
+struct MonthlyTotals {
+    sales: f64,
+    winnings: f64,
+    commission: f64,
+}
+
+impl MonthlyTotals {
+    fn expense(&self) -> f64 {
+        self.winnings + self.commission
+    }
+
+    fn balance(&self) -> f64 {
+        self.sales - self.expense()
+    }
+
+    fn add(&mut self, other: Self) {
+        self.sales += other.sales;
+        self.winnings += other.winnings;
+        self.commission += other.commission;
+    }
+}
+
+/// `B/. 962.00` — Balboa figures in the reference carry no thousands separator.
+fn balboa(value: f64) -> String {
+    let value = if value.abs() < 0.005 { 0.0 } else { value };
+    format!("B/. {value:.2}")
+}
+
+fn monthly_figure(value: f64) -> String {
+    let value = if value.abs() < 0.005 { 0.0 } else { value };
+    format!("{value:.2}")
+}
+
+/// Painter::text has no bold flag (the bundled fonts have no bold face), so a
+/// second pass offset by a fraction of a point gives the headline its weight.
+fn paint_month_bold(
+    painter: &egui::Painter,
+    pos: Pos2,
+    align: Align2,
+    text: &str,
+    size: f32,
+    color: Color32,
+) {
+    let font = FontId::proportional(size);
+    painter.text(pos, align, text, font.clone(), color);
+    painter.text(pos + Vec2::new(0.6, 0.0), align, text, font, color);
+}
+
+fn paint_month_arrow(painter: &egui::Painter, center: Pos2, radius: f32, up: bool, color: Color32) {
+    painter.circle_filled(center, radius, color);
+    let dir = if up { -1.0 } else { 1.0 };
+    let head = Pos2::new(center.x, center.y + dir * radius * 0.55);
+    let base_y = center.y + dir * radius * 0.02;
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            head,
+            Pos2::new(center.x + radius * 0.42, base_y),
+            Pos2::new(center.x - radius * 0.42, base_y),
+        ],
+        Color32::WHITE,
+        Stroke::NONE,
+    ));
+    let stem = Rect::from_min_max(
+        Pos2::new(center.x - radius * 0.17, (base_y).min(center.y - dir * radius * 0.5)),
+        Pos2::new(center.x + radius * 0.17, (base_y).max(center.y - dir * radius * 0.5)),
+    );
+    painter.rect_filled(stem, 0.0, Color32::WHITE);
+}
+
+/// Rounded, outlined combo box used by the three 月度总结 filters.
+fn monthly_select(
+    ui: &mut egui::Ui,
+    salt: &str,
+    rect: Rect,
+    value: &mut String,
+    options: &[String],
+    scale: f32,
+) {
+    let response = ui.interact(rect, ui.id().with(("monthly_select", salt)), Sense::click());
+    let painter = ui.painter().clone();
+    let radius = rect.height() * 0.5;
+    painter.rect_filled(rect, radius, Color32::from_rgb(250, 250, 250));
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0_f32, Color32::from_rgb(154, 154, 154)),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        Pos2::new(rect.left() + 18.0 * scale, rect.center().y),
+        Align2::LEFT_CENTER,
+        value.as_str(),
+        FontId::proportional(15.0 * scale),
+        INK,
+    );
+    let a = Pos2::new(rect.right() - 22.0 * scale, rect.center().y);
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(a.x - 5.0 * scale, a.y - 2.5 * scale),
+            Pos2::new(a.x + 5.0 * scale, a.y - 2.5 * scale),
+            Pos2::new(a.x, a.y + 3.5 * scale),
+        ],
+        Color32::from_rgb(140, 140, 140),
+        Stroke::NONE,
+    ));
+
+    let popup_id = ui.make_persistent_id(("monthly_popup", salt));
+    if response.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup_id));
+    }
+    egui::popup::popup_below_widget(
+        ui,
+        popup_id,
+        &response,
+        egui::popup::PopupCloseBehavior::CloseOnClick,
+        |ui| {
+            ui.set_min_width(rect.width() - 6.0);
+            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                for option in options {
+                    if ui
+                        .selectable_label(value == option, RichText::new(option).size(13.0))
+                        .clicked()
+                    {
+                        *value = option.clone();
+                    }
+                }
+            });
+        },
+    );
+}
+
+/// Spanish warning printed under the QR code, transcribed verbatim from the
+/// reference receipt. The last three lines are set heavier in the original.
+const AVISO_LINES: [&str; 10] = [
+    "Revise su comprobante al ser",
+    "emitido, de contener algun",
+    "reclamo hacerlo de",
+    "inmediato ya que el sistema",
+    "permite corregirlo. NO ESPERE",
+    "a que juegue el sorteo para",
+    "reclamar y querer cobrar.",
+    "Número que no este en",
+    "elcomprobante, numero que",
+    "NO SERA PAGADO",
+];
+
+/// Stable, database-free receipt order number: `g` + 12 digits derived from the
+/// order id and timestamp, so the same order always shows the same value.
+fn order_no(order: &Order) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in order.id.as_bytes().iter().chain(order.date.as_bytes()) {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("g{:012}", hash % 1_000_000_000_000)
+}
+
+/// A 25x25 QR-looking pattern, deterministic per order. Visual only: the
+/// reference screenshot's code carries no scannable payload.
+fn qr_matrix(seed: u64) -> Vec<Vec<bool>> {
+    const N: usize = 25;
+    let mut m = vec![vec![false; N]; N];
+    let mut state = seed | 1;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for y in 0..N {
+        for x in 0..N {
+            m[y][x] = next() % 100 < 48;
+        }
+    }
+    let white = |m: &mut Vec<Vec<bool>>, ox: usize, oy: usize, w: usize, h: usize| {
+        for y in oy..(oy + h).min(N) {
+            for x in ox..(ox + w).min(N) {
+                m[y][x] = false;
+            }
+        }
+    };
+    for (ox, oy) in [(0, 0), (N - 7, 0), (0, N - 7)] {
+        white(&mut m, ox.saturating_sub(1), oy.saturating_sub(1), 9, 9);
+        for dy in 0..7 {
+            for dx in 0..7 {
+                let edge = dx == 0 || dx == 6 || dy == 0 || dy == 6;
+                let core = dx >= 2 && dx <= 4 && dy >= 2 && dy <= 4;
+                m[oy + dy][ox + dx] = edge || core;
+            }
+        }
+    }
+    for i in 8..N - 8 {
+        m[6][i] = i % 2 == 0;
+        m[i][6] = i % 2 == 0;
+    }
+    let (ax, ay) = (N - 9, N - 9);
+    white(&mut m, ax, ay, 5, 5);
+    for dy in 0..5 {
+        for dx in 0..5 {
+            m[ay + dy][ax + dx] =
+                dx == 0 || dx == 4 || dy == 0 || dy == 4 || (dx == 2 && dy == 2);
+        }
+    }
+    m[N - 8][8] = true;
+    for i in 0..9 {
+        if i != 6 {
+            m[8][i] = next() % 3 == 0;
+            m[i][8] = next() % 3 == 0;
+        }
+    }
+    m
+}
+
+fn paint_receipt_qr(painter: &egui::Painter, rect: Rect, seed: u64) {
+    let matrix = qr_matrix(seed);
+    let n = matrix.len();
+    let cell = rect.width() / n as f32;
+    for (y, row) in matrix.iter().enumerate() {
+        for (x, dark) in row.iter().enumerate() {
+            if *dark {
+                painter.rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(rect.min.x + x as f32 * cell, rect.min.y + y as f32 * cell),
+                        Vec2::splat(cell * 1.02),
+                    ),
+                    0.0,
+                    Color32::BLACK,
+                );
+            }
+        }
+    }
+}
+
+/// The two golden `發` seal icons flanking "Domingo" in the reference.
+fn paint_seal(painter: &egui::Painter, rect: Rect, s: f32) {
+    painter.rect_filled(rect, 2.0 * s, SEAL_GOLD);
+    painter.rect_stroke(
+        rect,
+        2.0 * s,
+        Stroke::new(0.8 * s, SEAL_GOLD_EDGE),
+        egui::StrokeKind::Inside,
+    );
+    let c = rect.center();
+    let r = rect.width() * 0.31;
+    painter.circle_filled(c, r, SEAL_RED);
+    painter.circle_stroke(c, r, Stroke::new(0.7 * s, Color32::from_rgb(120, 30, 26)));
+    painter.text(
+        c,
+        Align2::CENTER_CENTER,
+        "發",
+        FontId::proportional(19.0 * s),
+        Color32::from_rgb(255, 228, 155),
+    );
+    for (dx, dy) in [(0.16_f32, 0.16_f32), (0.84, 0.16), (0.16, 0.84), (0.84, 0.84)] {
+        painter.circle_filled(
+            Pos2::new(rect.min.x + rect.width() * dx, rect.min.y + rect.height() * dy),
+            1.1 * s,
+            SEAL_GOLD_EDGE,
+        );
+    }
+}
+
 impl App {
     fn new(
         cc: &eframe::CreationContext<'_>,
@@ -781,19 +1556,92 @@ impl App {
         initial_page: Page,
         autologin: bool,
     ) -> Self {
+        // 排查用：`--sync-once` 直接同步推一次再退出，不进入 UI 循环。
+        if std::env::args().any(|arg| arg == "--sync-once") {
+            match sync::push_blocking(&database_path()) {
+                Ok(rows) => println!("[sync] pushed {rows} rows"),
+                Err(err) => println!("[sync] failed: {err}"),
+            }
+            std::process::exit(0);
+        }
         configure_fonts(&cc.egui_ctx);
         configure_style(&cc.egui_ctx);
 
         let (db, rules, sellers, stores, orders) = Self::open_state();
+        let accounts = load_accounts(db.as_ref());
+        let users = load_manage_users(db.as_ref());
+        let auto_account = if autologin {
+            authenticate_accounts(&accounts, "admin", "123456")
+        } else {
+            login_argument().and_then(|(user, pass)| authenticate_accounts(&accounts, &user, &pass))
+        };
+        let role = auto_account
+            .as_ref()
+            .map(|a| a.role)
+            .unwrap_or(AccountRole::Employee);
+        let page = if initial_page.allowed(role) {
+            initial_page
+        } else {
+            Page::Summary
+        };
+        let user_edit = if new_user_argument() {
+            Some(blank_user_edit(&users))
+        } else {
+            user_edit_argument().and_then(|index| {
+                users.get(index).map(|u| UserEdit {
+                    index,
+                    is_new: false,
+                    name: u.name.clone(),
+                    account: u.account.clone(),
+                    password: String::new(),
+                    commission: u.commission.clone(),
+                    limit_two: u.limit_for(2).to_string(),
+                    limit_four: u.limit_for(4).to_string(),
+                    new_digits: String::new(),
+                    new_limit: String::new(),
+                })
+            })
+        };
         let summary_date = orders
             .iter()
             .map(order_day)
             .filter(|day| day != "今天")
             .max()
             .unwrap_or_default();
+        // 首次 persist() 的 diff 基线 = 刚从磁盘读出来的状态。
+        let loaded = Some(PersistedState {
+            rules: rules.clone(),
+            orders: orders.clone(),
+            sellers: sellers.clone(),
+            stores: stores.clone(),
+        });
+        // 设备标识要先落库，后台线程第一次推送才带得上。
+        if let Some(connection) = db.as_ref() {
+            sync::ensure_device_id(connection);
+        }
+        // 外部配置文件导入：免去在手机上敲 48 位令牌（见 sync::PROVISION_PATHS）。
+        if let Some(note) = sync::import_provision_file(&database_path()) {
+            input_log(&format!("[sync] {note}"));
+            println!("[sync] {note}");
+        }
+        let (sync_url, sync_token, sync_enabled) = match db.as_ref() {
+            Some(connection) => (
+                setting_value(connection, "sync_url")
+                    .unwrap_or_else(|| sync::DEFAULT_BASE_URL.to_owned()),
+                setting_value(connection, "sync_token").unwrap_or_default(),
+                setting_value(connection, "sync_enabled")
+                    .map(|value| value == "1")
+                    .unwrap_or(false),
+            ),
+            None => (sync::DEFAULT_BASE_URL.to_owned(), String::new(), false),
+        };
+        let sync_handle = sync::SyncHandle::start(
+            database_path(),
+            if cfg!(target_os = "android") { "android" } else { "desktop" },
+        );
 
         Self {
-            page: initial_page,
+            page,
             rules,
             orders,
             sellers,
@@ -807,7 +1655,7 @@ impl App {
             order_search: String::new(),
             order_filter: OrderFilter::All,
             redeem_search: String::new(),
-            selected_order: None,
+            selected_order: order_detail_argument(),
             print_order: None,
             bluetooth_window: false,
             editing_order: None,
@@ -818,17 +1666,9 @@ impl App {
             new_user_commission: 0.05,
             new_store_name: String::new(),
             new_store_manager: String::new(),
-            accounts: seed_accounts(),
-            current_user: if autologin {
-                Some("admin".to_owned())
-            } else {
-                None
-            },
-            current_store: if autologin {
-                "中心店".to_owned()
-            } else {
-                String::new()
-            },
+            accounts,
+            current_user: auto_account.as_ref().map(|a| a.username.clone()),
+            current_store: auto_account.map(|a| a.store).unwrap_or_default(),
             summary_date,
             summary_store: "所有店铺".to_owned(),
             summary_seller: "全部销售员".to_owned(),
@@ -838,6 +1678,8 @@ impl App {
             auth_password: String::new(),
             auth_error: None,
             db,
+            persisted: None,
+            loaded,
             screenshot_path,
             frame_count: 0,
             screenshot_requested: false,
@@ -847,8 +1689,19 @@ impl App {
             batch_confirm: false,
             focus_epoch: 0,
             pending_focus_reset: false,
+            ime_enter_pending: false,
             fling: Fling::default(),
             initial_scroll: scroll_argument(),
+            monthly_year: "2026".to_owned(),
+            monthly_month: "十二月".to_owned(),
+            monthly_scope: "团体汇总".to_owned(),
+            users,
+            user_edit,
+            sync: sync_handle,
+            sync_url,
+            sync_token,
+            sync_enabled,
+            sync_last_error: String::new(),
         }
     }
 
@@ -994,6 +1847,11 @@ impl App {
     }
 
     fn set_page(&mut self, page: Page) {
+        // Employee accounts cannot be navigated to the three admin-only pages,
+        // even if a stale id or a dev argument asks for one.
+        if !page.allowed(self.current_role()) {
+            return;
+        }
         if self.page != page {
             // Leaving a page must drop the text focus: otherwise the old field
             // keeps "sticky" focus on Android and the soft keyboard pops right
@@ -1177,12 +2035,7 @@ impl App {
     fn submit_auth(&mut self) {
         let username = self.auth_username.trim().to_owned();
         let password = self.auth_password.clone();
-        if let Some(account) = self
-            .accounts
-            .iter()
-            .find(|account| account.username == username && account.password == password)
-            .cloned()
-        {
+        if let Some(account) = self.authenticate(&username, &password) {
             self.current_user = Some(account.username.clone());
             self.current_store = account.store;
             self.auth_error = None;
@@ -1338,9 +2191,9 @@ impl App {
         y += 6.0;
 
         let item_h = if rail { 42.0 } else { 46.0 };
-        for page in Page::menu() {
+        for page in Page::menu_for(self.current_role()) {
             let row = Rect::from_min_size(Pos2::new(whole.left(), y), Vec2::new(width, item_h));
-            let response = ui.interact(row, ui.id().with(("menu", page.title())), Sense::click());
+            let response = ui.interact(row, ui.id().with(("menu", page.menu_label())), Sense::click());
             if self.page == page {
                 painter.rect_filled(row, 0.0, NAV_ACTIVE);
             } else if response.hovered() {
@@ -1349,7 +2202,7 @@ impl App {
             painter.text(
                 Pos2::new(row.left() + pad, row.center().y),
                 Align2::LEFT_CENTER,
-                page.title(),
+                page.menu_label(),
                 FontId::proportional(16.0),
                 INK,
             );
@@ -1383,11 +2236,7 @@ impl App {
     }
 
     fn nav_role(&self) -> String {
-        if self.nav_name() == "admin" {
-            "管理员".to_owned()
-        } else {
-            "销售员".to_owned()
-        }
+        self.current_role().label().to_owned()
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
@@ -1631,30 +2480,34 @@ impl App {
 
                 // ── 本期合计 ──────────────────────────────────────────────
                 let tone = if profit >= 0.0 { CELL_GREEN } else { CELL_SALMON };
-                let rects = draw_table(
-                    ui,
-                    &[
-                        TRow::pair(
-                            TCell::label("本期合计盈亏").tint(CELL_SALMON),
-                            TCell::figure(money(profit)).tint(tone),
-                        ),
-                        TRow::pair(
-                            TCell::label("已兑奖金额").tint(CELL_SALMON),
-                            TCell::figure(money(redeemed)).tint(CELL_SALMON),
-                        ),
-                        TRow::pair(
-                            TCell::label("未兑奖金额").tint(CELL_SALMON),
-                            TCell::figure(money(unredeemed)).tint(CELL_SALMON),
-                        ),
-                        TRow::wide(vec![TCell::link("点击查看中奖信息").tint(CELL_SALMON)]),
-                    ],
-                );
-                if let Some(link) = rects.last() {
-                    if ui
-                        .interact(*link, ui.id().with("summary_winners"), Sense::click())
-                        .clicked()
-                    {
-                        self.set_page(Page::Winners);
+                let mut summary_rows = vec![
+                    TRow::pair(
+                        TCell::label("本期合计盈亏").tint(CELL_SALMON),
+                        TCell::figure(money(profit)).tint(tone),
+                    ),
+                    TRow::pair(
+                        TCell::label("已兑奖金额").tint(CELL_SALMON),
+                        TCell::figure(money(redeemed)).tint(CELL_SALMON),
+                    ),
+                    TRow::pair(
+                        TCell::label("未兑奖金额").tint(CELL_SALMON),
+                        TCell::figure(money(unredeemed)).tint(CELL_SALMON),
+                    ),
+                ];
+                // This link opens the draw-number page; employees must not see
+                // an entry that their role would refuse to navigate to.
+                if self.is_admin() {
+                    summary_rows.push(TRow::wide(vec![TCell::link("点击查看中奖信息").tint(CELL_SALMON)]));
+                }
+                let rects = draw_table(ui, &summary_rows);
+                if self.is_admin() {
+                    if let Some(link) = rects.last() {
+                        if ui
+                            .interact(*link, ui.id().with("summary_winners"), Sense::click())
+                            .clicked()
+                        {
+                            self.set_page(Page::Winners);
+                        }
                     }
                 }
                 ui.add_space(10.0);
@@ -1865,6 +2718,667 @@ impl App {
             .unwrap_or(self.rules.seller_commission)
     }
 
+    /// The field's own submit flag, the injected Enter key event, and the
+    /// direct Android IME channel all describe the SAME physical key press.
+    /// Merge them into one boolean so a number can never be added twice.
+    fn order_submit_requested(submitted: bool, enter_pressed: bool, ime_enter: bool) -> bool {
+        submitted || enter_pressed || ime_enter
+    }
+
+    fn monthly_year_options(&self) -> Vec<String> {
+        let mut years: Vec<String> = self
+            .orders
+            .iter()
+            .map(|order| order.date.chars().take(4).collect::<String>())
+            .filter(|year| year.len() == 4 && year.chars().all(|c| c.is_ascii_digit()))
+            .collect();
+        if !years.iter().any(|year| year == &self.monthly_year) {
+            years.push(self.monthly_year.clone());
+        }
+        years.sort();
+        years.dedup();
+        years.reverse();
+        years
+    }
+
+    fn monthly_scope_options(&self) -> Vec<String> {
+        let mut options = vec!["团体汇总".to_owned()];
+        options.extend(self.stores.iter().map(|store| store.name.clone()));
+        options.extend(self.sellers.iter().map(|seller| seller.name.clone()));
+        options
+    }
+
+    fn monthly_scope_matches(&self, order: &Order, scope: &str) -> bool {
+        if scope == "团体汇总" {
+            return true;
+        }
+        if self.stores.iter().any(|store| store.name == scope) {
+            return self
+                .sellers
+                .iter()
+                .any(|seller| seller.name == order.seller && seller.store == scope);
+        }
+        order.seller == scope
+    }
+
+    fn monthly_totals(&self, year: &str, month: usize, scope: &str) -> MonthlyTotals {
+        let prefix = month_prefix(year, month);
+        let mut totals = MonthlyTotals::default();
+        for order in &self.orders {
+            if !order.date.starts_with(&prefix) || !self.monthly_scope_matches(order, scope) {
+                continue;
+            }
+            totals.sales += order.total;
+            totals.commission += order.commission;
+            totals.winnings += self.order_winnings(order);
+        }
+        totals
+    }
+
+    /// 月度总结: hand-painted so the year picker, the summary card with its two
+    /// bars, the 12-month ledger and the yearly P/L block keep the exact
+    /// proportions of the reference screenshot at any window width.
+    fn monthly_summary_page(&mut self, ui: &mut egui::Ui) {
+        let w = ui.available_width().min(498.0);
+        let s = w / 498.0;
+        let px = |v: f32| v * s;
+        let (whole, _) = ui.allocate_exact_size(Vec2::new(w, px(844.0)), Sense::hover());
+        let painter = ui.painter().clone();
+        let x0 = whole.left();
+        let y0 = whole.top();
+        let at = |x: f32, y: f32| Pos2::new(x0 + px(x), y0 + px(y));
+        let rect_at = |x: f32, y: f32, ww: f32, hh: f32| {
+            Rect::from_min_size(at(x, y), Vec2::new(px(ww), px(hh)))
+        };
+        let font = |size: f32| FontId::proportional(size * s);
+        let line = |y: f32, text: &str, size: f32, color: Color32, right: bool| {
+            painter.text(
+                if right { at(444.0, y) } else { at(193.0, y) },
+                if right {
+                    Align2::RIGHT_CENTER
+                } else {
+                    Align2::LEFT_CENTER
+                },
+                text,
+                font(size),
+                color,
+            );
+        };
+
+        let years = self.monthly_year_options();
+        let months: Vec<String> = MONTH_NAMES.iter().map(|m| (*m).to_owned()).collect();
+        let scopes = self.monthly_scope_options();
+        monthly_select(
+            ui,
+            "year",
+            rect_at(20.0, 8.0, 228.0, 46.0),
+            &mut self.monthly_year,
+            &years,
+            s,
+        );
+
+        // ── main card ─────────────────────────────────────────────────────
+        painter.rect_filled(rect_at(40.0, 66.0, 421.0, 390.0), px(16.0), CARD_GREY);
+        painter.text(
+            at(250.5, 96.0),
+            Align2::CENTER_CENTER,
+            "月度总结",
+            font(17.0),
+            INK,
+        );
+        monthly_select(
+            ui,
+            "month",
+            rect_at(57.0, 127.0, 185.0, 42.0),
+            &mut self.monthly_month,
+            &months,
+            s,
+        );
+        monthly_select(
+            ui,
+            "scope",
+            rect_at(254.0, 127.0, 186.0, 42.0),
+            &mut self.monthly_scope,
+            &scopes,
+            s,
+        );
+
+        let year = self.monthly_year.clone();
+        let scope = self.monthly_scope.clone();
+        let month = month_index(&self.monthly_month);
+        let stats = self.monthly_totals(&year, month, &scope);
+        let mut year_stats = MonthlyTotals::default();
+        for m in 1..=12 {
+            year_stats.add(self.monthly_totals(&year, m, &scope));
+        }
+
+        // Two bars: green = sales, red = total expense, on the same scale.
+        let bar_bottom = y0 + px(434.0);
+        let bar_max = px(185.0);
+        let denom = stats.sales.max(stats.expense()).max(1.0) as f32;
+        // A real month can have a tiny sales figure next to a huge payout; keep
+        // a sliver visible so the bar never looks like a rendering artefact.
+        let min_bar = px(14.0);
+        let green_h = (bar_max * (stats.sales.max(0.0) as f32) / denom)
+            .max(if stats.sales > 0.005 { min_bar } else { 0.0 });
+        let red_h = (bar_max * (stats.expense().max(0.0) as f32) / denom)
+            .max(if stats.expense() > 0.005 { min_bar } else { 0.0 });
+        painter.rect_filled(
+            Rect::from_min_size(
+                Pos2::new(x0 + px(67.0), bar_bottom - green_h),
+                Vec2::new(px(36.0), green_h),
+            ),
+            px(18.0),
+            MONTH_GREEN,
+        );
+        painter.rect_filled(
+            Rect::from_min_size(
+                Pos2::new(x0 + px(126.0), bar_bottom - red_h),
+                Vec2::new(px(36.0), red_h),
+            ),
+            px(18.0),
+            ENTRY_ORDER_RED,
+        );
+
+        line(242.0, "月销售额总结", 15.0, INK, false);
+        line(242.0, &balboa(stats.sales), 15.0, MONTH_GREEN, true);
+        line(290.0, "总支出", 15.0, INK, false);
+        line(290.0, &balboa(stats.expense()), 15.0, ENTRY_ORDER_RED, true);
+        line(313.0, "- 客户赢", 12.5, MUTED, false);
+        line(313.0, &balboa(stats.winnings), 13.0, INK, true);
+        line(337.0, "- 销售员佣金", 12.5, MUTED, false);
+        line(337.0, &balboa(stats.commission), 13.0, INK, true);
+        painter.line_segment(
+            [at(193.0, 379.0), at(444.0, 379.0)],
+            Stroke::new(1.0_f32 * s, Color32::from_rgb(214, 214, 214)),
+        );
+        line(420.0, "余额", 15.0, INK, false);
+        paint_month_bold(
+            &painter,
+            at(444.0, 420.0),
+            Align2::RIGHT_CENTER,
+            &balboa(stats.balance()),
+            15.0 * s,
+            INK,
+        );
+
+        // ── 12-month ledger ───────────────────────────────────────────────
+        painter.rect_filled(rect_at(37.0, 486.0, 154.0, 334.0), px(16.0), CARD_GREY);
+        for (index, name) in MONTH_NAMES.iter().enumerate() {
+            let y = 486.0 + 34.0 + index as f32 * 26.0;
+            let balance = self.monthly_totals(&year, index + 1, &scope).balance();
+            let tone = if balance > 0.005 {
+                MONTH_GREEN
+            } else if balance < -0.005 {
+                ENTRY_ORDER_RED
+            } else {
+                MUTED
+            };
+            painter.text(at(45.0, y), Align2::LEFT_CENTER, *name, font(14.0), INK);
+            painter.text(
+                at(183.0, y),
+                Align2::RIGHT_CENTER,
+                monthly_figure(balance),
+                font(14.0),
+                tone,
+            );
+        }
+
+        // ── yearly P/L block ──────────────────────────────────────────────
+        painter.rect_filled(rect_at(213.0, 486.0, 248.0, 348.0), px(16.0), CARD_GREY);
+        let title_font = font(16.0);
+        let g1 = ui.fonts(|f| f.layout_no_wrap("总金额".to_owned(), title_font.clone(), INK));
+        let g2 = ui.fonts(|f| f.layout_no_wrap(" 输赢".to_owned(), title_font, MUTED));
+        let w1 = g1.size().x;
+        let h1 = g1.size().y;
+        let start_x = x0 + px(337.0) - (w1 + g2.size().x) * 0.5;
+        let title_y = y0 + px(527.0);
+        painter.galley(Pos2::new(start_x, title_y - h1 * 0.5), g1, INK);
+        painter.galley(Pos2::new(start_x + w1, title_y - h1 * 0.5), g2, MUTED);
+        paint_month_bold(
+            &painter,
+            at(337.0, 585.0),
+            Align2::CENTER_CENTER,
+            &balboa(year_stats.balance()),
+            34.0 * s,
+            INK,
+        );
+        paint_month_arrow(&painter, at(245.5, 650.5), px(24.5), true, MONTH_GREEN);
+        painter.text(at(293.0, 638.0), Align2::LEFT_CENTER, "月销售额总结", font(14.0), INK);
+        painter.text(
+            at(293.0, 663.0),
+            Align2::LEFT_CENTER,
+            balboa(year_stats.sales),
+            font(16.0),
+            MONTH_GREEN,
+        );
+        paint_month_arrow(&painter, at(245.5, 710.5), px(24.5), false, ENTRY_ORDER_RED);
+        painter.text(at(293.0, 698.0), Align2::LEFT_CENTER, "总支出", font(14.0), INK);
+        painter.text(
+            at(293.0, 723.0),
+            Align2::LEFT_CENTER,
+            balboa(year_stats.expense()),
+            font(16.0),
+            ENTRY_ORDER_RED,
+        );
+    }
+
+    /// 用户管理 list, hand-painted against the 498pt reference width. The row
+    /// pencil opens the centred edit popup (see `user_edit_window`).
+    fn user_management_page(&mut self, ui: &mut egui::Ui) {
+        let w = ui.available_width().min(498.0);
+        let s = w / 498.0;
+        let px = |v: f32| v * s;
+        let rows = self.users.len();
+        let (whole, _) = ui.allocate_exact_size(
+            Vec2::new(w, px(120.0 + rows as f32 * 122.0 + 54.0)),
+            Sense::hover(),
+        );
+        let painter = ui.painter().clone();
+        let x0 = whole.left();
+        let y0 = whole.top();
+        let at = |x: f32, y: f32| Pos2::new(x0 + px(x), y0 + px(y));
+        let font = |size: f32| FontId::proportional(size * s);
+        // painter.text has no bold face in the bundled fonts; a second pass
+        // offset by a fraction of a point gives the headline its weight.
+        let bold_text = |x: f32, y: f32, value: &str, size: f32, color: Color32| {
+            let pos = at(x, y);
+            let f = font(size);
+            painter.text(pos, Align2::LEFT_CENTER, value, f.clone(), color);
+            painter.text(
+                pos + Vec2::new(0.6 * s, 0.0),
+                Align2::LEFT_CENTER,
+                value,
+                f,
+                color,
+            );
+        };
+        // A line of differently-weighted segments ("2 位数限制: 600 / 20000").
+        let run = |x: f32, y: f32, parts: &[(&str, f32, Color32, bool)]| {
+            let mut cursor = at(x, y).x;
+            for (value, size, color, bold) in parts {
+                let galley = ui.fonts(|f| f.layout_no_wrap((*value).to_owned(), font(*size), *color));
+                let h = galley.size().y;
+                let pos = Pos2::new(cursor, at(x, y).y - h * 0.5);
+                painter.galley(pos, galley.clone(), *color);
+                if *bold {
+                    painter.galley(pos + Vec2::new(0.6 * s, 0.0), galley.clone(), *color);
+                }
+                cursor += galley.size().x;
+            }
+        };
+
+        let two = allocated_limit(&self.users, 2).to_string();
+        let four = allocated_limit(&self.users, 4).to_string();
+        let cap_two = USER_LIMIT_CAP_TWO.to_string();
+        let cap_four = USER_LIMIT_CAP_FOUR.to_string();
+        run(
+            45.0,
+            34.0,
+            &[
+                ("2 位数限制: ", 15.0, INK, false),
+                (two.as_str(), 18.0, INK, true),
+                (" / ", 18.0, INK, true),
+                (cap_two.as_str(), 18.0, INK, true),
+            ],
+        );
+        run(
+            45.0,
+            66.0,
+            &[
+                ("4 位数限制: ", 15.0, INK, false),
+                (four.as_str(), 18.0, INK, true),
+                (" / ", 18.0, INK, true),
+                (cap_four.as_str(), 18.0, INK, true),
+            ],
+        );
+
+        let mut open: Option<usize> = None;
+        for (index, user) in self.users.iter().enumerate() {
+            let top = 120.0 + index as f32 * 122.0;
+            bold_text(57.0, top + 24.0, &user.name, 16.0, INK);
+            let dot = if user.active { USER_GREEN } else { ENTRY_ORDER_RED };
+            painter.circle_filled(at(46.0, top + 54.0), px(6.5), dot);
+            painter.text(
+                at(57.0, top + 54.0),
+                Align2::LEFT_CENTER,
+                format!("license: {} ~ {}", user.license_start, user.license_end),
+                font(15.0),
+                INK,
+            );
+            painter.text(
+                at(57.0, top + 78.0),
+                Align2::LEFT_CENTER,
+                format!("commission: {}", user.commission),
+                font(15.0),
+                INK,
+            );
+            paint_user_pencil(&painter, at(430.0, top + 54.0), s);
+            let btn = Rect::from_center_size(at(430.0, top + 54.0), Vec2::splat(px(44.0)));
+            if ui
+                .interact(btn, ui.id().with(("user_edit_open", index)), Sense::click())
+                .clicked()
+            {
+                open = Some(index);
+            }
+            painter.line_segment(
+                [at(20.0, top + 106.0), at(478.0, top + 106.0)],
+                Stroke::new(1.0 * s, TBL_LINE),
+            );
+        }
+        // Administrator-only entry for growing the account hierarchy. It sits
+        // below the list so the reference's list geometry is untouched.
+        let add_y = 120.0 + rows as f32 * 122.0 + 10.0;
+        let add_rect = Rect::from_min_size(at(45.0, add_y), Vec2::new(px(160.0), px(34.0)));
+        painter.text(
+            at(45.0, add_y + 17.0),
+            Align2::LEFT_CENTER,
+            "+ 新增账号",
+            font(14.0),
+            USER_BLUE,
+        );
+        if ui
+            .interact(add_rect, ui.id().with("user_add_account"), Sense::click())
+            .clicked()
+        {
+            self.open_new_user();
+        }
+        if let Some(index) = open {
+            self.open_user_edit(index);
+        }
+    }
+
+    fn open_new_user(&mut self) {
+        self.user_edit = Some(blank_user_edit(&self.users));
+    }
+
+    fn open_user_edit(&mut self, index: usize) {
+        let Some(user) = self.users.get(index) else {
+            return;
+        };
+        self.user_edit = Some(UserEdit {
+            index,
+            is_new: false,
+            name: user.name.clone(),
+            account: user.account.clone(),
+            password: String::new(),
+            commission: user.commission.clone(),
+            limit_two: user.limit_for(2).to_string(),
+            limit_four: user.limit_for(4).to_string(),
+            new_digits: String::new(),
+            new_limit: String::new(),
+        });
+    }
+
+    /// Centred edit card over a dimmed page, matching 用户管理2.jpg. All the
+    /// geometry is scaled from the 498pt reference so it holds on a phone and
+    /// on a wide desktop window.
+    fn user_edit_window(&mut self, ctx: &egui::Context) {
+        let Some(mut edit) = self.user_edit.take() else {
+            return;
+        };
+        let screen = ctx.screen_rect();
+        let s = (screen.width() / 498.0)
+            .min((screen.height() - 40.0) / 705.0)
+            .min(1.35)
+            .max(0.35);
+        let px = |v: f32| v * s;
+        let card = Rect::from_center_size(
+            Pos2::new(screen.center().x, screen.center().y + px(18.0)),
+            Vec2::new(px(398.0), px(705.0)),
+        );
+
+        let scrim_clicked = egui::Area::new(egui::Id::new("user_edit_scrim"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let response = ui.allocate_rect(screen, Sense::click());
+                ui.painter()
+                    .rect_filled(screen, 0.0, Color32::from_black_alpha(140));
+                response.clicked()
+            })
+            .inner;
+
+        let font = |size: f32| FontId::proportional(size * s);
+        let at = |x: f32, y: f32| Pos2::new(card.min.x + px(x), card.min.y + px(y));
+        let rect_at = |x: f32, y: f32, ww: f32, hh: f32| {
+            Rect::from_min_size(at(x, y), Vec2::new(px(ww), px(hh)))
+        };
+        let field = |ui: &mut egui::Ui,
+                     r: Rect,
+                     id: &'static str,
+                     value: &mut String,
+                     size: f32,
+                     numeric: bool| {
+            let mut style = FieldStyle::new()
+                .height(r.height())
+                .width(r.width())
+                .text_size(size)
+                .underline();
+            if numeric {
+                style = style.numeric();
+            }
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(r), |ui| {
+                soft_text_field_styled(
+                    ui,
+                    egui::Id::new(("user_edit", id)),
+                    value,
+                    "",
+                    false,
+                    style,
+                );
+            });
+        };
+
+        let mut close = scrim_clicked || ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut updated = false;
+        let mut added = false;
+        egui::Area::new(egui::Id::new("user_edit_card"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(card.min)
+            .show(ctx, |ui| {
+                let (whole, _) = ui.allocate_exact_size(card.size(), Sense::click());
+                let painter = ui.painter().clone();
+                painter.rect_filled(whole, px(6.0), SURFACE);
+                let label = |x: f32, y: f32, value: &str, size: f32, color: Color32| {
+                    painter.text(at(x, y), Align2::LEFT_CENTER, value, font(size), color);
+                };
+
+                label(20.0, 60.0, "用户名", 13.0, MUTED);
+                field(ui, rect_at(20.0, 72.0, 360.0, 43.0), "name", &mut edit.name, 19.0, false);
+                label(20.0, 160.0, "账号", 13.0, MUTED);
+                field(ui, rect_at(20.0, 172.0, 360.0, 43.0), "account", &mut edit.account, 19.0, false);
+                label(20.0, 265.0, "密码", 13.0, MUTED);
+                field(ui, rect_at(20.0, 277.0, 360.0, 43.0), "password", &mut edit.password, 19.0, false);
+                label(20.0, 350.0, "佣金", 13.0, MUTED);
+                field(ui, rect_at(20.0, 362.0, 360.0, 45.0), "commission", &mut edit.commission, 19.0, true);
+
+                label(20.0, 450.0, "2 位数限制", 13.0, MUTED);
+                label(208.0, 450.0, "4 位数限制", 13.0, MUTED);
+                field(ui, rect_at(20.0, 461.0, 168.0, 44.0), "limit_two", &mut edit.limit_two, 19.0, true);
+                field(ui, rect_at(208.0, 461.0, 172.0, 44.0), "limit_four", &mut edit.limit_four, 19.0, true);
+                // Extra digit quotas (anything other than 2/4) are listed here;
+                // with the seeded data this line stays empty, as in the reference.
+                let extras: Vec<String> = self
+                    .users
+                    .get(edit.index)
+                    .map(|u| {
+                        u.limits
+                            .iter()
+                            .filter(|l| l.digits != 2 && l.digits != 4)
+                            .map(|l| format!("{} 位数限制 {}", l.digits, l.limit))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !extras.is_empty() {
+                    painter.text(
+                        at(20.0, 523.0),
+                        Align2::LEFT_CENTER,
+                        extras.join(" · "),
+                        font(11.5),
+                        MUTED,
+                    );
+                }
+
+                let update_btn = rect_at(158.0, 537.0, 82.0, 49.0);
+                painter.rect_filled(update_btn, px(6.0), USER_BLUE);
+                painter.text(
+                    update_btn.center(),
+                    Align2::CENTER_CENTER,
+                    if edit.is_new { "新增" } else { "更新" },
+                    font(16.0),
+                    Color32::WHITE,
+                );
+                if ui
+                    .interact(update_btn, ui.id().with("user_update"), Sense::click())
+                    .clicked()
+                {
+                    updated = true;
+                }
+
+                label(20.0, 650.0, "位数", 17.0, INK);
+                label(208.0, 650.0, "限制", 17.0, INK);
+                field(ui, rect_at(20.0, 662.0, 158.0, 24.0), "new_digits", &mut edit.new_digits, 15.0, true);
+                field(ui, rect_at(208.0, 662.0, 72.0, 24.0), "new_limit", &mut edit.new_limit, 15.0, true);
+                let plus_btn = rect_at(298.0, 635.0, 82.0, 42.0);
+                painter.rect_filled(plus_btn, px(6.0), USER_BLUE);
+                painter.text(
+                    plus_btn.center(),
+                    Align2::CENTER_CENTER,
+                    "+",
+                    font(24.0),
+                    Color32::WHITE,
+                );
+                if ui
+                    .interact(plus_btn, ui.id().with("user_add_limit"), Sense::click())
+                    .clicked()
+                {
+                    added = true;
+                }
+            });
+
+        if updated {
+            let account_name = edit.account.trim().to_owned();
+            let name = edit.name.trim().to_owned();
+            if account_name.is_empty() || name.is_empty() {
+                self.toast = Some("请填写用户名和账号".to_owned());
+            } else if edit.is_new {
+                if self.accounts.iter().any(|a| a.username == account_name) {
+                    self.toast = Some("账号已存在".to_owned());
+                } else {
+                    let default_password = edit.password.is_empty();
+                    self.accounts.push(Account {
+                        username: account_name.clone(),
+                        password: if default_password {
+                            "123456".to_owned()
+                        } else {
+                            edit.password.clone()
+                        },
+                        store: if self.current_store.is_empty() {
+                            "中心店".to_owned()
+                        } else {
+                            self.current_store.clone()
+                        },
+                        role: AccountRole::Employee,
+                    });
+                    let mut user = ManagedUser {
+                        name,
+                        account: account_name.clone(),
+                        commission: edit.commission.clone(),
+                        license_start: "2/6/2026".to_owned(),
+                        license_end: "2/6/2027".to_owned(),
+                        active: true,
+                        limits: Vec::new(),
+                    };
+                    user.set_limit(2, parse_user_u32(&edit.limit_two));
+                    user.set_limit(4, parse_user_u32(&edit.limit_four));
+                    self.users.push(user);
+                    self.save_account_hierarchy();
+                    self.toast = Some(if default_password {
+                        format!("员工账号 {account_name} 已创建（默认密码 123456）")
+                    } else {
+                        format!("员工账号 {account_name} 已创建")
+                    });
+                    close = true;
+                }
+            } else {
+                let old_account = self
+                    .users
+                    .get(edit.index)
+                    .map(|u| u.account.clone())
+                    .unwrap_or_default();
+                if let Some(user) = self.users.get_mut(edit.index) {
+                    user.name = name;
+                    user.account = account_name.clone();
+                    user.commission = edit.commission.clone();
+                    user.set_limit(2, parse_user_u32(&edit.limit_two));
+                    user.set_limit(4, parse_user_u32(&edit.limit_four));
+                }
+                // The parent login row owns the key: renaming it here keeps
+                // manage_users / user_limits aligned (both use `account`).
+                if let Some(account) = self.accounts.iter_mut().find(|a| a.username == old_account) {
+                    account.username = account_name.clone();
+                    account.role = AccountRole::Employee;
+                    if !edit.password.is_empty() {
+                        account.password = edit.password.clone();
+                    }
+                } else {
+                    self.accounts.push(Account {
+                        username: account_name.clone(),
+                        password: if edit.password.is_empty() {
+                            "123456".to_owned()
+                        } else {
+                            edit.password.clone()
+                        },
+                        store: if self.current_store.is_empty() {
+                            "中心店".to_owned()
+                        } else {
+                            self.current_store.clone()
+                        },
+                        role: AccountRole::Employee,
+                    });
+                }
+                self.save_account_hierarchy();
+                self.toast = Some("用户资料已更新".to_owned());
+                close = true;
+            }
+        }
+        if added {
+            let digits = parse_user_u32(&edit.new_digits);
+            if digits > 0 && !edit.new_limit.trim().is_empty() {
+                let limit = parse_user_u32(&edit.new_limit);
+                if let Some(user) = self.users.get_mut(edit.index) {
+                    user.set_limit(digits, limit);
+                }
+                if digits == 2 {
+                    edit.limit_two = limit.to_string();
+                }
+                if digits == 4 {
+                    edit.limit_four = limit.to_string();
+                }
+                edit.new_digits.clear();
+                edit.new_limit.clear();
+                sync_ime_host("");
+                // While a brand-new account is still unsaved there is no parent
+                // row for the quota; the 2/4-digit columns carry it until 新增.
+                if !edit.is_new {
+                    self.save_account_hierarchy();
+                }
+                self.toast = Some(format!("已设置 {digits} 位数限制 {limit}"));
+            } else {
+                self.toast = Some("请填写位数和限制".to_owned());
+            }
+        }
+        if close {
+            ctx.memory_mut(|m| m.stop_text_input());
+            ctx.output_mut(|o| o.ime = None);
+            #[cfg(target_os = "android")]
+            ime::force_hide();
+        } else {
+            self.user_edit = Some(edit);
+        }
+    }
+
     /// Phone "落单" screen, rebuilt to match the reference screenshot: a live
     /// countdown to the 15:00 draw, a grey ticket canvas holding removable
     /// number chips, and the two-row action pad. All geometry is hand-painted so
@@ -1960,30 +3474,46 @@ impl App {
             Stroke::new(1.0_f32, Color32::from_rgb(210, 210, 210)),
         );
 
-        // Faint lottery watermark sits behind the chips, centered in the space
-        // below the header (anchoring it to the whole card would let it cover
-        // the date once the canvas shrinks for the keyboard).
+        // Everything below the header is clipped to the canvas: when the soft
+        // keyboard squeezes the card, neither the watermark nor the chips may
+        // spill over the tool row and action pad underneath.
         let canvas = Rect::from_min_max(Pos2::new(card.left(), head.bottom()), card.max);
-        paint_lnb_watermark(&painter, canvas.center());
+        let canvas_painter = painter.with_clip_rect(canvas);
+        // Scale the mark with the available height so it stays entirely inside
+        // the shrunken canvas instead of being sliced in half by the clip.
+        let wm_scale = (canvas.height() / 148.0).clamp(0.45, 1.0);
+        paint_lnb_watermark(&canvas_painter, canvas.center(), wm_scale);
 
         // ---- number chips (3 per row, × removes one ticket) -----------------
+        // Newest ticket first: the canvas is smallest while the keyboard is up,
+        // and row 0 is the only row guaranteed to stay visible. Showing the
+        // just-typed number at the top keeps it from being pushed under the
+        // tool row / keyboard when many numbers are on the slip.
         let chip_pad = 14.0;
         let chip_gap = 8.0;
         let chip_h = 38.0;
         let chip_w = (w - chip_pad * 2.0 - chip_gap * 2.0) / 3.0;
         let mut remove_index = None;
-        for (index, ticket) in self.draft_tickets.iter().enumerate() {
-            let col = index % 3;
-            let row = index / 3;
+        let ticket_count = self.draft_tickets.len();
+        for slot in 0..ticket_count {
+            let index = ticket_count - 1 - slot;
+            let ticket = &self.draft_tickets[index];
+            let col = slot % 3;
+            let row = slot / 3;
             let chip = Rect::from_min_size(
                 Pos2::new(
                     left + chip_pad + col as f32 * (chip_w + chip_gap),
-                    head.bottom() + 14.0 + row as f32 * (chip_h + 10.0),
+                    canvas.top() + 14.0 + row as f32 * (chip_h + 10.0),
                 ),
                 Vec2::new(chip_w, chip_h),
             );
-            painter.rect_filled(chip, 5.0, Color32::WHITE);
-            painter.text(
+            // Later rows are always lower, so we can stop as soon as one no
+            // longer fits. This also keeps their × hit areas out of the pad.
+            if chip.max.y > canvas.bottom() {
+                break;
+            }
+            canvas_painter.rect_filled(chip, 5.0, Color32::WHITE);
+            canvas_painter.text(
                 Pos2::new(chip.left() + 10.0, chip.center().y),
                 Align2::LEFT_CENTER,
                 format!("*{}*|{}", ticket.number, ticket.quantity),
@@ -1991,7 +3521,7 @@ impl App {
                 ENTRY_PURPLE,
             );
             let cross = Pos2::new(chip.right() - 15.0, chip.center().y);
-            paint_cross(&painter, cross, 6.0, ENTRY_ORDER_RED);
+            paint_cross(&canvas_painter, cross, 6.0, ENTRY_ORDER_RED);
             if ui
                 .interact(
                     Rect::from_center_size(cross, Vec2::splat(28.0)),
@@ -2106,6 +3636,7 @@ impl App {
                 TicketKind::FourDigit => TicketKind::TwoDigit,
             };
             self.entry_number.clear();
+            sync_ime_host("");
         }
 
         let half = (mid_w - 4.0) * 0.5;
@@ -2196,11 +3727,35 @@ impl App {
                     .text_size(17.0)
                     .radius(5.0)
                     .focus_color(CHIP_BLUE)
-                    .border_color(CHIP_BLUE),
+                    .border_color(CHIP_BLUE)
+                    .numeric(),
             );
             submitted = out.submitted;
         });
-        if submitted {
+        // The Java bridge reports Enter as an injected egui key event. If the
+        // field's focus bookkeeping hiccupped for that one frame, the field can
+        // miss it, so also look at the raw event stream here. It is harmless to
+        // check twice: add_draft_ticket() clears the number, and the combined
+        // condition is evaluated only once per frame.
+        let enter_pressed = !self.remark_open
+            && !self.draft_slip_open
+            && ui.ctx().input(|i| {
+                i.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Key {
+                            key: egui::Key::Enter,
+                            pressed: true,
+                            ..
+                        }
+                    )
+                })
+            });
+        // Direct channel from the Android IME: `Msg::Enter` lands here even if
+        // the injected key event was filtered by focus bookkeeping. `take`
+        // makes sure it is consumed exactly once, on this frame only.
+        let ime_enter = std::mem::take(&mut self.ime_enter_pending);
+        if Self::order_submit_requested(submitted, enter_pressed, ime_enter) {
             if !open {
                 self.toast = Some("今日 15:00 已开奖，不能继续落单".to_owned());
             } else if !self.entry_number.trim().is_empty() {
@@ -2335,10 +3890,6 @@ impl App {
                 return;
             }
         };
-        if number == "13" || number == "44" || number == "1949" {
-            self.toast = Some("此号码已锁定".to_owned());
-            return;
-        }
         if let Some(existing) = self
             .draft_tickets
             .iter_mut()
@@ -2368,6 +3919,10 @@ impl App {
             self.toast = Some("号码已加入订单".to_owned());
         }
         self.entry_number.clear();
+        // The hidden EditText is the IME's source of truth. Leaving the old
+        // number there makes the next keystroke report "<old><new>" as a whole
+        // snapshot, so the just-submitted number comes straight back.
+        sync_ime_host("");
     }
 
     fn save_order(&mut self) {
@@ -2635,6 +4190,17 @@ impl App {
                                             {
                                                 edit_index = Some(index);
                                             }
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("打印").size(10.5).color(GOLD),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.print_order = Some(index);
+                                            }
                                         }
                                         status_pill(ui, order.redeemed);
                                         ui.label(
@@ -2754,6 +4320,17 @@ impl App {
                                         .clicked()
                                     {
                                         edit_index = Some(index);
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("打印").size(10.5).color(GOLD),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.print_order = Some(index);
                                     }
                                 }
                                 ui.end_row();
@@ -3315,7 +4892,7 @@ impl App {
                             &mut draft[0],
                             "",
                             false,
-                            FieldStyle::new().height(40.0).mono_size(18.0),
+                            FieldStyle::new().height(40.0).mono_size(18.0).numeric(),
                         );
                         ui.add_space(12.0);
                         field_label(ui, "二标");
@@ -3325,7 +4902,7 @@ impl App {
                             &mut draft[1],
                             "",
                             false,
-                            FieldStyle::new().height(40.0).mono_size(18.0),
+                            FieldStyle::new().height(40.0).mono_size(18.0).numeric(),
                         );
                         ui.add_space(12.0);
                         field_label(ui, "三标");
@@ -3335,7 +4912,7 @@ impl App {
                             &mut draft[2],
                             "",
                             false,
-                            FieldStyle::new().height(40.0).mono_size(18.0),
+                            FieldStyle::new().height(40.0).mono_size(18.0).numeric(),
                         );
                         ui.add_space(16.0);
                         if ui
@@ -3756,29 +5333,128 @@ impl App {
         self.rules.four_third_two = four_third_two;
 
         ui.add_space(16.0);
-        Frame::new()
-            .fill(SURFACE)
-            .stroke(Stroke::new(1.0_f32, BORDER))
-            .corner_radius(8.0)
-            .inner_margin(Margin::same(16))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new("数据与连接").size(14.0).strong().color(INK));
-                        ui.label(
-                            RichText::new("内存数据 · 本会话有效")
-                                .size(11.0)
-                                .color(MUTED),
-                        );
+        {
+            let mut url = self.sync_url.clone();
+            let mut token = self.sync_token.clone();
+            let mut enabled = self.sync_enabled;
+            let status = self.sync.status();
+            let mut push_now = false;
+            Frame::new()
+                .fill(SURFACE)
+                .stroke(Stroke::new(1.0_f32, BORDER))
+                .corner_radius(8.0)
+                .inner_margin(Margin::same(16))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new("云同步").size(14.0).strong().color(INK));
+                            ui.label(
+                                RichText::new(status.summary()).size(11.0).color(MUTED),
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let color = if !status.configured || !enabled {
+                                MUTED
+                            } else if !status.last_error.is_empty() {
+                                CORAL
+                            } else {
+                                TEAL
+                            };
+                            let label = if enabled && status.configured {
+                                "● 已启用"
+                            } else {
+                                "○ 未启用"
+                            };
+                            ui.label(RichText::new(label).size(11.0).color(color));
+                        });
                     });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new("● 内存").size(11.0).color(TEAL));
+                    ui.add_space(10.0);
+                    field_label(ui, "服务器地址");
+                    soft_text_field_styled(
+                        ui,
+                        egui::Id::new("sync_url"),
+                        &mut url,
+                        sync::DEFAULT_BASE_URL,
+                        false,
+                        FieldStyle::new().height(38.0).text_size(12.0),
+                    );
+                    ui.add_space(8.0);
+                    field_label(ui, "同步令牌");
+                    soft_text_field_styled(
+                        ui,
+                        egui::Id::new("sync_token"),
+                        &mut token,
+                        "在 cloudflare/.dev.vars 的 SYNC_TOKEN",
+                        true,
+                        FieldStyle::new().height(38.0).text_size(12.0),
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        let toggle = if enabled { "关闭同步" } else { "启用同步" };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(toggle).size(12.0).color(Color32::WHITE),
+                                )
+                                .fill(if enabled { MUTED } else { TEAL })
+                                .corner_radius(7.0)
+                                .min_size(Vec2::new(96.0, 34.0)),
+                            )
+                            .clicked()
+                        {
+                            enabled = !enabled;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("立即同步").size(12.0).color(TEAL),
+                                )
+                                .fill(SURFACE)
+                                .stroke(Stroke::new(1.0_f32, TEAL))
+                                .corner_radius(7.0)
+                                .min_size(Vec2::new(96.0, 34.0)),
+                            )
+                            .clicked()
+                        {
+                            push_now = true;
+                        }
                     });
                 });
-            });
+
+            let changed = url != self.sync_url
+                || token != self.sync_token
+                || enabled != self.sync_enabled;
+            self.sync_url = url;
+            self.sync_token = token;
+            self.sync_enabled = enabled;
+            if changed {
+                if let Some(connection) = self.db.as_ref() {
+                    save_setting(connection, "sync_url", &self.sync_url);
+                    save_setting(connection, "sync_token", &self.sync_token);
+                    save_setting(
+                        connection,
+                        "sync_enabled",
+                        if self.sync_enabled { "1" } else { "0" },
+                    );
+                }
+                self.toast = Some(if self.sync_token.trim().is_empty() {
+                    "云同步已保存，但还缺令牌".to_owned()
+                } else if self.sync_enabled {
+                    "云同步已开启，正在后台推送".to_owned()
+                } else {
+                    "云同步已关闭".to_owned()
+                });
+                self.sync.wake();
+            }
+            if push_now {
+                self.sync.wake();
+                self.toast = Some("已请求同步".to_owned());
+            }
+        }
         ui.add_space(20.0);
     }
 
+    /// 落单记录「查看」：一比一复刻参考票据弹窗（内容区可上下滚动）。
     fn order_details_window(&mut self, ctx: &egui::Context) {
         let Some(index) = self.selected_order else {
             return;
@@ -3787,100 +5463,262 @@ impl App {
             self.selected_order = None;
             return;
         }
-        let mut open = true;
         let order = self.orders[index].clone();
-        let winnings = self.order_winnings(&order);
-        egui::Window::new("订单详情")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(420.0)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        let screen = ctx.screen_rect();
+        // The reference shots are 498x1080; scale by whichever axis is tighter
+        // so the card keeps the same relative size on any phone/desktop window.
+        let s = (screen.width() / 498.0).min(screen.height() / 1080.0);
+        let px = |v: f32| v * s;
+        let card = Rect::from_center_size(
+            Pos2::new(screen.center().x, screen.center().y + px(17.0)),
+            Vec2::new(px(399.0), px(938.0)),
+        );
+        let font = |size: f32| FontId::proportional(size * s);
+        let at = |x: f32, y: f32| Pos2::new(card.min.x + px(x), card.min.y + px(y));
+        let rect_at = |x: f32, y: f32, w: f32, h: f32| {
+            Rect::from_min_size(at(x, y), Vec2::new(px(w), px(h)))
+        };
+
+        let scrim_clicked = egui::Area::new(egui::Id::new("order_detail_scrim"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&order.id).size(20.0).strong().color(INK));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        status_pill(ui, order.redeemed);
-                    });
-                });
-                ui.label(
-                    RichText::new(format!(
-                        "{} · {} · {}",
-                        order.seller, order.customer, order.date
-                    ))
-                    .size(11.0)
-                    .color(MUTED),
+                let response = ui.allocate_rect(screen, Sense::click());
+                ui.painter()
+                    .rect_filled(screen, 0.0, Color32::from_black_alpha(140));
+                response.clicked()
+            })
+            .inner;
+
+        let mut close = scrim_clicked || ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        egui::Area::new(egui::Id::new("order_detail_card"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(card.min)
+            .show(ctx, |ui| {
+                let (whole, _) = ui.allocate_exact_size(card.size(), Sense::click());
+                let painter = ui.painter().clone();
+                painter.rect_filled(whole, px(6.0), SURFACE);
+                // The thin receipt frame stays fixed while its contents scroll.
+                let frame = Rect::from_min_max(at(27.0, 24.0), at(370.0, 830.0));
+                painter.rect_stroke(
+                    frame,
+                    0.0,
+                    Stroke::new(0.9 * s, INK),
+                    egui::StrokeKind::Outside,
                 );
-                ui.add_space(12.0);
-                for ticket in &order.tickets {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(&ticket.number)
-                                .monospace()
-                                .size(16.0)
-                                .strong()
-                                .color(INK),
+
+                let close_rect = rect_at(318.0, 884.0, 58.0, 32.0);
+                if ui
+                    .interact(close_rect, ui.id().with("receipt_close"), Sense::click())
+                    .clicked()
+                {
+                    close = true;
+                }
+                painter.text(
+                    close_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "Close",
+                    font(17.0),
+                    RECEIPT_BLUE_DEEP,
+                );
+
+                let inner = Rect::from_min_max(at(28.0, 25.0), at(369.0, 829.0));
+                let extra = order.tickets.len().saturating_sub(3) as f32 * 30.0;
+                let scroll_offset = receipt_scroll_argument().map(px);
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
+                    let mut area = egui::ScrollArea::vertical()
+                        .id_salt("receipt_scroll")
+                        .auto_shrink([false, false])
+                        .scroll_bar_visibility(
+                            egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden,
                         );
-                        ui.label(
-                            RichText::new(format!(
-                                "{} · ×{}",
-                                ticket.kind.label(),
-                                ticket.quantity
-                            ))
-                            .size(10.5)
-                            .color(MUTED),
-                        );
-                        let prize = self.ticket_winnings(ticket);
-                        if prize > 0.0 {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new(money(prize)).size(11.5).strong().color(CORAL),
+                    if let Some(offset) = scroll_offset {
+                        area = area.vertical_scroll_offset(offset);
+                    }
+                    area.show(ui, |ui| {
+                            let (content, _) = ui.allocate_exact_size(
+                                Vec2::new(px(341.0), px(960.0 + extra)),
+                                Sense::hover(),
+                            );
+                            let p = ui.painter().with_clip_rect(inner);
+                            let c = |x: f32, y: f32| {
+                                Pos2::new(content.min.x + px(x), content.min.y + px(y))
+                            };
+                            let text = |x: f32,
+                                        y: f32,
+                                        value: &str,
+                                        size: f32,
+                                        color: Color32,
+                                        align: Align2| {
+                                p.text(c(x, y), align, value, font(size), color);
+                            };
+                            let hairline = |y: f32| {
+                                p.line_segment(
+                                    [c(20.0, y), c(316.0, y)],
+                                    Stroke::new(0.7 * s, Color32::from_rgb(215, 215, 215)),
                                 );
-                            });
-                        }
-                    });
-                }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("订单金额").color(MUTED));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(money(order.total))
-                                .size(16.0)
-                                .strong()
-                                .color(INK),
-                        );
-                    });
+                            };
+                            // painter.text has no bold face in the bundled fonts:
+                            // a second, slightly offset pass fakes the weight.
+                            let bold = |x: f32,
+                                        y: f32,
+                                        value: &str,
+                                        size: f32,
+                                        color: Color32| {
+                                p.text(c(x - 0.6, y), Align2::CENTER_CENTER, value, font(size), color);
+                                p.text(c(x + 0.6, y), Align2::CENTER_CENTER, value, font(size), color);
+                            };
+
+                            paint_seal(
+                                &p,
+                                Rect::from_min_size(c(52.0, 29.0), Vec2::splat(px(49.0))),
+                                s,
+                            );
+                            paint_seal(
+                                &p,
+                                Rect::from_min_size(c(239.0, 29.0), Vec2::splat(px(49.0))),
+                                s,
+                            );
+                            let weekday = spanish_weekday();
+                            let first = weekday.chars().next().unwrap_or('d');
+                            let title = format!(
+                                "{}{}",
+                                first.to_uppercase().collect::<String>(),
+                                &weekday[first.len_utf8()..]
+                            );
+                            text(170.0, 59.0, &title, 30.0, INK, Align2::CENTER_CENTER);
+                            text(
+                                170.0,
+                                105.0,
+                                &local_date_string(),
+                                26.0,
+                                INK,
+                                Align2::CENTER_CENTER,
+                            );
+                            let number = order_no(&order);
+                            text(
+                                20.0,
+                                145.0,
+                                &format!("orderNo: {number}"),
+                                20.0,
+                                INK,
+                                Align2::LEFT_CENTER,
+                            );
+                            text(
+                                20.0,
+                                175.0,
+                                &format!("Pedido: {}", order.date),
+                                20.0,
+                                INK,
+                                Align2::LEFT_CENTER,
+                            );
+                            text(
+                                20.0,
+                                205.0,
+                                &format!(
+                                    "Chance {:.2}  Billete {:.2}",
+                                    self.rules.price_two, self.rules.price_four
+                                ),
+                                20.0,
+                                INK,
+                                Align2::LEFT_CENTER,
+                            );
+                            hairline(225.0);
+                            text(20.0, 256.0, "Numero", 20.0, INK, Align2::LEFT_CENTER);
+                            text(120.0, 256.0, "Cantidad", 20.0, INK, Align2::LEFT_CENTER);
+                            text(316.0, 256.0, "Subtotal", 20.0, INK, Align2::RIGHT_CENTER);
+
+                            let mut total_qty = 0u32;
+                            let mut total_money = 0.0_f64;
+                            let mut row_y = 301.0;
+                            for ticket in &order.tickets {
+                                let price = match ticket.kind {
+                                    TicketKind::TwoDigit => self.rules.price_two,
+                                    TicketKind::FourDigit => self.rules.price_four,
+                                };
+                                let subtotal = ticket.quantity as f64 * price;
+                                text(
+                                    20.0,
+                                    row_y,
+                                    &format!("*{}*", ticket.number),
+                                    20.0,
+                                    INK,
+                                    Align2::LEFT_CENTER,
+                                );
+                                text(
+                                    137.0,
+                                    row_y,
+                                    &ticket.quantity.to_string(),
+                                    20.0,
+                                    INK,
+                                    Align2::CENTER_CENTER,
+                                );
+                                text(
+                                    316.0,
+                                    row_y,
+                                    &format!("{subtotal:.2}"),
+                                    20.0,
+                                    INK,
+                                    Align2::RIGHT_CENTER,
+                                );
+                                total_qty += ticket.quantity;
+                                total_money += subtotal;
+                                row_y += 30.0;
+                            }
+                            let tail = |v: f32| v + extra;
+                            hairline(tail(387.0));
+                            text(20.0, tail(410.0), "Total", 20.0, INK, Align2::LEFT_CENTER);
+                            text(
+                                137.0,
+                                tail(410.0),
+                                &total_qty.to_string(),
+                                20.0,
+                                INK,
+                                Align2::CENTER_CENTER,
+                            );
+                            text(
+                                316.0,
+                                tail(410.0),
+                                &format!("{total_money:.2}"),
+                                20.0,
+                                INK,
+                                Align2::RIGHT_CENTER,
+                            );
+                            text(
+                                170.0,
+                                tail(459.0),
+                                "-三标管理员2-",
+                                18.0,
+                                INK,
+                                Align2::CENTER_CENTER,
+                            );
+                            let seed = number.bytes().fold(
+                                0xcbf2_9ce4_8422_2325_u64,
+                                |h, b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3),
+                            );
+                            paint_receipt_qr(
+                                &p,
+                                Rect::from_min_size(
+                                    c(118.0, tail(487.0)),
+                                    Vec2::splat(px(105.0)),
+                                ),
+                                seed,
+                            );
+                            bold(170.0, tail(623.0), "AVISO IMPORTANTE", 24.0, RECEIPT_BLUE);
+                            for (i, line_text) in AVISO_LINES.iter().enumerate() {
+                                let y = tail(653.0) + i as f32 * 30.0;
+                                let emphasize = i >= 7;
+                                let color = if emphasize { RECEIPT_BLUE_DEEP } else { RECEIPT_BLUE };
+                                if emphasize {
+                                    bold(170.0, y, line_text, 19.0, color);
+                                } else {
+                                    text(170.0, y, line_text, 19.0, color, Align2::CENTER_CENTER);
+                                }
+                            }
+                        });
                 });
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("中奖金额").color(MUTED));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(money(winnings))
-                                .size(16.0)
-                                .strong()
-                                .color(CORAL),
-                        );
-                    });
-                });
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.add(egui::Button::new("打印小票")).clicked() {
-                        self.print_order = Some(index);
-                        self.selected_order = None;
-                    }
-                });
-                ui.add_space(6.0);
-                if !order.redeemed && winnings > 0.0 && ui.button("确认兑奖").clicked() {
-                    if let Some(order) = self.orders.get_mut(index) {
-                        order.redeemed = true;
-                        let id = order.id.clone();
-                        self.toast = Some(format!("订单 {id} 已完成兑奖"));
-                    }
-                    self.selected_order = None;
-                }
             });
-        if !open {
+        if close {
             self.selected_order = None;
         }
     }
@@ -3977,7 +5815,7 @@ impl App {
                                     &mut ticket.number,
                                     "",
                                     false,
-                                    FieldStyle::new().width(120.0).height(30.0).mono_size(14.0),
+                                    FieldStyle::new().width(120.0).height(30.0).mono_size(14.0).numeric(),
                                 );
                                 ui.label(RichText::new("数量").size(10.5).color(MUTED));
                                 ui.add(
@@ -4101,12 +5939,32 @@ impl App {
         let Some(connection) = self.db.as_ref() else {
             return;
         };
+        // `update()` runs on the render thread, so a full rewrite every frame
+        // (DELETE 5 tables + INSERT every row + ~20 settings, each its own
+        // journal/fsync) is what makes the phone feel sluggish. Idle frames —
+        // scrolling, drawer animation, caret blink — change none of this state.
+        if self.persisted.as_ref().is_some_and(|last| {
+            persisted_state_unchanged(
+                last,
+                &self.rules,
+                &self.orders,
+                &self.sellers,
+                &self.stores,
+            )
+        }) {
+            return;
+        }
+        // One transaction for the whole rewrite: one journal + one fsync
+        // instead of one per statement. Same data, same timing (write happens
+        // on the frame the state actually changed).
+        let _ = connection.execute_batch("BEGIN IMMEDIATE");
         let _ = connection.execute_batch(
             "DELETE FROM tickets;
              DELETE FROM orders;
              DELETE FROM sellers;
              DELETE FROM stores;
-             DELETE FROM settings;",
+             -- 同步配置（sync_*）不属于业务状态，不能跟着这次重写一起删。
+             DELETE FROM settings WHERE key NOT LIKE 'sync%';",
         );
         for order in &self.orders {
             let _ = connection.execute(
@@ -4225,6 +6083,28 @@ impl App {
         save_setting(connection, "drawn_second", &self.rules.drawn_second);
         save_setting(connection, "drawn_third", &self.rules.drawn_third);
         save_setting(connection, "event_name", &self.rules.event_name);
+        record_sync_changes(
+            connection,
+            // 首次写盘用「加载时的状态」当基线，否则整库会被当成新增推一遍。
+            self.persisted.as_ref().or(self.loaded.as_ref()),
+            &self.rules,
+            &self.orders,
+            &self.sellers,
+            &self.stores,
+            sync::now_ms(),
+        );
+        if connection.execute_batch("COMMIT").is_ok() {
+            self.persisted = Some(PersistedState {
+                rules: self.rules.clone(),
+                orders: self.orders.clone(),
+                sellers: self.sellers.clone(),
+                stores: self.stores.clone(),
+            });
+            // 首帧基线用完即弃，之后一律和「上次写盘」比较。
+            self.loaded = None;
+            // 只在真的写进磁盘后才叫醒后台线程。
+            self.sync.wake();
+        }
     }
 
     fn render_receipt(&self, ui: &mut egui::Ui, order: &Order) {
@@ -4347,12 +6227,25 @@ impl App {
     }
 }
 
+/// The administrator plus one 员工 row per 用户管理 profile. The employee
+/// accounts are the login side of the same hierarchy: `accounts.username`
+/// is `manage_users.account`'s parent key.
 fn seed_accounts() -> Vec<Account> {
-    vec![Account {
+    let mut accounts = vec![Account {
         username: "admin".to_owned(),
         password: "123456".to_owned(),
         store: "中心店".to_owned(),
-    }]
+        role: AccountRole::Admin,
+    }];
+    for user in seed_manage_users() {
+        accounts.push(Account {
+            username: user.account,
+            password: "123456".to_owned(),
+            store: "中心店".to_owned(),
+            role: AccountRole::Employee,
+        });
+    }
+    accounts
 }
 
 fn database_path() -> PathBuf {
@@ -4371,7 +6264,264 @@ fn base_data_dir() -> Option<PathBuf> {
         .and_then(|path| path.parent().map(Path::to_path_buf))
 }
 
+/// 把「这次 persist 相对上一次快照的变化」写进 `sync_outbox`。
+///
+/// 调用点已在 `persist()` 的写事务里，所以入队和业务写库同生共死：
+/// 提交失败时 outbox 一起回滚，不会出现「云端有、本地没有」。
+/// 同一行多次修改只保留最后一次（按 tbl+pk 去重），避免队列膨胀。
+fn record_sync_changes(
+    connection: &Connection,
+    prev: Option<&PersistedState>,
+    rules: &Rules,
+    orders: &[Order],
+    sellers: &[Seller],
+    stores: &[Store],
+    now: i64,
+) {
+    use std::collections::{HashMap, HashSet};
+
+    let queue = |tbl: &str, pk: &str, payload: serde_json::Value| {
+        let _ = connection.execute(
+            "DELETE FROM sync_outbox WHERE tbl = ?1 AND pk = ?2",
+            params![tbl, pk],
+        );
+        let _ = connection.execute(
+            "INSERT INTO sync_outbox(tbl, pk, payload, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![tbl, pk, payload.to_string(), now],
+        );
+    };
+
+    let ticket_key = |order_id: &str, kind: TicketKind, number: &str| {
+        format!("{order_id}|{}|{number}", ticket_kind_name(kind))
+    };
+
+    // ---- 订单与票 ----
+    let prev_orders: HashMap<&str, &Order> = prev
+        .map(|p| p.orders.iter().map(|o| (o.id.as_str(), o)).collect())
+        .unwrap_or_default();
+
+    for order in orders {
+        let old = prev_orders.get(order.id.as_str()).copied();
+        if old == Some(order) {
+            continue;
+        }
+        queue(
+            "orders",
+            &order.id,
+            serde_json::json!({
+                "id": order.id,
+                "date": order.date,
+                "seller": order.seller,
+                "customer": order.customer,
+                "total": order.total,
+                "commission": order.commission,
+                "redeemed": order.redeemed as i64,
+                "updated_at": now,
+            }),
+        );
+        for ticket in &order.tickets {
+            queue(
+                "tickets",
+                &ticket_key(&order.id, ticket.kind, &ticket.number),
+                serde_json::json!({
+                    "order_id": order.id,
+                    "kind": ticket_kind_name(ticket.kind),
+                    "number": ticket.number,
+                    "quantity": ticket.quantity,
+                    "updated_at": now,
+                }),
+            );
+        }
+        // 这一单被删掉的票要留墓碑，否则云端会一直保留旧票。
+        if let Some(old) = old {
+            let live: HashSet<String> = order
+                .tickets
+                .iter()
+                .map(|t| ticket_key(&order.id, t.kind, &t.number))
+                .collect();
+            for ticket in &old.tickets {
+                let key = ticket_key(&order.id, ticket.kind, &ticket.number);
+                if live.contains(&key) {
+                    continue;
+                }
+                queue(
+                    "tickets",
+                    &key,
+                    serde_json::json!({
+                        "order_id": order.id,
+                        "kind": ticket_kind_name(ticket.kind),
+                        "number": ticket.number,
+                        "quantity": ticket.quantity,
+                        "updated_at": now,
+                        "deleted": 1,
+                    }),
+                );
+            }
+        }
+    }
+
+    for (id, old) in &prev_orders {
+        if orders.iter().any(|order| order.id == *id) {
+            continue;
+        }
+        queue(
+            "orders",
+            id,
+            serde_json::json!({
+                "id": old.id,
+                "date": old.date,
+                "seller": old.seller,
+                "customer": old.customer,
+                "total": old.total,
+                "commission": old.commission,
+                "redeemed": old.redeemed as i64,
+                "updated_at": now,
+                "deleted": 1,
+            }),
+        );
+        for ticket in &old.tickets {
+            queue(
+                "tickets",
+                &ticket_key(&old.id, ticket.kind, &ticket.number),
+                serde_json::json!({
+                    "order_id": old.id,
+                    "kind": ticket_kind_name(ticket.kind),
+                    "number": ticket.number,
+                    "quantity": ticket.quantity,
+                    "updated_at": now,
+                    "deleted": 1,
+                }),
+            );
+        }
+    }
+
+    // ---- 业务员 ----
+    let prev_sellers: HashMap<&str, &Seller> = prev
+        .map(|p| p.sellers.iter().map(|s| (s.name.as_str(), s)).collect())
+        .unwrap_or_default();
+    for seller in sellers {
+        if prev_sellers.get(seller.name.as_str()).copied() == Some(seller) {
+            continue;
+        }
+        queue(
+            "sellers",
+            &seller.name,
+            serde_json::json!({
+                "name": seller.name,
+                "store": seller.store,
+                "commission_rate": seller.commission_rate,
+                "active": seller.active as i64,
+                "updated_at": now,
+            }),
+        );
+    }
+    for (name, old) in &prev_sellers {
+        if sellers.iter().any(|s| s.name == *name) {
+            continue;
+        }
+        queue(
+            "sellers",
+            name,
+            serde_json::json!({
+                "name": old.name,
+                "store": old.store,
+                "commission_rate": old.commission_rate,
+                "active": old.active as i64,
+                "updated_at": now,
+                "deleted": 1,
+            }),
+        );
+    }
+
+    // ---- 店铺 ----
+    let prev_stores: HashMap<&str, &Store> = prev
+        .map(|p| p.stores.iter().map(|s| (s.name.as_str(), s)).collect())
+        .unwrap_or_default();
+    for store in stores {
+        if prev_stores.get(store.name.as_str()).copied() == Some(store) {
+            continue;
+        }
+        queue(
+            "stores",
+            &store.name,
+            serde_json::json!({
+                "name": store.name,
+                "manager": store.manager,
+                "license_end": store.license_end,
+                "monthly_sales": store.monthly_sales,
+                "updated_at": now,
+            }),
+        );
+    }
+    for (name, old) in &prev_stores {
+        if stores.iter().any(|s| s.name == *name) {
+            continue;
+        }
+        queue(
+            "stores",
+            name,
+            serde_json::json!({
+                "name": old.name,
+                "manager": old.manager,
+                "license_end": old.license_end,
+                "monthly_sales": old.monthly_sales,
+                "updated_at": now,
+                "deleted": 1,
+            }),
+        );
+    }
+
+    // ---- 规则与开奖号码：整体一个 JSON，永远只推一行 ----
+    if prev.map(|p| &p.rules) != Some(rules) {
+        queue(
+            "settings",
+            "rules",
+            serde_json::json!({
+                "key": "rules",
+                "value": rules_json(rules),
+                "updated_at": now,
+            }),
+        );
+    }
+}
+
+/// 规则 / 开奖号码的整体序列化，字段与 `Rules` 一一对应。
+fn rules_json(rules: &Rules) -> String {
+    serde_json::json!({
+        "price_two": rules.price_two,
+        "price_four": rules.price_four,
+        "limit_two": rules.limit_two,
+        "limit_four": rules.limit_four,
+        "seller_commission": rules.seller_commission,
+        "chance_first": rules.chance_first,
+        "chance_second": rules.chance_second,
+        "chance_third": rules.chance_third,
+        "four_first_full": rules.four_first_full,
+        "four_first_three": rules.four_first_three,
+        "four_first_two": rules.four_first_two,
+        "four_first_last": rules.four_first_last,
+        "four_second_full": rules.four_second_full,
+        "four_second_three": rules.four_second_three,
+        "four_second_two": rules.four_second_two,
+        "four_third_full": rules.four_third_full,
+        "four_third_three": rules.four_third_three,
+        "four_third_two": rules.four_third_two,
+        "drawn_first": rules.drawn_first,
+        "drawn_second": rules.drawn_second,
+        "drawn_third": rules.drawn_third,
+        "event_name": rules.event_name,
+    })
+    .to_string()
+}
+
 fn init_schema(connection: &Connection) {
+    // WAL keeps the (now rare) rewrite off the render thread's critical path:
+    // one append + one sync instead of a delete-journal dance per statement.
+    // NORMAL is the standard mobile trade-off — process crashes still cannot
+    // lose a committed transaction, only a full power loss could.
+    let _ = connection.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;",
+    );
     let _ = connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS orders(
             id TEXT PRIMARY KEY,
@@ -4404,8 +6554,210 @@ fn init_schema(connection: &Connection) {
         CREATE TABLE IF NOT EXISTS settings(
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS sync_outbox(
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            tbl TEXT NOT NULL,
+            pk TEXT NOT NULL,
+            payload TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_outbox_tbl_pk ON sync_outbox(tbl, pk);",
+    );
+
+    // The first 用户管理 version keyed profiles by `name` and kept no login
+    // table. Drop those two tables when the legacy `password` column is present;
+    // they are rebuilt below with the account-keyed hierarchy.
+    if table_has_column(connection, "manage_users", "password") {
+        let _ = connection.execute_batch(
+            "DROP TABLE IF EXISTS user_limits; DROP TABLE IF EXISTS manage_users;",
+        );
+    }
+    let _ = connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS accounts(
+            username TEXT PRIMARY KEY,
+            password TEXT NOT NULL,
+            store TEXT NOT NULL,
+            role TEXT NOT NULL,
+            position INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS manage_users(
+            account TEXT PRIMARY KEY REFERENCES accounts(username) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            commission TEXT NOT NULL,
+            license_start TEXT NOT NULL,
+            license_end TEXT NOT NULL,
+            active INTEGER NOT NULL,
+            position INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS user_limits(
+            account TEXT NOT NULL REFERENCES manage_users(account) ON DELETE CASCADE,
+            digits INTEGER NOT NULL,
+            limit_value INTEGER NOT NULL,
+            PRIMARY KEY (account, digits)
         );",
     );
+}
+
+fn table_has_column(connection: &Connection, table: &str, column: &str) -> bool {
+    connection
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |row| row.get::<_, String>(1))
+                .map(|rows| rows.flatten().any(|name| name == column))
+        })
+        .unwrap_or(false)
+}
+
+/// Login accounts. A fresh database has no `accounts` rows yet, so the admin
+/// plus one employee per seeded 用户管理 profile are used.
+fn load_accounts(connection: Option<&Connection>) -> Vec<Account> {
+    let Some(connection) = connection else {
+        return seed_accounts();
+    };
+    let mut accounts = Vec::new();
+    if let Ok(mut statement) = connection.prepare(
+        "SELECT username, password, store, role FROM accounts ORDER BY position, username",
+    ) {
+        if let Ok(rows) = statement.query_map([], |row| {
+            Ok(Account {
+                username: row.get(0)?,
+                password: row.get(1)?,
+                store: row.get(2)?,
+                role: AccountRole::from_str(&row.get::<_, String>(3)?),
+            })
+        }) {
+            accounts.extend(rows.flatten());
+        }
+    }
+    if accounts.is_empty() {
+        seed_accounts()
+    } else {
+        accounts
+    }
+}
+
+/// Profiles for the 用户管理 page. `manage_users.account` is the parent key in
+/// `accounts`; `user_limits` rows hang off the same key, so renaming a profile
+/// or changing its login name never orphans a quota.
+fn load_manage_users(connection: Option<&Connection>) -> Vec<ManagedUser> {
+    let Some(connection) = connection else {
+        return seed_manage_users();
+    };
+    let mut users = Vec::new();
+    if let Ok(mut statement) = connection.prepare(
+        "SELECT account, name, commission, license_start, license_end, active
+         FROM manage_users ORDER BY position, account",
+    ) {
+        if let Ok(rows) = statement.query_map([], |row| {
+            Ok(ManagedUser {
+                account: row.get(0)?,
+                name: row.get(1)?,
+                commission: row.get(2)?,
+                license_start: row.get(3)?,
+                license_end: row.get(4)?,
+                active: row.get::<_, i64>(5)? != 0,
+                limits: Vec::new(),
+            })
+        }) {
+            users.extend(rows.flatten());
+        }
+    }
+    if users.is_empty() {
+        return seed_manage_users();
+    }
+    if let Ok(mut statement) =
+        connection.prepare("SELECT account, digits, limit_value FROM user_limits")
+    {
+        if let Ok(rows) = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, u32>(1)?,
+                row.get::<_, u32>(2)?,
+            ))
+        }) {
+            for (account, digits, limit) in rows.flatten() {
+                if let Some(user) = users.iter_mut().find(|u| u.account == account) {
+                    user.set_limit(digits, limit);
+                }
+            }
+        }
+    }
+    users
+}
+
+impl App {
+    /// The login lookup. Kept as one function so both the real 登录 screen and
+    /// the dev `--login` harness exercise exactly the same credentials/role
+    /// resolution.
+    fn authenticate(&self, username: &str, password: &str) -> Option<Account> {
+        authenticate_accounts(&self.accounts, username, password)
+    }
+
+    fn current_role(&self) -> AccountRole {
+        self.current_user
+            .as_ref()
+            .and_then(|name| self.accounts.iter().find(|a| &a.username == name))
+            .map(|a| a.role)
+            .unwrap_or(AccountRole::Employee)
+    }
+
+    fn is_admin(&self) -> bool {
+        self.current_role().is_admin()
+    }
+
+    /// Rewrite the whole account hierarchy in one transaction:
+    /// `accounts` → `manage_users` → `user_limits`. Called on explicit 更新 /
+    /// 新增 / + actions, never from the per-frame `persist()` path.
+    fn save_account_hierarchy(&self) {
+        let Some(connection) = self.db.as_ref() else {
+            return;
+        };
+        let _ = connection.execute_batch("BEGIN IMMEDIATE");
+        let _ = connection.execute_batch(
+            "DELETE FROM user_limits; DELETE FROM manage_users; DELETE FROM accounts;",
+        );
+        for (index, account) in self.accounts.iter().enumerate() {
+            let _ = connection.execute(
+                "INSERT INTO accounts(username, password, store, role, position)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    account.username,
+                    account.password,
+                    account.store,
+                    account.role.as_str(),
+                    index as i64
+                ],
+            );
+        }
+        for (index, user) in self.users.iter().enumerate() {
+            // Foreign keys require the parent login row to exist.
+            if !self.accounts.iter().any(|a| a.username == user.account) {
+                continue;
+            }
+            let _ = connection.execute(
+                "INSERT INTO manage_users(account, name, commission, license_start,
+                 license_end, active, position) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    user.account,
+                    user.name,
+                    user.commission,
+                    user.license_start,
+                    user.license_end,
+                    user.active as i64,
+                    index as i64
+                ],
+            );
+            for limit in &user.limits {
+                let _ = connection.execute(
+                    "INSERT INTO user_limits(account, digits, limit_value) VALUES (?1, ?2, ?3)",
+                    params![user.account, limit.digits, limit.limit],
+                );
+            }
+        }
+        let _ = connection.execute_batch("COMMIT");
+    }
 }
 
 fn save_setting(connection: &Connection, key: &str, value: &str) {
@@ -4680,10 +7032,23 @@ fn seed_stores() -> Vec<Store> {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 后台同步线程的结果：成功只更新状态，失败提示一次（同一错误不重复弹）。
+        for event in self.sync.poll() {
+            match event {
+                sync::Event::Failed(err) => {
+                    if err != self.sync_last_error {
+                        self.sync_last_error = err.clone();
+                        self.toast = Some(format!("云同步失败：{err}"));
+                    }
+                }
+                sync::Event::Pushed => self.sync_last_error.clear(),
+            }
+        }
         // Text coming back from the Android IME is queued by JNI callbacks and
         // turned into ordinary egui events here, before anything is drawn.
         #[cfg(target_os = "android")]
         {
+            self.ime_enter_pending = false;
             ime::start_frame();
             // The hidden EditText owns the real text while the keyboard is up,
             // so it is the source of truth: keep only the final state of the
@@ -4692,12 +7057,17 @@ impl eframe::App for App {
             let mut submitted_by_ime = false;
             for message in ime::take() {
                 match message {
-                    ime::Msg::Text(text, cursor) => host_text = Some((text, cursor)),
+                    ime::Msg::Text(text, cursor, _) => host_text = Some((text, cursor)),
                     ime::Msg::Enter => submitted_by_ime = true,
                 }
             }
             ctx.data_mut(|d| d.remove::<(String, usize)>(ime_text_id()));
             if submitted_by_ime {
+                // Keep a direct channel to the order page as well as the key
+                // event: the Java bridge reports Enter on its own thread, and
+                // focus bookkeeping on a NativeActivity may drop the injected
+                // event for that one frame.
+                self.ime_enter_pending = true;
                 ctx.input_mut(|input| {
                     input.events.push(egui::Event::Key {
                         key: egui::Key::Enter,
@@ -4756,6 +7126,12 @@ impl eframe::App for App {
                     }
                     scroll.show(ui, |ui| {
                             self.apply_fling(ui);
+                            // A permission can change while a page is open
+                            // (logout/login); never render an admin-only page
+                            // to an employee for even one frame.
+                            if !self.page.allowed(self.current_role()) {
+                                self.page = Page::Summary;
+                            }
                             match self.page {
                                 Page::Summary => self.summary_page(ui),
                                 Page::NewOrder => self.new_order_page(ui),
@@ -4764,6 +7140,8 @@ impl eframe::App for App {
                                 Page::Winners => self.winners_page(ui),
                                 Page::People => self.people_page(ui),
                                 Page::Settings => self.settings_page(ui),
+                                Page::MonthlySummary => self.monthly_summary_page(ui),
+                                Page::UserManagement => self.user_management_page(ui),
                             }
                         });
                 });
@@ -4774,6 +7152,7 @@ impl eframe::App for App {
             self.print_preview_window(ctx);
             self.bluetooth_window(ctx);
             self.edit_order_window(ctx);
+            self.user_edit_window(ctx);
             self.persist();
         } else {
             self.keyboard_gap(ctx);
@@ -4796,7 +7175,9 @@ impl eframe::App for App {
         {
             ime::end_frame();
             // Frames stop coming once nothing is animating, so keep ticking while
-            // the keyboard is up but unwanted, otherwise it would never close.
+            // the keyboard is up but unwanted (otherwise it would never close).
+            // Keyboard raising/retrying is handled on the Java UI thread, which
+            // has its own timer and does not depend on egui frames.
             if ime::waiting_to_hide() {
                 ctx.request_repaint_after(Duration::from_millis(70));
             }
@@ -5365,6 +7746,11 @@ struct FieldStyle {
     focus_color: Color32,
     /// When set, the field keeps this border (and a white fill) even unfocused.
     border_color: Option<Color32>,
+    /// Digits-only field: asks the Android IME for a numeric input type, which
+    /// commits each key directly instead of running a Chinese composing session.
+    numeric: bool,
+    /// 用户管理 popup: no box, just a hairline under the value.
+    underline: bool,
 }
 
 /// Which page-generation the fields belong to; bumped on every `set_page`.
@@ -5415,6 +7801,8 @@ impl FieldStyle {
             radius: 10.0,
             focus_color: TEAL,
             border_color: None,
+            numeric: false,
+            underline: false,
         }
     }
 
@@ -5450,6 +7838,16 @@ impl FieldStyle {
 
     fn border_color(mut self, color: Color32) -> Self {
         self.border_color = Some(color);
+        self
+    }
+
+    fn numeric(mut self) -> Self {
+        self.numeric = true;
+        self
+    }
+
+    fn underline(mut self) -> Self {
+        self.underline = true;
         self
     }
 }
@@ -5499,7 +7897,7 @@ fn soft_text_field_styled(
         .interact(rect, id, Sense::click())
         .on_hover_cursor(egui::CursorIcon::Text);
     let font = style.font;
-    let pad = 13.0;
+    let pad = if style.underline { 0.0 } else { 13.0 };
     let caret_key = id.with("caret");
     let focus_key = id.with("was-focused");
 
@@ -5521,7 +7919,14 @@ fn soft_text_field_styled(
         ui.memory_mut(|m| m.request_focus(id));
         ui.data_mut(|d| d.insert_temp(sticky_claim_id(), id));
     }
-    let accept_input = focused_now || sticky;
+    // The Java host may still be serving this field on frames where egui's own
+    // focus bookkeeping hiccups (NativeActivity has no real focus owner). Keep
+    // accepting input then, so a character or Enter is never silently dropped.
+    #[cfg(target_os = "android")]
+    let ime_active = ime::is_active(id.value());
+    #[cfg(not(target_os = "android"))]
+    let ime_active = false;
+    let accept_input = focused_now || sticky || ime_active;
 
     // Text the IME is still composing (pinyin, prediction…). It is shown but not
     // written into the buffer until the IME commits it.
@@ -5545,6 +7950,11 @@ fn soft_text_field_styled(
             let local = Vec2::new(pos.x - galley_pos.x, pos.y - galley_pos.y);
             caret = galley.cursor_from_pos(local).ccursor.index.min(text.chars().count());
         }
+        // An explicit tap is the authoritative "raise the keyboard" request:
+        // it also clears a previous user-initiated dismiss, which a mere focus
+        // change cannot do.
+        #[cfg(target_os = "android")]
+        ime::focus(id.value(), text.as_str(), caret, style.numeric);
     }
 
     let mut changed = false;
@@ -5670,25 +8080,37 @@ fn soft_text_field_styled(
     });
 
     // ---- paint ------------------------------------------------------------
-    let focused = focused_now || sticky;
-    let bg = if focused || style.border_color.is_some() {
-        SURFACE
+    let focused = focused_now || sticky || ime_active;
+    if style.underline {
+        // The 用户管理 popup uses bare underlined values, not boxed fields.
+        ui.painter().line_segment(
+            [
+                Pos2::new(rect.left(), rect.bottom() - 1.0),
+                Pos2::new(rect.right(), rect.bottom() - 1.0),
+            ],
+            Stroke::new(1.0, USER_UNDERLINE),
+        );
     } else {
-        Color32::from_rgb(248, 247, 241)
-    };
-    let stroke = if let Some(color) = style.border_color {
-        Stroke::new(1.6_f32, color)
-    } else if focused {
-        Stroke::new(1.6_f32, style.focus_color)
-    } else {
-        Stroke::new(1.0_f32, BORDER)
-    };
-    ui.painter()
-        .rect(rect, style.radius, bg, stroke, egui::StrokeKind::Inside);
+        let bg = if focused || style.border_color.is_some() {
+            SURFACE
+        } else {
+            Color32::from_rgb(248, 247, 241)
+        };
+        let stroke = if let Some(color) = style.border_color {
+            Stroke::new(1.6_f32, color)
+        } else if focused {
+            Stroke::new(1.6_f32, style.focus_color)
+        } else {
+            Stroke::new(1.0_f32, BORDER)
+        };
+        ui.painter()
+            .rect(rect, style.radius, bg, stroke, egui::StrokeKind::Inside);
+    }
 
+    let clip_pad = if style.underline { 0.0 } else { 7.0 };
     let clip = Rect::from_min_max(
-        Pos2::new(rect.left() + 7.0, rect.top() + 3.0),
-        Pos2::new(rect.right() - 7.0, rect.bottom() - 3.0),
+        Pos2::new(rect.left() + clip_pad, rect.top() + 3.0),
+        Pos2::new(rect.right() - clip_pad, rect.bottom() - 3.0),
     );
     let painter = ui.painter().with_clip_rect(clip);
 
@@ -5747,7 +8169,7 @@ fn soft_text_field_styled(
             // The Java bridge owns the IME: it focuses a 1x1 view that has a
             // real InputConnection. winit's own IME plumbing has no connection
             // on a NativeActivity and would just fight over the focus.
-            ime::want(id.value(), text, caret);
+            ime::want(id.value(), text, caret, style.numeric);
             // The scroll area shrinks by the keyboard's height, so simply asking
             // it to reveal the field is enough to keep it above the keyboard.
             // Re-run on focus gain and whenever that height changes, and leave
@@ -6419,6 +8841,83 @@ fn chance_place_prize(rules: &Rules, number: &str, quantity: u32, place: usize) 
 }
 
 #[cfg(test)]
+mod order_enter_tests {
+    use super::*;
+
+    /// Enter reaches the order page from three places: the field's own submit
+    /// flag, the injected egui key event, and the direct Android IME channel.
+    /// They must collapse to ONE request per frame, otherwise one key press
+    /// would add the same number twice.
+    #[test]
+    fn enter_channels_collapse_to_one_submit() {
+        let combos = [
+            (false, false, false, false),
+            (true, false, false, true),
+            (false, true, false, true),
+            (false, false, true, true),
+            (true, true, false, true),
+            (true, false, true, true),
+            (false, true, true, true),
+            (true, true, true, true),
+        ];
+        for (field, key_event, ime, expected) in combos {
+            assert_eq!(
+                App::order_submit_requested(field, key_event, ime),
+                expected,
+                "field={field} key={key_event} ime={ime}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod monthly_tests {
+    use super::*;
+
+    #[test]
+    fn chinese_month_names_map_to_calendar_months() {
+        assert_eq!(month_index("一月"), 1);
+        assert_eq!(month_index("六月"), 6);
+        assert_eq!(month_index("十二月"), 12);
+        assert_eq!(month_index("未知"), 12, "an unknown label falls back to December");
+        assert_eq!(month_prefix("2026", 1), "2026-01");
+        assert_eq!(month_prefix("2026", 12), "2026-12");
+    }
+
+    #[test]
+    fn balance_is_sales_minus_winnings_and_commission() {
+        let december = MonthlyTotals {
+            sales: 962.0,
+            winnings: 442.0,
+            commission: 127.56,
+        };
+        assert!((december.expense() - 569.56).abs() < 1e-9);
+        assert!((december.balance() - 392.44).abs() < 1e-9);
+
+        let mut year = MonthlyTotals::default();
+        year.add(december);
+        year.add(MonthlyTotals {
+            sales: 100.0,
+            winnings: 20.0,
+            commission: 5.0,
+        });
+        assert!((year.sales - 1062.0).abs() < 1e-9);
+        assert!((year.expense() - 594.56).abs() < 1e-9);
+        assert!((year.balance() - 467.44).abs() < 1e-9);
+    }
+
+    #[test]
+    fn monthly_figures_keep_two_decimals_without_negative_zero() {
+        assert_eq!(balboa(962.0), "B/. 962.00");
+        assert_eq!(balboa(39396.5), "B/. 39396.50");
+        assert_eq!(balboa(-0.001), "B/. 0.00");
+        assert_eq!(monthly_figure(-383.27), "-383.27");
+        assert_eq!(monthly_figure(0.0), "0.00");
+        assert_eq!(monthly_figure(-0.001), "0.00");
+    }
+}
+
+#[cfg(test)]
 mod prize_tests {
     use super::*;
 
@@ -6803,7 +9302,7 @@ mod field_tests {
                         &mut draft,
                         "",
                         false,
-                        FieldStyle::new().height(40.0).mono_size(18.0),
+                        FieldStyle::new().height(40.0).mono_size(18.0).numeric(),
                     );
                 });
             });
@@ -6956,45 +9455,70 @@ fn paint_qr(painter: &egui::Painter, c: Pos2) {
 }
 
 /// Faint LNB-style lottery mark in the middle of the ticket canvas.
-fn paint_lnb_watermark(painter: &egui::Painter, c: Pos2) {
-    let box_r = Rect::from_center_size(c, Vec2::splat(132.0));
+///
+/// `scale` shrinks the whole mark when the keyboard has squeezed the canvas:
+/// a fixed 132pt box would otherwise spill over the header and the tool row.
+fn paint_lnb_watermark(painter: &egui::Painter, c: Pos2, scale: f32) {
+    let s = scale;
+    let box_r = Rect::from_center_size(c, Vec2::splat(132.0 * s));
     painter.rect_filled(box_r, 0.0, Color32::from_rgb(230, 230, 230));
     painter.circle_stroke(
-        Pos2::new(c.x - 22.0, c.y + 6.0),
-        42.0,
-        Stroke::new(14.0_f32, Color32::from_rgb(205, 208, 222)),
+        Pos2::new(c.x - 22.0 * s, c.y + 6.0 * s),
+        42.0 * s,
+        Stroke::new(14.0 * s, Color32::from_rgb(205, 208, 222)),
     );
     painter.circle_stroke(
-        Pos2::new(c.x + 4.0, c.y + 6.0),
-        34.0,
-        Stroke::new(13.0_f32, Color32::from_rgb(236, 208, 208)),
+        Pos2::new(c.x + 4.0 * s, c.y + 6.0 * s),
+        34.0 * s,
+        Stroke::new(13.0 * s, Color32::from_rgb(236, 208, 208)),
     );
     painter.circle_filled(
-        Pos2::new(c.x + 30.0, c.y - 4.0),
-        33.0,
+        Pos2::new(c.x + 30.0 * s, c.y - 4.0 * s),
+        33.0 * s,
         Color32::from_rgb(220, 220, 220),
     );
     painter.text(
-        Pos2::new(c.x + 30.0, c.y - 8.0),
+        Pos2::new(c.x + 30.0 * s, c.y - 8.0 * s),
         Align2::CENTER_CENTER,
         "LNB",
-        FontId::proportional(21.0),
+        FontId::proportional(21.0 * s),
         Color32::from_rgb(160, 170, 200),
     );
     painter.text(
-        Pos2::new(c.x + 30.0, c.y + 20.0),
+        Pos2::new(c.x + 30.0 * s, c.y + 20.0 * s),
         Align2::CENTER_CENTER,
         "1919",
-        FontId::proportional(9.0),
+        FontId::proportional(9.0 * s),
         Color32::from_rgb(180, 180, 180),
     );
     painter.text(
-        Pos2::new(c.x - 52.0, c.y + 36.0),
+        Pos2::new(c.x - 52.0 * s, c.y + 36.0 * s),
         Align2::LEFT_CENTER,
         "PANAMA",
-        FontId::proportional(9.0),
+        FontId::proportional(9.0 * s),
         Color32::WHITE,
     );
+}
+
+/// Small tilted pencil used by the 用户管理 rows.
+fn paint_user_pencil(painter: &egui::Painter, c: Pos2, s: f32) {
+    let tail = Pos2::new(c.x - 8.0 * s, c.y + 8.0 * s);
+    let head = Pos2::new(c.x + 6.0 * s, c.y - 6.0 * s);
+    painter.line_segment([tail, head], Stroke::new(4.2 * s, INK));
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(c.x + 4.0 * s, c.y - 4.0 * s),
+            Pos2::new(c.x + 10.0 * s, c.y - 10.0 * s),
+            Pos2::new(c.x + 8.5 * s, c.y - 1.5 * s),
+        ],
+        INK,
+        Stroke::NONE,
+    ));
+}
+
+/// Numeric popup entries are free-form strings; an invalid value means zero.
+fn parse_user_u32(value: &str) -> u32 {
+    value.trim().parse::<u32>().unwrap_or(0)
 }
 
 fn paint_cross(painter: &egui::Painter, c: Pos2, r: f32, color: Color32) {
@@ -7048,6 +9572,12 @@ fn paint_outline_button(
         FontId::proportional(size),
         color,
     );
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+
     #[test]
     fn draw_cutoff_is_15_00_local() {
         assert_eq!(deadline_delta(0), 15 * 3_600, "midnight -> 15 hours left");
@@ -7056,5 +9586,431 @@ fn paint_outline_button(
         assert_eq!(deadline_delta(15 * 3_600), 0);
         assert_eq!(deadline_delta(15 * 3_600 + 1), -1, "after the draw it is closed");
     }
+}
 
+#[cfg(test)]
+mod persist_tests {
+    use super::*;
+
+    fn outbox_db() -> Connection {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE sync_outbox(
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tbl TEXT NOT NULL,
+                    pk TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                );",
+            )
+            .unwrap();
+        connection
+    }
+
+    fn sample_order(id: &str, quantity: u32) -> Order {
+        Order {
+            id: id.to_owned(),
+            date: "2026-12-14 10:00".to_owned(),
+            seller: "林海".to_owned(),
+            customer: "张三".to_owned(),
+            tickets: vec![Ticket {
+                number: "13".to_owned(),
+                kind: TicketKind::TwoDigit,
+                quantity,
+            }],
+            total: 0.25 * quantity as f64,
+            commission: 0.0,
+            redeemed: false,
+        }
+    }
+
+    fn outbox_rows(connection: &Connection, tbl: &str) -> Vec<String> {
+        let mut stmt = connection
+            .prepare("SELECT payload FROM sync_outbox WHERE tbl = ?1 ORDER BY seq")
+            .unwrap();
+        let rows = stmt
+            .query_map([tbl], |row| row.get::<_, String>(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        rows
+    }
+
+    #[test]
+    fn sync_outbox_carries_new_order_and_tickets() {
+        let connection = outbox_db();
+        let rules = Rules::default();
+        record_sync_changes(
+            &connection,
+            None,
+            &rules,
+            &[sample_order("127-9001", 2)],
+            &[],
+            &[],
+            1_700_000_000_000,
+        );
+        let orders = outbox_rows(&connection, "orders");
+        let tickets = outbox_rows(&connection, "tickets");
+        assert_eq!(orders.len(), 1, "首次同步要把整张订单入队");
+        assert!(orders[0].contains("127-9001"));
+        assert!(orders[0].contains("\"updated_at\":1700000000000"));
+        assert_eq!(tickets.len(), 1);
+        assert!(tickets[0].contains("\"quantity\":2"));
+    }
+
+    #[test]
+    fn sync_outbox_emits_tombstones_for_removed_order() {
+        let connection = outbox_db();
+        let rules = Rules::default();
+        let order = sample_order("127-9002", 1);
+        let prev = PersistedState {
+            rules: rules.clone(),
+            orders: vec![order],
+            sellers: Vec::new(),
+            stores: Vec::new(),
+        };
+        // 订单被整单删除：订单和它的票都要留墓碑。
+        record_sync_changes(&connection, Some(&prev), &rules, &[], &[], &[], 1_700_000_000_500);
+        let orders = outbox_rows(&connection, "orders");
+        let tickets = outbox_rows(&connection, "tickets");
+        assert_eq!(orders.len(), 1);
+        assert!(orders[0].contains("\"deleted\":1"));
+        assert_eq!(tickets.len(), 1);
+        assert!(tickets[0].contains("\"deleted\":1"));
+    }
+
+    #[test]
+    fn sync_outbox_dedupes_repeated_edits() {
+        let connection = outbox_db();
+        let rules = Rules::default();
+        let first = sample_order("127-9003", 1);
+        let mut second = first.clone();
+        second.tickets[0].quantity = 3;
+        second.total = 0.75;
+        let mut prev = PersistedState {
+            rules: rules.clone(),
+            orders: vec![first],
+            sellers: Vec::new(),
+            stores: Vec::new(),
+        };
+        record_sync_changes(&connection, Some(&prev), &rules, &[second.clone()], &[], &[], 1);
+        // 同一行第二次修改不应该排队两次。
+        prev.orders = vec![second.clone()];
+        record_sync_changes(&connection, Some(&prev), &rules, &[second], &[], &[], 2);
+        assert_eq!(outbox_rows(&connection, "orders").len(), 1);
+        assert_eq!(outbox_rows(&connection, "tickets").len(), 1);
+    }
+
+    #[test]
+    fn sync_outbox_pushes_rules_only_when_changed() {
+        let connection = outbox_db();
+        let rules = Rules::default();
+        let prev = PersistedState {
+            rules: rules.clone(),
+            orders: Vec::new(),
+            sellers: Vec::new(),
+            stores: Vec::new(),
+        };
+        record_sync_changes(&connection, Some(&prev), &rules, &[], &[], &[], 1);
+        assert!(outbox_rows(&connection, "settings").is_empty(), "规则没变就不该推送");
+        let mut changed = rules.clone();
+        changed.drawn_first = "1234".to_owned();
+        record_sync_changes(&connection, Some(&prev), &changed, &[], &[], &[], 2);
+        let settings = outbox_rows(&connection, "settings");
+        assert_eq!(settings.len(), 1);
+        assert!(settings[0].contains("1234"));
+    }
+
+    fn sample_state() -> PersistedState {
+        let rules = Rules::default();
+        PersistedState {
+            orders: seed_orders(&rules),
+            sellers: seed_sellers(),
+            stores: seed_stores(),
+            rules,
+        }
+    }
+
+    #[test]
+    fn unchanged_state_skips_the_rewrite() {
+        let state = sample_state();
+        assert!(persisted_state_unchanged(
+            &state,
+            &state.rules,
+            &state.orders,
+            &state.sellers,
+            &state.stores,
+        ));
+    }
+
+    /// Every table written by persist() must be part of the comparison,
+    /// otherwise a change would never reach disk again.
+    #[test]
+    fn any_written_field_change_triggers_a_write() {
+        let state = sample_state();
+        let mut rules = state.rules.clone();
+        rules.price_two += 0.01;
+        assert!(!persisted_state_unchanged(
+            &state,
+            &rules,
+            &state.orders,
+            &state.sellers,
+            &state.stores,
+        ));
+
+        let mut orders = state.orders.clone();
+        if let Some(first) = orders.first_mut() {
+            first.total += 1.0;
+        }
+        assert!(!persisted_state_unchanged(
+            &state,
+            &state.rules,
+            &orders,
+            &state.sellers,
+            &state.stores,
+        ));
+
+        let mut sellers = state.sellers.clone();
+        if let Some(first) = sellers.first_mut() {
+            first.active = !first.active;
+        }
+        assert!(!persisted_state_unchanged(
+            &state,
+            &state.rules,
+            &state.orders,
+            &sellers,
+            &state.stores,
+        ));
+
+        let mut stores = state.stores.clone();
+        if let Some(first) = stores.first_mut() {
+            first.monthly_sales += 1.0;
+        }
+        assert!(!persisted_state_unchanged(
+            &state,
+            &state.rules,
+            &state.orders,
+            &state.sellers,
+            &stores,
+        ));
+    }
+}
+
+#[cfg(test)]
+mod user_tests {
+    use super::*;
+
+    #[test]
+    fn seeded_accounts_match_the_reference_header() {
+        let users = seed_manage_users();
+        assert_eq!(users.len(), 3);
+        assert_eq!(allocated_limit(&users, 2), 600);
+        assert_eq!(allocated_limit(&users, 4), 30);
+        assert_eq!(USER_LIMIT_CAP_TWO, 20_000);
+        assert_eq!(USER_LIMIT_CAP_FOUR, 100);
+        assert!(!users[0].active, "YAJAYRA is the red-dot account");
+        assert!(users[1].active);
+    }
+
+    #[test]
+    fn setting_a_quota_updates_or_appends() {
+        let mut users = seed_manage_users();
+        users[0].set_limit(2, 350);
+        assert_eq!(users[0].limit_for(2), 350);
+        assert_eq!(allocated_limit(&users, 2), 750);
+        users[0].set_limit(3, 50);
+        assert_eq!(users[0].limit_for(3), 50);
+        assert_eq!(users[0].limits.iter().map(|l| l.digits).collect::<Vec<_>>(), vec![2, 3, 4]);
+    }
+
+    #[test]
+    fn popup_numbers_tolerate_bad_input() {
+        assert_eq!(parse_user_u32(" 200 "), 200);
+        assert_eq!(parse_user_u32(""), 0);
+        assert_eq!(parse_user_u32("abc"), 0);
+    }
+
+    #[test]
+    fn user_management_is_in_the_drawer() {
+        let menu = Page::menu();
+        assert_eq!(menu.len(), 9);
+        assert!(menu.contains(&Page::UserManagement));
+        assert_eq!(Page::UserManagement.menu_label(), "用户管理");
+    }
+}
+
+#[cfg(test)]
+mod role_tests {
+    use super::*;
+
+    #[test]
+    fn admin_sees_all_pages_employee_only_sales_pages() {
+        let admin = Page::menu_for(AccountRole::Admin);
+        let employee = Page::menu_for(AccountRole::Employee);
+        assert_eq!(admin.len(), 9);
+        assert_eq!(employee.len(), 6);
+        for page in [Page::UserManagement, Page::MonthlySummary, Page::Winners] {
+            assert!(page.admin_only());
+            assert!(page.allowed(AccountRole::Admin));
+            assert!(!page.allowed(AccountRole::Employee));
+            assert!(!employee.contains(&page));
+        }
+        assert!(employee.iter().all(|page| !page.admin_only()));
+        assert_eq!(AccountRole::from_str("admin"), AccountRole::Admin);
+        assert_eq!(AccountRole::from_str("employee"), AccountRole::Employee);
+    }
+
+    #[test]
+    fn every_managed_profile_has_an_employee_login_row() {
+        let accounts = seed_accounts();
+        assert_eq!(accounts.len(), 4);
+        assert_eq!(accounts[0].role, AccountRole::Admin);
+        assert!(accounts[1..].iter().all(|a| a.role == AccountRole::Employee));
+        for user in seed_manage_users() {
+            assert!(
+                accounts
+                    .iter()
+                    .any(|a| a.username == user.account && a.role == AccountRole::Employee),
+                "missing employee login for {}",
+                user.account
+            );
+        }
+    }
+
+    #[test]
+    fn authentication_resolves_the_role() {
+        let accounts = seed_accounts();
+        assert_eq!(
+            authenticate_accounts(&accounts, "admin", "123456").unwrap().role,
+            AccountRole::Admin
+        );
+        assert_eq!(
+            authenticate_accounts(&accounts, "c002", "123456").unwrap().role,
+            AccountRole::Employee
+        );
+        assert!(authenticate_accounts(&accounts, "c002", "wrong").is_none());
+    }
+
+    #[test]
+    fn account_hierarchy_round_trips_and_cascades() {
+        let connection = Connection::open_in_memory().unwrap();
+        init_schema(&connection);
+        for (index, account) in seed_accounts().iter().enumerate() {
+            connection
+                .execute(
+                    "INSERT INTO accounts(username, password, store, role, position)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        account.username,
+                        account.password,
+                        account.store,
+                        account.role.as_str(),
+                        index as i64
+                    ],
+                )
+                .unwrap();
+        }
+        for (index, user) in seed_manage_users().iter().enumerate() {
+            connection
+                .execute(
+                    "INSERT INTO manage_users(account, name, commission, license_start,
+                     license_end, active, position) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        user.account,
+                        user.name,
+                        user.commission,
+                        user.license_start,
+                        user.license_end,
+                        user.active as i64,
+                        index as i64
+                    ],
+                )
+                .unwrap();
+            for limit in &user.limits {
+                connection
+                    .execute(
+                        "INSERT INTO user_limits(account, digits, limit_value) VALUES (?1, ?2, ?3)",
+                        params![user.account, limit.digits, limit.limit],
+                    )
+                    .unwrap();
+            }
+        }
+        let accounts = load_accounts(Some(&connection));
+        let users = load_manage_users(Some(&connection));
+        assert_eq!(accounts.len(), 4);
+        assert_eq!(users.len(), 3);
+        assert_eq!(allocated_limit(&users, 2), 600);
+        assert_eq!(allocated_limit(&users, 4), 30);
+
+        // Deleting a parent login must cascade to its profile and quotas.
+        connection
+            .execute("DELETE FROM accounts WHERE username='c002'", [])
+            .unwrap();
+        let remaining = load_manage_users(Some(&connection));
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(allocated_limit(&remaining, 2), 400);
+        let orphan_limits: i64 = connection
+            .query_row("SELECT COUNT(*) FROM user_limits", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(orphan_limits, 4, "only the two surviving profiles keep quotas");
+    }
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+
+    fn order(id: &str, date: &str) -> Order {
+        Order {
+            id: id.to_owned(),
+            date: date.to_owned(),
+            seller: "陈晨".to_owned(),
+            customer: "现场客户".to_owned(),
+            tickets: vec![Ticket {
+                kind: TicketKind::TwoDigit,
+                number: "13".to_owned(),
+                quantity: 3,
+            }],
+            total: 0.75,
+            commission: 0.375,
+            redeemed: false,
+        }
+    }
+
+    #[test]
+    fn order_no_is_stable_and_shaped_like_the_reference() {
+        let a = order_no(&order("127-0187", "2026-12-11 20:33:51"));
+        assert_eq!(a.len(), 13);
+        assert!(a.starts_with('g'));
+        assert!(a[1..].chars().all(|c| c.is_ascii_digit()));
+        assert_eq!(a, order_no(&order("127-0187", "2026-12-11 20:33:51")));
+        assert_ne!(a, order_no(&order("127-0188", "2026-12-11 20:33:51")));
+    }
+
+    #[test]
+    fn qr_matrix_has_three_finder_patterns_and_is_deterministic() {
+        let m = qr_matrix(12345);
+        assert_eq!(m.len(), 25);
+        assert!(m.iter().all(|row| row.len() == 25));
+        for (ox, oy) in [(0, 0), (18, 0), (0, 18)] {
+            for dy in 0..7 {
+                for dx in 0..7 {
+                    let edge = dx == 0 || dx == 6 || dy == 0 || dy == 6;
+                    let core = dx >= 2 && dx <= 4 && dy >= 2 && dy <= 4;
+                    assert_eq!(m[oy + dy][ox + dx], edge || core, "finder at {ox},{oy}");
+                }
+            }
+        }
+        assert_eq!(m, qr_matrix(12345));
+        assert_ne!(m, qr_matrix(54321));
+    }
+
+    #[test]
+    fn aviso_text_matches_the_reference() {
+        assert_eq!(AVISO_LINES.len(), 10);
+        assert_eq!(AVISO_LINES[0], "Revise su comprobante al ser");
+        assert_eq!(AVISO_LINES[6], "reclamar y querer cobrar.");
+        assert_eq!(AVISO_LINES[9], "NO SERA PAGADO");
+    }
 }

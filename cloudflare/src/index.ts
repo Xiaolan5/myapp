@@ -1,0 +1,275 @@
+/**
+ * 三标捞多D 云同步后端（Cloudflare Worker + D1）
+ *
+ * 设计原则：本地 SQLite 是权威数据源，云端只做汇聚与分发。
+ * 同步模型：按行 last-write-wins（updated_at 毫秒时间戳），软删除（deleted=1）。
+ *
+ * 认证：所有 /v1/* 需要 `Authorization: Bearer <SYNC_TOKEN>`。
+ *       SYNC_TOKEN 用 `wrangler secret put SYNC_TOKEN` 设置，不落在代码里。
+ *
+ * 接口：
+ *   GET  /                      概览页（各表行数）
+ *   GET  /v1/health             健康检查
+ *   POST /v1/push               推送变更
+ *   GET  /v1/pull?since=<ms>    拉取增量
+ *   POST /v1/devices/register   登记设备
+ */
+
+type Env = { DB: any; SYNC_TOKEN?: string };
+
+type TableMeta = { pk: string[]; cols: string[] };
+
+/** 与 schema.sql / 本地 SQLite 保持一致；cols 不含三个同步列 */
+const TABLES: Record<string, TableMeta> = {
+  accounts: { pk: ['username'], cols: ['username', 'password', 'store', 'role', 'position'] },
+  manage_users: {
+    pk: ['account'],
+    cols: ['account', 'name', 'commission', 'license_start', 'license_end', 'active', 'position'],
+  },
+  user_limits: { pk: ['account', 'digits'], cols: ['account', 'digits', 'limit_value'] },
+  orders: {
+    pk: ['id'],
+    cols: ['id', 'date', 'seller', 'customer', 'total', 'commission', 'redeemed'],
+  },
+  tickets: { pk: ['order_id', 'kind', 'number'], cols: ['order_id', 'kind', 'number', 'quantity'] },
+  sellers: { pk: ['name'], cols: ['name', 'store', 'commission_rate', 'active'] },
+  stores: { pk: ['name'], cols: ['name', 'manager', 'license_end', 'monthly_sales'] },
+  settings: { pk: ['key'], cols: ['key', 'value'] },
+};
+
+const SYNC_COLS = ['updated_at', 'deleted', 'device_id'];
+const PULL_LIMIT = 2000;
+const CHUNK = 40;
+
+const cors = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
+  'Access-Control-Allow-Headers': 'Authorization,Content-Type',
+};
+
+function json(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: { 'Content-Type': 'application/json; charset=utf-8', ...cors },
+  });
+}
+
+/** 定长比较，避免 token 逐字节泄露长度信息 */
+function sameToken(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+function authorized(req: Request, env: Env): boolean {
+  const expected = env.SYNC_TOKEN;
+  if (!expected) return false; // 未配置 secret 时全部拒绝，避免裸奔
+  const header = req.headers.get('Authorization') || '';
+  const match = header.match(/^Bearer\s+(.+)$/i);
+  if (!match) return false;
+  return sameToken(match[1].trim(), expected);
+}
+
+function upsertSql(table: string, meta: TableMeta): string {
+  const cols = [...meta.cols, ...SYNC_COLS];
+  const placeholders = cols.map((_, i) => `?${i + 1}`).join(', ');
+  const updates = cols
+    .filter((c) => !meta.pk.includes(c))
+    .map((c) => `${c} = excluded.${c}`)
+    .join(', ');
+  return (
+    `INSERT INTO ${table} (${cols.join(', ')}) VALUES (${placeholders}) ` +
+    `ON CONFLICT(${meta.pk.join(', ')}) DO UPDATE SET ${updates} ` +
+    `WHERE excluded.updated_at > ${table}.updated_at`
+  );
+}
+
+function normalizeRow(table: string, meta: TableMeta, raw: any, deviceId: string, now: number) {
+  const row: any = {};
+  for (const col of meta.cols) {
+    if (raw[col] === undefined) throw new Error(`${table}.${col} 缺失`);
+    row[col] = raw[col];
+  }
+  const updatedAt = Number(raw.updated_at ?? now);
+  if (!Number.isFinite(updatedAt) || updatedAt <= 0) {
+    throw new Error(`${table}.updated_at 非法`);
+  }
+  row.updated_at = Math.floor(updatedAt);
+  row.deleted = raw.deleted ? 1 : 0;
+  row.device_id = String(raw.device_id || deviceId || '').slice(0, 64);
+  return row;
+}
+
+async function push(req: Request, env: Env): Promise<Response> {
+  let body: any;
+  try {
+    body = await req.json();
+  } catch {
+    return json({ ok: false, error: '请求体不是合法 JSON' }, 400);
+  }
+  const deviceId = String(body?.device_id || '').slice(0, 64);
+  const changes = body?.changes;
+  if (!changes || typeof changes !== 'object') {
+    return json({ ok: false, error: '缺少 changes 对象' }, 400);
+  }
+
+  const now = Date.now();
+  const statements: any[] = [];
+  const applied: Record<string, number> = {};
+  const rejected: Record<string, string> = {};
+
+  for (const [table, rows] of Object.entries<any>(changes)) {
+    const meta = TABLES[table];
+    if (!meta) {
+      rejected[table] = '未知表';
+      continue;
+    }
+    if (!Array.isArray(rows)) {
+      rejected[table] = '不是数组';
+      continue;
+    }
+    const sql = upsertSql(table, meta);
+    let count = 0;
+    for (const raw of rows) {
+      try {
+        const row = normalizeRow(table, meta, raw, deviceId, now);
+        const values = [...meta.cols, ...SYNC_COLS].map((c) => row[c]);
+        statements.push(env.DB.prepare(sql).bind(...values));
+        count += 1;
+      } catch (err: any) {
+        rejected[`${table}:${JSON.stringify(raw).slice(0, 80)}`] = String(err?.message || err);
+      }
+    }
+    applied[table] = count;
+  }
+
+  let written = 0;
+  for (let i = 0; i < statements.length; i += CHUNK) {
+    const batch = statements.slice(i, i + CHUNK);
+    try {
+      await env.DB.batch(batch);
+      written += batch.length;
+    } catch (err: any) {
+      // 整批失败时逐条重试，定位具体坏行，避免一条脏数据拖累整批
+      for (const stmt of batch) {
+        try {
+          await stmt.run();
+          written += 1;
+        } catch (inner: any) {
+          rejected[`batch:${String(inner?.message || inner).slice(0, 120)}`] = '写入失败';
+        }
+      }
+    }
+  }
+
+  if (deviceId) {
+    await env.DB.prepare(
+      `INSERT INTO devices (id, name, platform, last_seen, created_at) VALUES (?1, ?2, ?3, ?4, ?4)
+       ON CONFLICT(id) DO UPDATE SET last_seen = excluded.last_seen,
+        name = CASE WHEN excluded.name <> '' THEN excluded.name ELSE devices.name END,
+        platform = CASE WHEN excluded.platform <> '' THEN excluded.platform ELSE devices.platform END`,
+    )
+      .bind(
+        deviceId,
+        String(body?.device_name || '').slice(0, 64),
+        String(body?.platform || '').slice(0, 32),
+        now,
+      )
+      .run();
+  }
+
+  return json({ ok: true, server_time: now, written, applied, rejected });
+}
+
+async function pull(url: URL, env: Env): Promise<Response> {
+  const since = Math.max(0, Number(url.searchParams.get('since') || '0') || 0);
+  const changes: Record<string, any[]> = {};
+  const counts: Record<string, number> = {};
+  let nextSince = since;
+
+  for (const [table, meta] of Object.entries(TABLES)) {
+    const { results } = await env.DB.prepare(
+      `SELECT * FROM ${table} WHERE updated_at > ?1 ORDER BY updated_at ASC, ${meta.pk
+        .map((p) => `${p} ASC`)
+        .join(', ')} LIMIT ?2`,
+    )
+      .bind(since, PULL_LIMIT)
+      .all();
+    const rows = results || [];
+    changes[table] = rows.map((r: any) => ({ ...r, deleted: r.deleted ? 1 : 0 }));
+    counts[table] = rows.length;
+    for (const r of rows) {
+      if (r.updated_at > nextSince) nextSince = r.updated_at;
+    }
+  }
+
+  return json({ ok: true, server_time: Date.now(), since, next_since: nextSince, counts, changes });
+}
+
+async function overview(env: Env): Promise<Response> {
+  const rows: { table: string; rows: number }[] = [];
+  for (const table of Object.keys(TABLES)) {
+    const one = await env.DB.prepare(`SELECT COUNT(*) AS n FROM ${table}`).first();
+    rows.push({ table, rows: Number(one?.n || 0) });
+  }
+  const devices = await env.DB.prepare('SELECT COUNT(*) AS n FROM devices').first();
+  const body = `<!doctype html><meta charset="utf-8">
+<title>三标捞多D 云同步</title>
+<style>
+ body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;margin:0;padding:32px;background:#f6f5f0;color:#1f1f1f}
+ h1{font-size:20px;margin:0 0 4px} p{color:#777;margin:0 0 20px;font-size:13px}
+ table{border-collapse:collapse;background:#fff;border:1px solid #e6e4dc;border-radius:8px;overflow:hidden;min-width:320px}
+ th,td{padding:9px 16px;text-align:left;font-size:13px;border-bottom:1px solid #f0eee6}
+ th{background:#faf9f4;font-weight:600} tr:last-child td{border-bottom:0}
+ code{background:#efeee7;padding:1px 5px;border-radius:4px;font-size:12px}
+</style>
+<h1>三标捞多D · 云同步后端</h1>
+<p>D1: <code>sanbiao-lite</code> · 设备 <code>${Number(devices?.n || 0)}</code> 台 · 服务器时间 ${new Date().toISOString()}</p>
+<table><tr><th>表</th><th>行数</th></tr>
+${rows.map((r) => `<tr><td>${r.table}</td><td>${r.rows}</td></tr>`).join('')}
+</table>`;
+  return new Response(body, { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+}
+
+export default {
+  async fetch(req: Request, env: Env): Promise<Response> {
+    const url = new URL(req.url);
+
+    if (req.method === 'OPTIONS') {
+      return new Response(null, { status: 204, headers: cors });
+    }
+    if (req.method === 'GET' && url.pathname === '/') {
+      return overview(env);
+    }
+    if (req.method === 'GET' && url.pathname === '/v1/health') {
+      return json({ ok: true, service: 'sanbiao-lite-sync', server_time: Date.now() });
+    }
+    if (!url.pathname.startsWith('/v1/')) {
+      return json({ ok: false, error: 'not found' }, 404);
+    }
+    if (!authorized(req, env)) {
+      return json({ ok: false, error: '未授权：缺少或错误的 Bearer token' }, 401);
+    }
+    if (req.method === 'POST' && url.pathname === '/v1/push') {
+      return push(req, env);
+    }
+    if (req.method === 'GET' && url.pathname === '/v1/pull') {
+      return pull(url, env);
+    }
+    if (req.method === 'POST' && url.pathname === '/v1/devices/register') {
+      const body: any = await req.json().catch(() => ({}));
+      const id = String(body?.id || '').slice(0, 64);
+      if (!id) return json({ ok: false, error: '缺少 id' }, 400);
+      const now = Date.now();
+      await env.DB.prepare(
+        `INSERT INTO devices (id, name, platform, last_seen, created_at) VALUES (?1, ?2, ?3, ?4, ?4)
+         ON CONFLICT(id) DO UPDATE SET last_seen = excluded.last_seen`,
+      )
+        .bind(id, String(body?.name || ''), String(body?.platform || ''), now)
+        .run();
+      return json({ ok: true, server_time: now, device: id });
+    }
+    return json({ ok: false, error: 'not found' }, 404);
+  },
+};

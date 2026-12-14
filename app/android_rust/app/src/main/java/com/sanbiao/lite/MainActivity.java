@@ -6,6 +6,7 @@ import android.os.Build;
 import android.os.Looper;
 import android.text.Editable;
 import android.text.InputType;
+import android.text.Spanned;
 import android.text.TextWatcher;
 import android.util.Log;
 import android.view.KeyEvent;
@@ -13,6 +14,8 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputConnectionWrapper;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 
@@ -40,12 +43,27 @@ public class MainActivity extends NativeActivity {
 
     private static native void onImeHeight(float height);
 
+    /** The IME went down without Rust asking (back key / keyboard hide button). */
+    private static native void onImeHidden();
+
     private static EditText sField;
 
     private static Activity sActivity;
 
     /** Guard so seeding the host from Rust does not bounce straight back. */
     private static boolean sSyncing;
+
+    /** Input type currently applied to the hidden host; -1 means "not set yet". */
+    private static int sInputType = -1;
+
+    /** Last IME inset height in logical pixels, used to detect a dismissal. */
+    private static float sLastImeHeight;
+
+    /** True only while Rust is the one lowering the keyboard. */
+    private static boolean sHiding;
+
+    /** One physical Enter press can arrive on several channels; collapse echoes. */
+    private static long sLastEnterAt;
 
     static {
         try {
@@ -61,6 +79,16 @@ public class MainActivity extends NativeActivity {
         } else if (sActivity != null) {
             sActivity.runOnUiThread(runnable);
         }
+    }
+
+    /** Report the enter key at most once per physical press (several IME paths fire). */
+    private static void reportEnter() {
+        long now = android.os.SystemClock.uptimeMillis();
+        if (now - sLastEnterAt < 80L) {
+            return;
+        }
+        sLastEnterAt = now;
+        onEnter();
     }
 
     private static void emit() {
@@ -85,7 +113,7 @@ public class MainActivity extends NativeActivity {
         }
         onText(value, cursor);
         if (enter) {
-            onEnter();
+            reportEnter();
         }
     }
 
@@ -103,14 +131,72 @@ public class MainActivity extends NativeActivity {
                 ? 1f
                 : sActivity.getResources().getDisplayMetrics().density;
         float logical = density > 0f ? bottom / density : 0f;
+        boolean wasUp = sLastImeHeight > 4f;
+        sLastImeHeight = logical;
         onImeHeight(logical);
+        if (wasUp && logical <= 4f) {
+            if (sHiding) {
+                // Rust asked for this; no state reset needed.
+                sHiding = false;
+            } else {
+                onImeHidden();
+            }
+        }
     }
 
     private static void ensureField() {
         if (sField != null || sActivity == null) {
             return;
         }
-        EditText field = new EditText(sActivity);
+        // A plain EditText loses the Enter key on many IMEs: with
+        // IME_ACTION_NONE + singleLine the key neither inserts a newline nor
+        // fires IME_ACTION_DONE, and most IMEs never send a real KeyEvent to
+        // OnKeyListener. Wrap the InputConnection so every possible channel
+        // (commitText with "\n", sendKeyEvent, performEditorAction) reports it.
+        EditText field = new EditText(sActivity) {
+            @Override
+            public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
+                InputConnection base = super.onCreateInputConnection(outAttrs);
+                if (base == null) {
+                    return null;
+                }
+                return new InputConnectionWrapper(base, false) {
+                    @Override
+                    public boolean commitText(CharSequence text, int newCursorPosition) {
+                        String raw = text == null ? "" : text.toString();
+                        boolean enter = raw.indexOf('\n') >= 0 || raw.indexOf('\r') >= 0;
+                        if (enter) {
+                            raw = raw.replace("\n", "").replace("\r", "");
+                        }
+                        boolean handled = super.commitText(raw, newCursorPosition);
+                        if (enter) {
+                            reportEnter();
+                        }
+                        return handled;
+                    }
+
+                    @Override
+                    public boolean sendKeyEvent(KeyEvent event) {
+                        if (event != null
+                                && event.getKeyCode() == KeyEvent.KEYCODE_ENTER
+                                && event.getAction() == KeyEvent.ACTION_DOWN) {
+                            reportEnter();
+                            return true;
+                        }
+                        return super.sendKeyEvent(event);
+                    }
+
+                    @Override
+                    public boolean performEditorAction(int editorAction) {
+                        // Deliberately do NOT forward to super: with an action
+                        // button the IME would also close the keyboard, which
+                        // breaks rapid entry of successive numbers.
+                        reportEnter();
+                        return true;
+                    }
+                };
+            }
+        };
         field.setSingleLine(true);
         field.setBackground(null);
         field.setAlpha(0f);
@@ -136,10 +222,17 @@ public class MainActivity extends NativeActivity {
         });
         field.setOnKeyListener((view, keyCode, event) -> {
             if (keyCode == KeyEvent.KEYCODE_ENTER && event.getAction() == KeyEvent.ACTION_DOWN) {
-                        onEnter();
+                reportEnter();
                 return true;
             }
             return false;
+        });
+        // With IME_ACTION_NONE the action id of the enter key is neither DONE
+        // nor GO, so accept every action here as well. reportEnter() collapses
+        // the several channels reporting one physical key press.
+        field.setOnEditorActionListener((view, actionId, event) -> {
+            reportEnter();
+            return true;
         });
         ViewGroup root = sActivity.findViewById(android.R.id.content);
         if (root != null) {
@@ -168,26 +261,119 @@ public class MainActivity extends NativeActivity {
         });
     }
 
-    /** Seed the host with what Rust currently shows, then raise the keyboard. */
-    public static void show(final String text, final int cursor) {
+    /**
+     * Seed the host with what Rust currently shows, then raise the keyboard.
+     *
+     * <p>{@code numeric} switches the hidden EditText to a plain number field:
+     * with TYPE_CLASS_TEXT a Chinese IME keeps a composing/candidate session even
+     * for digits, so every keystroke arrives as a composing snapshot that Rust
+     * mirrors back into the host and tears down the session - the visible "typing
+     * digits stutters" lag. A number input type makes the IME commit each digit
+     * directly.
+     */
+    public static void show(final String text, final int cursor, final boolean numeric) {
+        ui(() -> {
+            try {
+                ensureField();
+                sHiding = false;
+                final String seed = text == null ? "" : text;
+                final int type = numeric
+                        ? InputType.TYPE_CLASS_NUMBER
+                        : (InputType.TYPE_CLASS_TEXT
+                                | InputType.TYPE_TEXT_VARIATION_NORMAL
+                                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+                final boolean typeChanged = sInputType != type;
+
+                // Never setText() when the host already holds this value: doing
+                // so on every tap tears down the IME's composing session and is
+                // the main reason typing digits used to stutter.
+                String current = sField.getText() == null ? "" : sField.getText().toString();
+                if (typeChanged || !current.equals(seed)) {
+                    sSyncing = true;
+                    try {
+                        if (typeChanged) {
+                            sField.setInputType(type);
+                            sInputType = type;
+                        }
+                        sField.setText(seed);
+                    } finally {
+                        sSyncing = false;
+                    }
+                }
+                int length = sField.getText() == null ? 0 : sField.getText().length();
+                int at = cursor < 0 || cursor > length ? length : cursor;
+                sField.setSelection(at);
+                if (!sField.isFocused()) {
+                    sField.requestFocus();
+                }
+                // requestFocus() takes effect after this callback returns. Asking
+                // the IME immediately can silently return false and leave the
+                // keyboard down ("sometimes tapping a field does nothing").
+                sField.post(() -> raiseIme(typeChanged, 0));
+            } catch (Throwable t) {
+                Log.e(TAG, "show failed", t);
+            }
+        });
+    }
+
+    /** Retry a few times because showSoftInput() is best-effort on some ROMs. */
+    private static void raiseIme(boolean restart, int attempt) {
+        try {
+            if (sField == null || sActivity == null) {
+                return;
+            }
+            // requestFocus() is asynchronous; showSoftInput silently returns
+            // false when the view is not the focused one yet. Wait for real
+            // focus instead of asking the IME and hoping.
+            if (!sField.isFocused()) {
+                if (attempt < 4) {
+                    sField.postDelayed(() -> raiseIme(restart, attempt + 1), 80L);
+                }
+                return;
+            }
+            InputMethodManager manager =
+                    (InputMethodManager) sActivity.getSystemService(Activity.INPUT_METHOD_SERVICE);
+            if (manager == null) {
+                return;
+            }
+            // restartInput must happen BEFORE showing, and only when the input
+            // type actually changed: doing it on every focus switch destroys the
+            // IME's composing state and makes typing feel janky.
+            if (restart && attempt == 0) {
+                manager.restartInput(sField);
+            }
+            boolean shown = manager.showSoftInput(sField, 0);
+            if (!shown && attempt < 4) {
+                sField.postDelayed(() -> raiseIme(false, attempt + 1), 80L);
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "raiseIme failed", t);
+        }
+    }
+
+    /**
+     * Mirror a programmatic Rust-side buffer change into the IME host.
+     *
+     * <p>Unlike {@link #show}, this does not request focus, show the keyboard or
+     * restart input: it only replaces the host text with sSyncing held, so the
+     * TextWatcher does not bounce the value back and an in-flight composing
+     * session is left alone. Rust also invalidates snapshots queued before the
+     * change, so a stale "123" can never replay into a freshly cleared field.
+     */
+    public static void syncText(final String text) {
         ui(() -> {
             try {
                 ensureField();
                 sSyncing = true;
-                sField.setText(text == null ? "" : text);
-                int length = sField.getText() == null ? 0 : sField.getText().length();
-                int at = cursor < 0 || cursor > length ? length : cursor;
-                sField.setSelection(at);
-                sSyncing = false;
-                sField.requestFocus();
-                InputMethodManager manager =
-                        (InputMethodManager) sActivity.getSystemService(Activity.INPUT_METHOD_SERVICE);
-                if (manager != null) {
-                    manager.showSoftInput(sField, 0);
-                    manager.restartInput(sField);
+                try {
+                    sField.setText(text == null ? "" : text);
+                    int length = sField.getText() == null ? 0 : sField.getText().length();
+                    sField.setSelection(length);
+                } finally {
+                    sSyncing = false;
                 }
             } catch (Throwable t) {
-                Log.e(TAG, "show failed", t);
+                Log.e(TAG, "syncText failed", t);
             }
         });
     }
@@ -201,6 +387,10 @@ public class MainActivity extends NativeActivity {
                 }
                 InputMethodManager manager =
                         (InputMethodManager) sActivity.getSystemService(Activity.INPUT_METHOD_SERVICE);
+                // The inset listener will see the keyboard go down. Mark this as
+                // Rust-initiated so it is not mistaken for a user dismissal.
+                sHiding = true;
+                sField.postDelayed(() -> sHiding = false, 600L);
                 if (manager != null) {
                     manager.hideSoftInputFromWindow(sField.getWindowToken(), 0);
                 }
