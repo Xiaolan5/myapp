@@ -86,6 +86,44 @@ node --no-warnings admin/server.mjs
 - 手机联调：`python scripts/prod_relay.py` + `adb reverse tcp:8791 tcp:8791`，手机端 `sync_url = http://127.0.0.1:8791`。
 - 同步走 LWW，本地有未推行时不会被远端更旧的版本覆盖；冲突以时间戳大者为准。
 
+## 安卓 APK
+
+`admin/android/` 是一个独立的 Gradle 工程，把后台装成手机 App。**它是 WebView 外壳，不是把 Node 服务塞进手机**——手机的活儿只是打开电脑/服务器上的那个网址，所以后台必须能被手机访问到。
+
+```powershell
+# 出包（约 45 秒，离线复用 app/tools 里的 JDK17 + Gradle 缓存）
+powershell -ExecutionPolicy Bypass -File .\admin\build-admin-apk.ps1
+# 产物：sanbiao-admin-0.1.0.apk
+```
+
+首次启动只有一屏配置：
+
+- 手填地址，例如 `http://192.168.1.5:8788`（不带端口会自动补 8788）
+- 或点「自动查找局域网后台」，扫本机所在 /24 网段的 8788 端口
+- 连上后地址会记住，下次直接进；连不上时底部红条提供「重试 / 换地址」
+
+### 前提：手机必须真的能访问到后台
+
+这是最容易踩空的一步。把电脑和手机放到**同一个子网**才算通：
+
+| 场景 | 做法 |
+| --- | --- |
+| 店里/家里有 WiFi | 电脑和手机连同一台路由器（电脑有无线网卡就别用有线） |
+| 临时演示、外出 | 手机开热点，电脑连这个热点 |
+| 想随时随地用 | 把后台部署到有公网地址的服务器，或 Cloudflare Tunnel 映射本机 |
+
+判断方法：后台日志会打印监听地址，`--host 0.0.0.0` 才能被局域网访问（默认 `127.0.0.1` 只有本机能连）。
+
+```bash
+node --no-warnings admin/server.mjs --host 0.0.0.0   # 局域网可访问
+```
+
+如果电脑的 IP 和手机不在同一段（例如电脑 `192.248.210.x`、手机 `192.168.1.x`），自动查找一定扫不到，属于网络不通，不是 App 的问题。
+
+### 装上被 MIUI 拦
+
+小米/红米会直接返回 `INSTALL_FAILED_USER_RESTRICTED`。打开 **设置 → 更多设置 → 开发者选项 → USB 安装**（可能需要登录小米账号），然后重新 `adb install -r` 即可。
+
 ## 安全须知
 
 - 只在本机或内网跑，**不要直接把 8788 端口暴露到公网**（无 HTTPS、会话 Cookie 无 Secure）。
@@ -96,13 +134,19 @@ node --no-warnings admin/server.mjs
 
 ```
 admin/
-├── server.mjs        # 服务端：路由、鉴权、SQLite、静态文件
-├── sync.mjs          # 云同步：拆行/拼行、push、pull、出网（curl/fetch）
-├── schema.sql        # admins / members / audit_log / sync_outbox / sync_state
-├── start.cmd         # 双击启动
+├── server.mjs          # 服务端：路由、鉴权、SQLite、静态文件
+├── sync.mjs            # 云同步：拆行/拼行、push、pull、出网（curl/fetch）
+├── schema.sql          # admins / members / audit_log / sync_outbox / sync_state
+├── start.cmd           # 双击启动
+├── build-admin-apk.ps1 # 打安卓包
 ├── public/
-│   ├── index.html    # 登录页 + 后台布局 + 弹窗 + 云同步页
+│   ├── index.html      # 登录页 + 后台布局 + 弹窗 + 云同步页
 │   ├── style.css
 │   └── app.js
-└── data/             # 运行时生成（admin.db / sync.json / secret.key，不入库）
+├── android/            # 安卓外壳工程（纯 Java + WebView，零第三方依赖）
+│   └── app/src/main/
+│       ├── AndroidManifest.xml
+│       ├── java/com/sanbiao/admin/MainActivity.java
+│       └── res/drawable/ic_launcher.xml
+└── data/               # 运行时生成（admin.db / sync.json / secret.key，不入库）
 ```

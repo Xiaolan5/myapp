@@ -53,6 +53,11 @@ checks/
 # ------------------------------------------------------------ 后台管理（admin/）
 # 本地库、会话密钥与首次启动的初始账号都不入库
 /admin/data/
+# 安卓外壳的构建产物（APK 本身由根目录 **/*.apk 统一忽略）
+/admin/android/build/
+/admin/android/app/build/
+/admin/android/.gradle/
+/admin/android/local.properties
 
 # ------------------------------------------- 逆向取证工作区（与产品代码无关）
 /investigation.cany/
