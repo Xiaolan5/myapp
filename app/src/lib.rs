@@ -820,7 +820,7 @@ impl Page {
             Self::Orders => "搜索、核对与管理已保存的订单",
             Self::Redeem => "处理中奖订单的兑奖状态",
             Self::Winners => "录入开奖号码并查看当前中奖结果",
-            Self::People => "维护销售人员和门店资料",
+            Self::People => "查看后台同步的销售人员和门店资料",
             Self::Settings => "集中调整价格、限量、赔率与佣金",
             Self::MonthlySummary => "按月查看销售额、支出与余额",
             Self::UserManagement => "维护用户账号、佣金与位数限制",
@@ -1189,9 +1189,6 @@ struct App {
     editing_order: Option<usize>,
     edit_tickets: Vec<Ticket>,
     toast: Option<String>,
-    new_user_name: String,
-    new_user_store: String,
-    new_user_commission: f64,
     new_store_name: String,
     new_store_manager: String,
     accounts: Vec<Account>,
@@ -1704,9 +1701,6 @@ impl App {
             editing_order: None,
             edit_tickets: Vec::new(),
             toast: None,
-            new_user_name: String::new(),
-            new_user_store: "中心店".to_owned(),
-            new_user_commission: 0.05,
             new_store_name: String::new(),
             new_store_manager: String::new(),
             accounts,
@@ -1768,7 +1762,13 @@ impl App {
             init_schema(connection);
             load_rules(connection, &mut rules);
             load_orders(connection, &mut orders);
-            load_sellers(connection, &mut sellers);
+            // 销售人员跟后台管理系统的员工走同一条链路：后台把员工同步成
+            // `accounts` + `manage_users`，这里 join 回来当销售员列表；只有
+            // 本机还没拿到任何账号数据（新装未同步）时才退回旧 sellers 表。
+            match load_linked_sellers(connection, rules.seller_commission) {
+                Some(linked) => sellers = linked,
+                None => load_sellers(connection, &mut sellers),
+            }
             load_stores(connection, &mut stores);
         }
 
@@ -2407,6 +2407,20 @@ impl App {
         self.current_user
             .clone()
             .unwrap_or_else(|| "未登录".to_owned())
+    }
+
+    /// 落单记到当前登录员工名下：`manage_users.name` 就是后台同步下来的员工
+    /// 姓名；管理员没有员工档案，退回登录账号。
+    fn current_seller_name(&self) -> String {
+        let Some(account) = self.current_user.as_deref() else {
+            return "现场".to_owned();
+        };
+        self.users
+            .iter()
+            .find(|user| user.account == account)
+            .map(|user| user.name.trim().to_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| account.to_owned())
     }
 
     fn nav_role(&self) -> String {
@@ -4221,10 +4235,11 @@ impl App {
         }
         let total = self.draft_total();
         let next = self.orders.len() + 187;
+        let seller = self.current_seller_name();
         let order = Order {
             id: format!("127-{next:04}"),
             date: format!("{} {}", local_date_string(), local_time_string()),
-            seller: "陈晨".to_owned(),
+            seller,
             customer: "现场客户".to_owned(),
             tickets: std::mem::take(&mut self.draft_tickets),
             total,
@@ -5205,15 +5220,10 @@ impl App {
     }
 
     fn people_page(&mut self, ui: &mut egui::Ui) {
-        let mut sellers = std::mem::take(&mut self.sellers);
+        let sellers = std::mem::take(&mut self.sellers);
         let mut stores = std::mem::take(&mut self.stores);
-        let stores_for_picker = stores.clone();
-        let mut new_user_name = std::mem::take(&mut self.new_user_name);
-        let mut new_user_store = std::mem::take(&mut self.new_user_store);
         let mut new_store_name = std::mem::take(&mut self.new_store_name);
         let mut new_store_manager = std::mem::take(&mut self.new_store_manager);
-        let new_user_commission = self.new_user_commission;
-        let mut added_user = false;
         let mut added_store = false;
         two_panels(
             ui,
@@ -5224,70 +5234,60 @@ impl App {
                     .corner_radius(8.0)
                     .inner_margin(Margin::same(16))
                     .show(ui, |ui| {
-                        section_heading(ui, "销售人员", &format!("{} 位", sellers.len()));
+                        section_heading(
+                            ui,
+                            "销售人员",
+                            &format!("{} 位 · 后台同步", sellers.len()),
+                        );
                         ui.add_space(10.0);
-                        Grid::new("people_table")
-                            .num_columns(3)
-                            .spacing([14.0, 10.0])
-                            .show(ui, |ui| {
-                                table_header(ui, "姓名");
-                                table_header(ui, "门店");
-                                table_header(ui, "状态");
-                                ui.end_row();
-                                for seller in &sellers {
-                                    ui.horizontal(|ui| {
-                                        avatar(ui, &seller.name, BLUE);
-                                        ui.label(RichText::new(&seller.name).size(11.5).color(INK));
-                                    });
-                                    ui.label(RichText::new(&seller.store).size(11.0).color(MUTED));
-                                    ui.label(
-                                        RichText::new(if seller.active {
-                                            "启用"
-                                        } else {
-                                            "停用"
-                                        })
-                                        .size(10.5)
-                                        .color(if seller.active { TEAL } else { MUTED }),
-                                    );
-                                    ui.end_row();
-                                }
-                            });
-                        ui.add_space(14.0);
-                        ui.separator();
-                        ui.add_space(12.0);
-                        field_label(ui, "添加用户");
-                        ui.horizontal(|ui| {
-                            soft_text_field_styled(
-                                ui,
-                                egui::Id::new("new_user_name"),
-                                &mut new_user_name,
-                                "姓名",
-                                false,
-                                FieldStyle::new().width(110.0).height(30.0).text_size(14.0),
+                        if sellers.is_empty() {
+                            ui.label(
+                                RichText::new("后台管理系统暂无员工，添加员工并同步后会显示在这里")
+                                    .size(11.0)
+                                    .color(MUTED),
                             );
-                            egui::ComboBox::from_id_salt("new_user_store")
-                                .selected_text(&new_user_store)
-                                .show_ui(ui, |ui| {
-                                    for store in &stores_for_picker {
-                                        ui.selectable_value(
-                                            &mut new_user_store,
-                                            store.name.clone(),
-                                            &store.name,
+                        } else {
+                            Grid::new("people_table")
+                                .num_columns(3)
+                                .spacing([14.0, 10.0])
+                                .show(ui, |ui| {
+                                    table_header(ui, "姓名");
+                                    table_header(ui, "门店");
+                                    table_header(ui, "状态");
+                                    ui.end_row();
+                                    for seller in &sellers {
+                                        ui.horizontal(|ui| {
+                                            avatar(ui, &seller.name, BLUE);
+                                            ui.label(
+                                                RichText::new(&seller.name).size(11.5).color(INK),
+                                            );
+                                        });
+                                        ui.label(
+                                            RichText::new(&seller.store).size(11.0).color(MUTED),
                                         );
+                                        ui.label(
+                                            RichText::new(if seller.active {
+                                                "启用"
+                                            } else {
+                                                "停用"
+                                            })
+                                            .size(10.5)
+                                            .color(if seller.active { TEAL } else { MUTED }),
+                                        );
+                                        ui.end_row();
                                     }
                                 });
-                            if ui.small_button("添加").clicked() && !new_user_name.trim().is_empty()
-                            {
-                                sellers.push(Seller {
-                                    name: new_user_name.trim().to_owned(),
-                                    store: new_user_store.clone(),
-                                    commission_rate: new_user_commission,
-                                    active: true,
-                                });
-                                new_user_name.clear();
-                                added_user = true;
-                            }
-                        });
+                        }
+                        ui.add_space(12.0);
+                        ui.separator();
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new(
+                                "销售人员来自后台管理系统的员工，姓名、门店、佣金和启停都以后台为准，同步后自动更新",
+                            )
+                            .size(10.5)
+                            .color(MUTED),
+                        );
                     });
             },
             |ui| {
@@ -5381,13 +5381,8 @@ impl App {
         );
         self.sellers = sellers;
         self.stores = stores;
-        self.new_user_name = new_user_name;
-        self.new_user_store = new_user_store;
         self.new_store_name = new_store_name;
         self.new_store_manager = new_store_manager;
-        if added_user {
-            self.toast = Some("已添加用户".to_owned());
-        }
         if added_store {
             self.toast = Some("已新增门店".to_owned());
         }
@@ -7597,6 +7592,75 @@ fn load_tickets(connection: &Connection, order_id: &str) -> Vec<Ticket> {
         })
         .ok();
     rows.map(|rows| rows.flatten().collect()).unwrap_or_default()
+}
+
+/// 后台佣金按小数字符串存（如 `0.12` = 12%），这里转成 App 的 `commission_rate`。
+/// 空值 / 脏数据退回规则里的默认比例，不能因为解析失败让汇总卡片显示 0%。
+fn parse_commission_rate(text: &str, fallback: f64) -> f64 {
+    let trimmed = text.trim();
+    let (number, percent) = match trimmed.strip_suffix('%') {
+        Some(rest) => (rest.trim(), true),
+        None => (trimmed, false),
+    };
+    match number.parse::<f64>() {
+        Ok(rate) if rate.is_finite() && rate >= 0.0 => {
+            if percent {
+                rate / 100.0
+            } else {
+                rate
+            }
+        }
+        _ => fallback,
+    }
+}
+
+/// 个人销售页的「销售人员」= 后台管理系统里的员工。
+///
+/// 后台把会员拆成 `accounts`（登录 / 门店 / 角色）与 `manage_users`（姓名 /
+/// 佣金 / 启停）两张表同步下来，这里按账号 join 回销售员：只取 `role =
+/// 'employee'` 的员工，管理员不在员工列表里；同名只留第一条，避免筛选下拉
+/// 出现重复项。本机还没有任何 `accounts` 行（新装、未同步）时返回 `None`，
+/// 调用方退回旧的 `sellers` 表 / 种子数据。
+fn load_linked_sellers(connection: &Connection, fallback_rate: f64) -> Option<Vec<Seller>> {
+    let account_rows: i64 = connection
+        .query_row("SELECT COUNT(*) FROM accounts", [], |row| row.get(0))
+        .ok()?;
+    if account_rows == 0 {
+        return None;
+    }
+    let mut statement = connection
+        .prepare(
+            "SELECT m.name, a.store, m.commission, m.active
+             FROM manage_users m
+             JOIN accounts a ON a.username = m.account
+             WHERE a.role = 'employee'
+             ORDER BY a.position, m.position, m.account",
+        )
+        .ok()?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)? != 0,
+            ))
+        })
+        .ok()?;
+    let mut sellers: Vec<Seller> = Vec::new();
+    for (name, store, commission, active) in rows.flatten() {
+        let name = name.trim().to_owned();
+        if name.is_empty() || sellers.iter().any(|seller| seller.name == name) {
+            continue;
+        }
+        sellers.push(Seller {
+            name,
+            store: store.trim().to_owned(),
+            commission_rate: parse_commission_rate(&commission, fallback_rate),
+            active,
+        });
+    }
+    Some(sellers)
 }
 
 fn load_sellers(connection: &Connection, sellers: &mut Vec<Seller>) {
@@ -11126,5 +11190,114 @@ mod license_tests {
         assert_eq!(license_block_reason(none.as_ref(), "2026-12-14"), None);
 
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod linked_seller_tests {
+    use super::*;
+
+    fn memory_db() -> Connection {
+        let connection = Connection::open_in_memory().expect("内存库");
+        init_schema(&connection);
+        connection
+    }
+
+    fn add_account(
+        connection: &Connection,
+        account: &str,
+        name: &str,
+        store: &str,
+        role: &str,
+        commission: &str,
+        active: i64,
+        position: i64,
+    ) {
+        connection
+            .execute(
+                "INSERT INTO accounts(username, password, store, role, position)
+                 VALUES (?1, 'pw', ?2, ?3, ?4)",
+                params![account, store, role, position],
+            )
+            .unwrap();
+        if role == "employee" {
+            connection
+                .execute(
+                    "INSERT INTO manage_users(account, name, commission, license_start, license_end, active, position)
+                     VALUES (?1, ?2, ?3, '2026-01-01', '2027-01-01', ?4, ?5)",
+                    params![account, name, commission, active, position],
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn linked_sellers_follow_backend_employees() {
+        let connection = memory_db();
+        add_account(&connection, "admin", "老板", "中心店", "admin", "0.5", 1, 0);
+        add_account(&connection, "c003", "红姐", "中心店", "employee", "0.2", 1, 1);
+        add_account(&connection, "c004", "Yesica", "东区店", "employee", "abc", 0, 2);
+        add_account(&connection, "c005", "红姐", "北区店", "employee", "0.3", 1, 3);
+
+        let sellers = load_linked_sellers(&connection, 0.05).expect("有 accounts 行就以后台为准");
+        assert_eq!(sellers.len(), 2, "管理员不算员工，同名只保留第一条");
+        assert_eq!(sellers[0].name, "红姐");
+        assert_eq!(sellers[0].store, "中心店");
+        assert!((sellers[0].commission_rate - 0.2).abs() < 1e-9);
+        assert!(sellers[0].active);
+        assert_eq!(sellers[1].name, "Yesica");
+        assert_eq!(sellers[1].store, "东区店");
+        assert!((sellers[1].commission_rate - 0.05).abs() < 1e-9, "脏佣金退回默认比例");
+        assert!(!sellers[1].active, "后台停用的员工仍然列出，状态显示停用");
+    }
+
+    #[test]
+    fn linked_sellers_track_backend_edits_and_deletes() {
+        let connection = memory_db();
+        add_account(&connection, "c003", "红姐", "中心店", "employee", "0.2", 1, 0);
+
+        // 后台改姓名 / 调门店 / 改佣金 / 停用。
+        connection
+            .execute_batch(
+                "UPDATE manage_users SET name = 'HONG', commission = '0.25', active = 0 WHERE account = 'c003';
+                 UPDATE accounts SET store = '北区店' WHERE username = 'c003';",
+            )
+            .unwrap();
+        let sellers = load_linked_sellers(&connection, 0.05).unwrap();
+        assert_eq!(sellers.len(), 1);
+        assert_eq!(sellers[0].name, "HONG");
+        assert_eq!(sellers[0].store, "北区店");
+        assert!((sellers[0].commission_rate - 0.25).abs() < 1e-9);
+        assert!(!sellers[0].active);
+
+        // 后台删掉员工：档案行被墓碑删掉后销售员列表里也要消失。
+        connection
+            .execute("DELETE FROM manage_users WHERE account = 'c003'", [])
+            .unwrap();
+        let sellers = load_linked_sellers(&connection, 0.05).unwrap();
+        assert!(sellers.is_empty(), "后台没有员工时列表就是空的，不退回旧的种子销售员");
+    }
+
+    #[test]
+    fn linked_sellers_fall_back_when_no_accounts_synced() {
+        let connection = memory_db();
+        assert!(load_linked_sellers(&connection, 0.05).is_none());
+        connection
+            .execute(
+                "INSERT INTO sellers(name, store, commission_rate, active)
+                 VALUES ('陈晨', '中心店', 0.05, 1)",
+                [],
+            )
+            .unwrap();
+        assert!(load_linked_sellers(&connection, 0.05).is_none(), "新装未同步仍用本机旧表");
+    }
+
+    #[test]
+    fn commission_string_parsing() {
+        assert!((parse_commission_rate("0.12", 0.5) - 0.12).abs() < 1e-9);
+        assert!((parse_commission_rate(" 15% ", 0.5) - 0.15).abs() < 1e-9);
+        assert!((parse_commission_rate("", 0.5) - 0.5).abs() < 1e-9);
+        assert!((parse_commission_rate("-1", 0.5) - 0.5).abs() < 1e-9);
+        assert!((parse_commission_rate("NaN", 0.5) - 0.5).abs() < 1e-9);
     }
 }
