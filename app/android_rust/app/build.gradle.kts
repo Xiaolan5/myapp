@@ -10,8 +10,8 @@ android {
         applicationId = "com.sanbiao.lite"
         minSdk = 24
         targetSdk = 36
-        versionCode = 32
-        versionName = "0.6.9"
+        versionCode = 33
+        versionName = "0.7.0"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }

@@ -951,6 +951,10 @@ struct Rules {
     drawn_second: String,
     drawn_third: String,
     event_name: String,
+    /// 锁单生效时间（本地时间 `YYYY-MM-DD HH:MM`）；空字符串表示未锁单。
+    order_lock_at: String,
+    /// 禁止购买的号码：2 位锁 2 位数票，4 位锁 4 位数票。
+    locked_numbers: Vec<String>,
 }
 
 impl Default for Rules {
@@ -978,6 +982,8 @@ impl Default for Rules {
             drawn_second: "8308".to_owned(),
             drawn_third: "2451".to_owned(),
             event_name: "第 127 期".to_owned(),
+            order_lock_at: String::new(),
+            locked_numbers: Vec::new(),
         }
     }
 }
@@ -3688,7 +3694,8 @@ impl App {
         let left = area.left() + (area.width() - w) * 0.5;
         let top = area.top();
         let painter = ui.painter().clone();
-        let open = draw_countdown_seconds() > 0;
+        let lock_reason = order_lock_reason(&self.rules, now_local_seconds());
+        let open = draw_countdown_seconds() > 0 && lock_reason.is_none();
 
         // ---- countdown to today's 15:00 draw -------------------------------
         let count_rect = Rect::from_min_size(Pos2::new(left, top), Vec2::new(w, count_h));
@@ -3709,7 +3716,15 @@ impl App {
                 Color32::BLACK,
             );
         }
-        if !open {
+        if order_lock_reason(&self.rules, now_local_seconds()).is_some() {
+            painter.text(
+                Pos2::new(count_rect.right() - 4.0, cy),
+                Align2::RIGHT_CENTER,
+                "已锁单",
+                FontId::proportional(12.0),
+                ENTRY_ORDER_RED,
+            );
+        } else if !open {
             painter.text(
                 Pos2::new(count_rect.right() - 4.0, cy),
                 Align2::RIGHT_CENTER,
@@ -3950,7 +3965,11 @@ impl App {
             .clicked()
         {
             if !open {
-                self.toast = Some("今日 15:00 已开奖，不能继续落单".to_owned());
+                self.toast = Some(
+                    lock_reason
+                        .clone()
+                        .unwrap_or_else(|| "今日 15:00 已开奖，不能继续落单".to_owned()),
+                );
             } else if self.draft_tickets.is_empty() {
                 self.toast = Some("请先添加号码".to_owned());
             } else {
@@ -3987,7 +4006,11 @@ impl App {
             .clicked()
         {
             if !open {
-                self.toast = Some("今日 15:00 已开奖，不能继续落单".to_owned());
+                self.toast = Some(
+                    lock_reason
+                        .clone()
+                        .unwrap_or_else(|| "今日 15:00 已开奖，不能继续落单".to_owned()),
+                );
             } else if !self.entry_number.trim().is_empty() {
                 self.add_draft_ticket();
             }
@@ -4041,7 +4064,11 @@ impl App {
         let ime_enter = std::mem::take(&mut self.ime_enter_pending);
         if Self::order_submit_requested(submitted, enter_pressed, ime_enter) {
             if !open {
-                self.toast = Some("今日 15:00 已开奖，不能继续落单".to_owned());
+                self.toast = Some(
+                    lock_reason
+                        .clone()
+                        .unwrap_or_else(|| "今日 15:00 已开奖，不能继续落单".to_owned()),
+                );
             } else if !self.entry_number.trim().is_empty() {
                 self.add_draft_ticket();
             }
@@ -4174,6 +4201,14 @@ impl App {
                 return;
             }
         };
+        if let Some(reason) = order_lock_reason(&self.rules, now_local_seconds()) {
+            self.toast = Some(format!("{reason}，不能再购买号码"));
+            return;
+        }
+        if number_is_locked(&self.rules, self.entry_kind, &number) {
+            self.toast = Some(format!("号码 {number} 已锁定，不能购买"));
+            return;
+        }
         if let Some(existing) = self
             .draft_tickets
             .iter_mut()
@@ -4213,6 +4248,17 @@ impl App {
         // 管理员到期只读：即使某个 UI 入口漏过了禁用，也不能真的落单。
         if self.readonly_reason.is_some() {
             self.toast = Some("账号已到期，当前为只读模式，不能落单".to_owned());
+            return;
+        }
+        // 后台/中奖号码页设置的锁单时间优先于固定的 15:00 截止。
+        if let Some(reason) = order_lock_reason(&self.rules, now_local_seconds()) {
+            self.toast = Some(format!("{reason}，不能落单"));
+            return;
+        }
+        // 号码可能在锁单前已加入草稿，保存前再拦一道。
+        if let Some(number) = first_locked_ticket(&self.rules, &self.draft_tickets) {
+            let number = number.to_owned();
+            self.toast = Some(format!("号码 {number} 已锁定，不能落单"));
             return;
         }
         // The 15:00 draw is a hard cutoff: never persist an order afterwards.
@@ -5162,6 +5208,194 @@ impl App {
             self.rules.drawn_third = draft[2].clone();
         }
         if let Some(message) = save_result {
+            self.toast = Some(message);
+        }
+
+        // ---- 锁单时间与锁定号码 --------------------------------------------
+        let saved_lock = self.rules.order_lock_at.clone();
+        let lock_source_id = egui::Id::new("winners_lock_source");
+        let lock_date_id = egui::Id::new("winners_lock_date");
+        let lock_time_id = egui::Id::new("winners_lock_time");
+        let locked_input_id = egui::Id::new("winners_locked_input");
+        let mut lock_date: String = ui.data(|d| d.get_temp(lock_date_id)).unwrap_or_default();
+        let mut lock_time: String = ui.data(|d| d.get_temp(lock_time_id)).unwrap_or_default();
+        let mut locked_input: String = ui.data(|d| d.get_temp(locked_input_id)).unwrap_or_default();
+        let lock_source: String = ui.data(|d| d.get_temp(lock_source_id)).unwrap_or_default();
+        if lock_source != saved_lock {
+            // 云同步下发新锁单时间 / 解除锁单后，输入框跟着刷新。
+            let (date, time) = saved_lock.split_once(' ').unwrap_or((saved_lock.as_str(), ""));
+            lock_date = date.to_owned();
+            lock_time = time.to_owned();
+            ui.data_mut(|d| d.insert_temp(lock_source_id, saved_lock.clone()));
+        }
+        let mut next_lock: Option<String> = None;
+        let mut next_locked: Vec<String> = self.rules.locked_numbers.clone();
+        let mut lock_message: Option<String> = None;
+        let now = now_local_seconds();
+        let locked_now = order_lock_reason(&self.rules, now).is_some();
+        ui.add_space(16.0);
+        Frame::new()
+            .fill(SURFACE)
+            .stroke(Stroke::new(1.0_f32, BORDER))
+            .corner_radius(8.0)
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                section_heading(ui, "锁单设置", if locked_now { "已锁单" } else { "可落单" });
+                ui.add_space(10.0);
+                let status = if let Some(reason) = order_lock_reason(&self.rules, now) {
+                    format!("● {reason}，不能落单")
+                } else if let Some(deadline) = parse_lock_datetime(&self.rules.order_lock_at) {
+                    let remain = (deadline - now).max(0);
+                    format!(
+                        "○ 将于 {} 锁单（剩余 {:02}:{:02}）",
+                        self.rules.order_lock_at,
+                        remain / 3_600,
+                        (remain % 3_600) / 60
+                    )
+                } else {
+                    "○ 未设置锁单时间".to_owned()
+                };
+                ui.label(
+                    RichText::new(status)
+                        .size(11.5)
+                        .color(if locked_now { CORAL } else { MUTED }),
+                );
+                ui.add_space(10.0);
+                field_label(ui, "锁单时间（本地时间）");
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let half = ((ui.available_width() - 10.0) * 0.5).max(1.0);
+                    soft_text_field_styled(
+                        ui,
+                        lock_date_id,
+                        &mut lock_date,
+                        "20261215",
+                        false,
+                        FieldStyle::new()
+                            .width(half)
+                            .height(38.0)
+                            .mono_size(14.0)
+                            .numeric(),
+                    );
+                    soft_text_field_styled(
+                        ui,
+                        lock_time_id,
+                        &mut lock_time,
+                        "1500",
+                        false,
+                        FieldStyle::new()
+                            .width(half)
+                            .height(38.0)
+                            .mono_size(14.0)
+                            .numeric(),
+                    );
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("保存锁单时间").clicked() {
+                        let date: String = lock_date.chars().filter(|c| c.is_ascii_digit()).collect();
+                        let time: String = lock_time.chars().filter(|c| c.is_ascii_digit()).collect();
+                        let candidate = if date.len() == 8 && time.len() == 4 {
+                            format!(
+                                "{}-{}-{} {}:{}",
+                                &date[0..4],
+                                &date[4..6],
+                                &date[6..8],
+                                &time[0..2],
+                                &time[2..4]
+                            )
+                        } else {
+                            String::new()
+                        };
+                        if parse_lock_datetime(&candidate).is_some() {
+                            next_lock = Some(candidate.clone());
+                            lock_message = Some(format!("锁单时间已设为 {candidate}"));
+                        } else {
+                            lock_message = Some("请输入 8 位日期和 4 位时间，例如 20261215 1500".to_owned());
+                        }
+                    }
+                    if ui.button("立即锁单").clicked() {
+                        next_lock = Some(format!("{} {}", local_date_string(), local_time_string()));
+                        lock_message = Some("已立即锁单，不能再落单".to_owned());
+                    }
+                    if ui.button("解除锁单").clicked() {
+                        next_lock = Some(String::new());
+                        lock_message = Some("已解除锁单".to_owned());
+                    }
+                });
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(10.0);
+                field_label(ui, "锁定特别号码（2 位 / 4 位，逗号分隔）");
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let field_width = (ui.available_width() - 66.0).max(1.0);
+                    soft_text_field_styled(
+                        ui,
+                        locked_input_id,
+                        &mut locked_input,
+                        "如 12,88,3456",
+                        false,
+                        FieldStyle::new()
+                            .width(field_width)
+                            .height(38.0)
+                            .mono_size(14.0)
+                            .numeric(),
+                    );
+                    if ui.button("锁定").clicked() {
+                        let parsed = parse_locked_numbers(&locked_input);
+                        if parsed.is_empty() {
+                            lock_message = Some("请输入 2 位或 4 位数字号码".to_owned());
+                        } else {
+                            let mut added = 0;
+                            for number in parsed {
+                                if !next_locked.contains(&number) {
+                                    next_locked.push(number);
+                                    added += 1;
+                                }
+                            }
+                            locked_input.clear();
+                            lock_message = Some(format!("已锁定 {added} 个号码"));
+                        }
+                    }
+                });
+                if !next_locked.is_empty() {
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for number in next_locked.clone() {
+                            Frame::new()
+                                .fill(CORAL_SOFT)
+                                .corner_radius(5.0)
+                                .inner_margin(Margin::symmetric(7, 3))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(&number)
+                                                .size(12.0)
+                                                .monospace()
+                                                .strong()
+                                                .color(CORAL),
+                                        );
+                                        if ui.small_button("×").clicked() {
+                                            next_locked.retain(|item| item != &number);
+                                        }
+                                    });
+                                });
+                        }
+                    });
+                    ui.label(RichText::new("锁定的号码不能加入订单").size(10.5).color(MUTED));
+                }
+            });
+        ui.data_mut(|data| {
+            data.insert_temp(lock_date_id, lock_date);
+            data.insert_temp(lock_time_id, lock_time);
+            data.insert_temp(locked_input_id, locked_input);
+        });
+        if let Some(value) = next_lock {
+            self.rules.order_lock_at = value;
+        }
+        self.rules.locked_numbers = next_locked;
+        if let Some(message) = lock_message {
             self.toast = Some(message);
         }
 
@@ -6308,6 +6542,8 @@ impl App {
         save_setting(connection, "drawn_second", &self.rules.drawn_second);
         save_setting(connection, "drawn_third", &self.rules.drawn_third);
         save_setting(connection, "event_name", &self.rules.event_name);
+        save_setting(connection, "order_lock_at", &self.rules.order_lock_at);
+        save_setting(connection, "locked_numbers", &self.rules.locked_numbers.join(","));
         record_sync_changes(
             connection,
             // 首次写盘用「加载时的状态」当基线，否则整库会被当成新增推一遍。
@@ -6894,6 +7130,8 @@ fn rules_json(rules: &Rules) -> String {
         "drawn_second": rules.drawn_second,
         "drawn_third": rules.drawn_third,
         "event_name": rules.event_name,
+        "order_lock_at": rules.order_lock_at,
+        "locked_numbers": rules.locked_numbers,
     })
     .to_string()
 }
@@ -7525,6 +7763,14 @@ fn load_rules(connection: &Connection, rules: &mut Rules) {
     }
     if let Some(value) = setting_value(connection, "event_name") {
         rules.event_name = value;
+    }
+    if let Some(value) = setting_value(connection, "order_lock_at") {
+        if value.is_empty() || parse_lock_datetime(&value).is_some() {
+            rules.order_lock_at = value;
+        }
+    }
+    if let Some(value) = setting_value(connection, "locked_numbers") {
+        rules.locked_numbers = parse_locked_numbers(&value);
     }
 }
 
@@ -10170,6 +10416,90 @@ fn deadline_delta(secs: i64) -> i64 {
     secs.div_euclid(86_400) * 86_400 + 15 * 3_600 - secs
 }
 
+/// 把界面上选择的本地时间 `YYYY-MM-DD HH:MM` 解析成与 `now_local_seconds()`
+/// 同一时区的秒数。格式或日期非法返回 `None`，绝不把脏数据当成锁单开关。
+fn parse_lock_datetime(text: &str) -> Option<i64> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 16
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b' '
+        || bytes[13] != b':'
+    {
+        return None;
+    }
+    let digits = |from: usize, to: usize| -> Option<i64> {
+        text.get(from..to)?
+            .bytes()
+            .try_fold(0_i64, |value, byte| {
+                if byte.is_ascii_digit() {
+                    Some(value * 10 + i64::from(byte - b'0'))
+                } else {
+                    None
+                }
+            })
+    };
+    let year = digits(0, 4)?;
+    let month = digits(5, 7)?;
+    let day = digits(8, 10)?;
+    let hour = digits(11, 13)?;
+    let minute = digits(14, 16)?;
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1..=max_day).contains(&day) || hour > 23 || minute > 59 {
+        return None;
+    }
+    let days = days_from_civil((year, month as u32, day as u32));
+    Some(days * 86_400 + hour * 3_600 + minute * 60)
+}
+
+/// 到了锁单时间（含整分）就禁止落单；未设置或时间无法识别一律放行。
+fn order_lock_reason(rules: &Rules, now_secs: i64) -> Option<String> {
+    if rules.order_lock_at.is_empty() {
+        return None;
+    }
+    let deadline = parse_lock_datetime(&rules.order_lock_at)?;
+    if now_secs >= deadline {
+        Some(format!("已于 {} 锁单", rules.order_lock_at))
+    } else {
+        None
+    }
+}
+
+/// 从一段自由输入里挑出合法的 2 位 / 4 位号码，顺序保留、去掉重复。
+fn parse_locked_numbers(text: &str) -> Vec<String> {
+    let mut result: Vec<String> = Vec::new();
+    for part in text.split(|c: char| !c.is_ascii_digit()) {
+        if (part.len() == 2 || part.len() == 4) && !result.iter().any(|old| old == part) {
+            result.push(part.to_owned());
+        }
+    }
+    result
+}
+
+/// 锁定号码按位数区分票种：两位锁 Chance，四位锁 Billete。
+fn number_is_locked(rules: &Rules, kind: TicketKind, number: &str) -> bool {
+    let digits = kind.digits();
+    rules
+        .locked_numbers
+        .iter()
+        .any(|locked| locked.len() == digits && locked == number)
+}
+
+/// 草稿里可能混进锁单前加入的号码，保存前统一找出来。
+fn first_locked_ticket<'a>(rules: &Rules, tickets: &'a [Ticket]) -> Option<&'a str> {
+    tickets
+        .iter()
+        .find(|ticket| number_is_locked(rules, ticket.kind, &ticket.number))
+        .map(|ticket| ticket.number.as_str())
+}
+
 fn countdown_text() -> String {
     let s = draw_countdown_seconds().max(0);
     format!("{:02}:{:02}:{:02}", s / 3_600, (s % 3_600) / 60, s % 60)
@@ -11299,5 +11629,82 @@ mod linked_seller_tests {
         assert!((parse_commission_rate("", 0.5) - 0.5).abs() < 1e-9);
         assert!((parse_commission_rate("-1", 0.5) - 0.5).abs() < 1e-9);
         assert!((parse_commission_rate("NaN", 0.5) - 0.5).abs() < 1e-9);
+    }
+}
+
+#[cfg(test)]
+mod order_lock_tests {
+    use super::*;
+
+    #[test]
+    fn parses_local_lock_datetime() {
+        let secs = parse_lock_datetime("2026-12-15 15:00").unwrap();
+        let expected = days_from_civil((2026, 12, 15)) * 86_400 + 15 * 3_600;
+        assert_eq!(secs, expected);
+        assert!(parse_lock_datetime("2026-12-15 24:00").is_none());
+        assert!(parse_lock_datetime("2026-02-29 15:00").is_none(), "2026 不是闰年");
+        assert!(parse_lock_datetime("2028-02-29 08:30").is_some());
+        assert!(parse_lock_datetime("2026-1-15 15:00").is_none());
+        assert!(parse_lock_datetime("2026-12-15T15:00").is_none());
+    }
+
+    #[test]
+    fn lock_reason_only_after_deadline() {
+        let mut rules = Rules::default();
+        let deadline = parse_lock_datetime("2026-12-15 15:00").unwrap();
+        assert!(order_lock_reason(&rules, deadline + 60).is_none(), "未设置不锁");
+
+        rules.order_lock_at = "2026-12-15 15:00".to_owned();
+        assert!(order_lock_reason(&rules, deadline - 60).is_none());
+        let reason = order_lock_reason(&rules, deadline).unwrap();
+        assert!(reason.contains("2026-12-15 15:00"));
+
+        rules.order_lock_at = "不是时间".to_owned();
+        assert!(order_lock_reason(&rules, deadline + 100).is_none(), "坏数据不锁人");
+    }
+
+    #[test]
+    fn locked_number_blacklist_respects_digits() {
+        let mut rules = Rules::default();
+        rules.locked_numbers = parse_locked_numbers("12, 88,3456, 12,1,abc,12345");
+        assert_eq!(rules.locked_numbers, vec!["12", "88", "3456"]);
+        assert!(number_is_locked(&rules, TicketKind::TwoDigit, "12"));
+        assert!(number_is_locked(&rules, TicketKind::FourDigit, "3456"));
+        assert!(!number_is_locked(&rules, TicketKind::TwoDigit, "3456"));
+        assert!(!number_is_locked(&rules, TicketKind::FourDigit, "0012"));
+    }
+
+    #[test]
+    fn locked_draft_ticket_is_rejected_at_save() {
+        let mut rules = Rules::default();
+        rules.locked_numbers = vec!["12".to_owned(), "3456".to_owned()];
+        let tickets = vec![
+            Ticket { kind: TicketKind::TwoDigit, number: "88".to_owned(), quantity: 1 },
+            Ticket { kind: TicketKind::FourDigit, number: "3456".to_owned(), quantity: 2 },
+        ];
+        assert_eq!(first_locked_ticket(&rules, &tickets), Some("3456"));
+        rules.locked_numbers.clear();
+        assert_eq!(first_locked_ticket(&rules, &tickets), None);
+    }
+
+    #[test]
+    fn lock_settings_roundtrip_through_sqlite() {
+        let connection = Connection::open_in_memory().unwrap();
+        init_schema(&connection);
+        let mut rules = Rules::default();
+        rules.order_lock_at = "2026-12-20 16:30".to_owned();
+        rules.locked_numbers = vec!["12".to_owned(), "3456".to_owned()];
+        save_setting(&connection, "order_lock_at", &rules.order_lock_at);
+        save_setting(&connection, "locked_numbers", &rules.locked_numbers.join(","));
+
+        let mut loaded = Rules::default();
+        load_rules(&connection, &mut loaded);
+        assert_eq!(loaded.order_lock_at, rules.order_lock_at);
+        assert_eq!(loaded.locked_numbers, rules.locked_numbers);
+
+        save_setting(&connection, "order_lock_at", "bad time");
+        let mut loaded = Rules::default();
+        load_rules(&connection, &mut loaded);
+        assert!(loaded.order_lock_at.is_empty(), "坏时间不能锁住落单");
     }
 }

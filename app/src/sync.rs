@@ -56,6 +56,8 @@ const RULE_KEYS: &[&str] = &[
     "drawn_second",
     "drawn_third",
     "event_name",
+    "order_lock_at",
+    "locked_numbers",
 ];
 
 /// 后台线程上报给 UI 的结果。
@@ -879,6 +881,12 @@ fn apply_rules(connection: &Connection, text: &str) -> rusqlite::Result<()> {
             Value::String(text) => text.clone(),
             Value::Number(number) => number.to_string(),
             Value::Bool(flag) => (if *flag { "1" } else { "0" }).to_owned(),
+            // locked_numbers 是一组号码，落库时展开成逗号分隔，App 启动时解析回列表。
+            Value::Array(items) => items
+                .iter()
+                .filter_map(|item| item.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
             _ => continue,
         };
         connection.execute(
