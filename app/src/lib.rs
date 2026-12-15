@@ -5217,10 +5217,31 @@ impl App {
         let lock_date_id = egui::Id::new("winners_lock_date");
         let lock_time_id = egui::Id::new("winners_lock_time");
         let locked_input_id = egui::Id::new("winners_locked_input");
+        let picker_id = egui::Id::new("winners_lock_picker");
         let mut lock_date: String = ui.data(|d| d.get_temp(lock_date_id)).unwrap_or_default();
         let mut lock_time: String = ui.data(|d| d.get_temp(lock_time_id)).unwrap_or_default();
         let mut locked_input: String = ui.data(|d| d.get_temp(locked_input_id)).unwrap_or_default();
         let lock_source: String = ui.data(|d| d.get_temp(lock_source_id)).unwrap_or_default();
+        let mut picker: LockPickerState = ui
+            .data(|d| d.get_temp(picker_id))
+            .unwrap_or_else(|| {
+                // Dev-only: `--lock-picker date|time` opens the dialog on launch
+                // so the screenshot harness can capture it.
+                let mut state = LockPickerState::default();
+                let args: Vec<String> = std::env::args().collect();
+                if let Some(kind) = args
+                    .windows(2)
+                    .find(|pair| pair[0] == "--lock-picker")
+                    .map(|pair| pair[1].as_str())
+                {
+                    state.open = match kind {
+                        "date" => 1,
+                        "time" => 2,
+                        _ => 0,
+                    };
+                }
+                state
+            });
         if lock_source != saved_lock {
             // 云同步下发新锁单时间 / 解除锁单后，输入框跟着刷新。
             let (date, time) = saved_lock.split_once(' ').unwrap_or((saved_lock.as_str(), ""));
@@ -5265,53 +5286,45 @@ impl App {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let half = ((ui.available_width() - 10.0) * 0.5).max(1.0);
-                    soft_text_field_styled(
-                        ui,
-                        lock_date_id,
-                        &mut lock_date,
-                        "20261215",
-                        false,
-                        FieldStyle::new()
-                            .width(half)
-                            .height(38.0)
-                            .mono_size(14.0)
-                            .numeric(),
-                    );
-                    soft_text_field_styled(
-                        ui,
-                        lock_time_id,
-                        &mut lock_time,
-                        "1500",
-                        false,
-                        FieldStyle::new()
-                            .width(half)
-                            .height(38.0)
-                            .mono_size(14.0)
-                            .numeric(),
-                    );
+                    if lock_picker_field(ui, &lock_date, "选择日期", half, 38.0) {
+                        let fallback = local_date_string();
+                        let source = if parse_lock_datetime(&format!("{fallback} 00:00")).is_some() {
+                            if lock_date.is_empty() { fallback.as_str() } else { lock_date.as_str() }
+                        } else {
+                            fallback.as_str()
+                        };
+                        let (year, month, day) = parse_lock_datetime(&format!("{source} 00:00"))
+                            .map(|secs| civil_from_days(secs.div_euclid(86_400)))
+                            .unwrap_or_else(|| civil_from_days(now_local_seconds().div_euclid(86_400)));
+                        picker.view_year = year;
+                        picker.view_month = month;
+                        picker.sel_year = year;
+                        picker.sel_month = month;
+                        picker.sel_day = day;
+                        picker.open = 1;
+                    }
+                    if lock_picker_field(ui, &lock_time, "选择时间", half, 38.0) {
+                        let (hour, minute) = if parse_lock_datetime(&format!("2000-01-01 {lock_time}")).is_some() {
+                            let secs = parse_lock_datetime(&format!("2000-01-01 {lock_time}")).unwrap_or(0);
+                            ((secs.rem_euclid(86_400) / 3_600) as u32, (secs.rem_euclid(3_600) / 60) as u32)
+                        } else {
+                            (15, 0)
+                        };
+                        picker.hour = hour;
+                        picker.minute = minute;
+                        picker.dial_minute = false;
+                        picker.open = 2;
+                    }
                 });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.button("保存锁单时间").clicked() {
-                        let date: String = lock_date.chars().filter(|c| c.is_ascii_digit()).collect();
-                        let time: String = lock_time.chars().filter(|c| c.is_ascii_digit()).collect();
-                        let candidate = if date.len() == 8 && time.len() == 4 {
-                            format!(
-                                "{}-{}-{} {}:{}",
-                                &date[0..4],
-                                &date[4..6],
-                                &date[6..8],
-                                &time[0..2],
-                                &time[2..4]
-                            )
-                        } else {
-                            String::new()
-                        };
+                        let candidate = format!("{lock_date} {lock_time}");
                         if parse_lock_datetime(&candidate).is_some() {
                             next_lock = Some(candidate.clone());
                             lock_message = Some(format!("锁单时间已设为 {candidate}"));
                         } else {
-                            lock_message = Some("请输入 8 位日期和 4 位时间，例如 20261215 1500".to_owned());
+                            lock_message = Some("请先选择锁单日期和时间".to_owned());
                         }
                     }
                     if ui.button("立即锁单").clicked() {
@@ -5386,10 +5399,20 @@ impl App {
                     ui.label(RichText::new("锁定的号码不能加入订单").size(10.5).color(MUTED));
                 }
             });
+        if let Some((kind, value)) = draw_lock_picker(ui.ctx(), &mut picker) {
+            if kind == 1 {
+                lock_date = value.clone();
+                lock_message = Some(format!("锁单日期已选为 {value}"));
+            } else {
+                lock_time = value.clone();
+                lock_message = Some(format!("锁单时间已选为 {value}"));
+            }
+        }
         ui.data_mut(|data| {
             data.insert_temp(lock_date_id, lock_date);
             data.insert_temp(lock_time_id, lock_time);
             data.insert_temp(locked_input_id, locked_input);
+            data.insert_temp(picker_id, picker);
         });
         if let Some(value) = next_lock {
             self.rules.order_lock_at = value;
@@ -10459,6 +10482,573 @@ fn parse_lock_datetime(text: &str) -> Option<i64> {
     Some(days * 86_400 + hour * 3_600 + minute * 60)
 }
 
+/// 中奖号码页「锁单时间」的选择器状态：日期走日历弹窗，时间走钟面弹窗，
+/// 样式参照安卓系统的日期 / 时间选择对话框。
+#[derive(Clone, Copy)]
+struct LockPickerState {
+    /// 0 关闭，1 日期弹窗，2 时间弹窗。
+    open: u8,
+    view_year: i64,
+    view_month: u32,
+    sel_year: i64,
+    sel_month: u32,
+    sel_day: u32,
+    /// 24 小时制。
+    hour: u32,
+    minute: u32,
+    /// 时间弹窗当前在拨分钟（false 则拨小时）。
+    dial_minute: bool,
+}
+
+impl Default for LockPickerState {
+    fn default() -> Self {
+        let (year, month, day) = civil_from_days(now_local_seconds().div_euclid(86_400));
+        Self {
+            open: 0,
+            view_year: year,
+            view_month: month,
+            sel_year: year,
+            sel_month: month,
+            sel_day: day,
+            hour: 15,
+            minute: 0,
+            dial_minute: false,
+        }
+    }
+}
+
+fn leap_year(year: i64) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap_year(year) => 29,
+        2 => 28,
+        _ => 30,
+    }
+}
+
+/// 0 = 周日，…，6 = 周六。
+fn weekday_sunday0(year: i64, month: u32, day: u32) -> i64 {
+    (days_from_civil((year, month, day)) + 4).rem_euclid(7)
+}
+
+/// 点击日期 / 时间字段的样式：白底描边圆角框，右侧下拉箭头，显示已选值。
+fn lock_picker_field(
+    ui: &mut egui::Ui,
+    value: &str,
+    placeholder: &str,
+    width: f32,
+    height: f32,
+) -> bool {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let fill = if response.hovered() {
+        Color32::from_rgb(247, 249, 252)
+    } else {
+        Color32::WHITE
+    };
+    let stroke = if response.hovered() {
+        Stroke::new(1.0_f32, USER_BLUE.gamma_multiply(0.75))
+    } else {
+        Stroke::new(1.0_f32, BORDER)
+    };
+    ui.painter()
+        .rect(rect, 5.0, fill, stroke, egui::StrokeKind::Inside);
+    let empty = value.is_empty();
+    let text = if empty { placeholder } else { value };
+    let color = if empty { MUTED } else { INK };
+    ui.painter().text(
+        Pos2::new(rect.min.x + 11.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        text,
+        FontId::monospace(14.0),
+        color,
+    );
+    let cx = rect.max.x - 16.0;
+    let cy = rect.center().y;
+    let arrow = Stroke::new(1.4_f32, MUTED);
+    ui.painter()
+        .line_segment([Pos2::new(cx - 4.0, cy - 2.0), Pos2::new(cx, cy + 2.5)], arrow);
+    ui.painter()
+        .line_segment([Pos2::new(cx, cy + 2.5), Pos2::new(cx + 4.0, cy - 2.0)], arrow);
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
+
+/// 画日期 / 时间弹窗。返回 `Some((1, "YYYY-MM-DD"))` 或 `Some((2, "HH:MM"))`
+/// 表示点了「确定」，取消、点遮罩或按 Esc 返回 `None`。
+fn draw_lock_picker(ctx: &egui::Context, state: &mut LockPickerState) -> Option<(u8, String)> {
+    if state.open == 0 {
+        return None;
+    }
+    let screen = ctx.screen_rect();
+    let is_date = state.open == 1;
+    let (base_w, base_h) = (330.0_f32, 512.0_f32);
+    let s = ((screen.width() - 36.0) / base_w)
+        .min((screen.height() - 56.0) / base_h)
+        .min(1.45)
+        .max(0.35);
+    let card = Rect::from_center_size(screen.center(), Vec2::new(base_w * s, base_h * s));
+    let px = |v: f32| v * s;
+    let at = |x: f32, y: f32| Pos2::new(card.min.x + px(x), card.min.y + px(y));
+    let rect_at =
+        |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(at(x, y), Vec2::new(px(w), px(h)));
+    let font = |size: f32| FontId::proportional(size * s);
+    const BLUE: Color32 = Color32::from_rgb(66, 158, 242);
+    const BLUE_SOFT: Color32 = Color32::from_rgb(226, 240, 253);
+    const THUMB_GRAY: Color32 = Color32::from_rgb(236, 236, 236);
+
+    let mut outcome: Option<(u8, String)> = None;
+    let mut close = false;
+    let scrim_clicked = egui::Area::new(egui::Id::new("lock_picker_scrim"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let response = ui.allocate_rect(screen, Sense::click());
+            ui.painter()
+                .rect_filled(screen, 0.0, Color32::from_black_alpha(140));
+            response.clicked()
+        })
+        .inner;
+    if scrim_clicked || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        close = true;
+    }
+
+    egui::Area::new(egui::Id::new("lock_picker_card"))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(card.min)
+        .show(ctx, |ui| {
+            let (whole, _) = ui.allocate_exact_size(card.size(), Sense::click());
+            let painter = ui.painter().clone();
+            painter.rect_filled(
+                whole.translate(Vec2::new(0.0, px(2.0))).expand(px(2.0)),
+                px(5.0),
+                Color32::from_black_alpha(38),
+            );
+            painter.rect_filled(whole, px(4.0), Color32::WHITE);
+
+            if is_date {
+                // ---- 日期弹窗 -------------------------------------------------
+                let header = Rect::from_min_size(whole.min, Vec2::new(whole.width(), px(110.0)));
+                painter.rect_filled(header, px(4.0), BLUE);
+                painter.rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(header.min.x, header.max.y - px(8.0)),
+                        Vec2::new(header.width(), px(8.0)),
+                    ),
+                    0.0,
+                    BLUE,
+                );
+                painter.text(
+                    at(18.0, 20.0),
+                    Align2::LEFT_CENTER,
+                    "选择日期",
+                    font(12.0),
+                    Color32::from_white_alpha(235),
+                );
+                let weekday = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+                    [weekday_sunday0(state.sel_year, state.sel_month, state.sel_day) as usize];
+                let title = format!("{}月{}日{}", state.sel_month, state.sel_day, weekday);
+                painter.text(
+                    at(18.0, 60.0),
+                    Align2::LEFT_CENTER,
+                    title,
+                    font(30.0),
+                    Color32::WHITE,
+                );
+
+                // 年月标题 + 下拉小三角 + 上下月箭头。
+                let month_label = format!("{}年{}月", state.view_year, state.view_month);
+                painter.text(
+                    at(20.0, 136.0),
+                    Align2::LEFT_CENTER,
+                    month_label.clone(),
+                    font(14.0),
+                    INK,
+                );
+                let label_w = painter
+                    .layout_no_wrap(month_label, font(14.0), INK)
+                    .size()
+                    .x;
+                let caret_x = at(20.0, 136.0).x + label_w + px(8.0);
+                let caret_y = at(20.0, 136.0).y;
+                let caret_stroke = Stroke::new(1.4_f32, MUTED);
+                painter.line_segment(
+                    [
+                        Pos2::new(caret_x - px(4.0), caret_y - px(2.0)),
+                        Pos2::new(caret_x, caret_y + px(2.5)),
+                    ],
+                    caret_stroke,
+                );
+                painter.line_segment(
+                    [
+                        Pos2::new(caret_x, caret_y + px(2.5)),
+                        Pos2::new(caret_x + px(4.0), caret_y - px(2.0)),
+                    ],
+                    caret_stroke,
+                );
+                let prev_rect = rect_at(262.0, 120.0, 34.0, 32.0);
+                let next_rect = rect_at(296.0, 120.0, 34.0, 32.0);
+                if ui
+                    .interact(prev_rect, ui.id().with("lp_prev_month"), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    if state.view_month > 1 {
+                        state.view_month -= 1;
+                    } else {
+                        state.view_month = 12;
+                        state.view_year -= 1;
+                    }
+                    state.sel_year = state.view_year;
+                    state.sel_month = state.view_month;
+                    state.sel_day = state.sel_day.min(days_in_month(state.view_year, state.view_month));
+                }
+                if ui
+                    .interact(next_rect, ui.id().with("lp_next_month"), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    if state.view_month < 12 {
+                        state.view_month += 1;
+                    } else {
+                        state.view_month = 1;
+                        state.view_year += 1;
+                    }
+                    state.sel_year = state.view_year;
+                    state.sel_month = state.view_month;
+                    state.sel_day = state.sel_day.min(days_in_month(state.view_year, state.view_month));
+                }
+                let chevron = Stroke::new(1.8_f32, MUTED);
+                let pc = prev_rect.center();
+                painter.line_segment(
+                    [
+                        Pos2::new(pc.x + px(3.0), pc.y - px(5.5)),
+                        Pos2::new(pc.x - px(2.5), pc.y),
+                    ],
+                    chevron,
+                );
+                painter.line_segment(
+                    [
+                        Pos2::new(pc.x - px(2.5), pc.y),
+                        Pos2::new(pc.x + px(3.0), pc.y + px(5.5)),
+                    ],
+                    chevron,
+                );
+                let nc = next_rect.center();
+                painter.line_segment(
+                    [
+                        Pos2::new(nc.x - px(3.0), nc.y - px(5.5)),
+                        Pos2::new(nc.x + px(2.5), nc.y),
+                    ],
+                    chevron,
+                );
+                painter.line_segment(
+                    [
+                        Pos2::new(nc.x + px(2.5), nc.y),
+                        Pos2::new(nc.x - px(3.0), nc.y + px(5.5)),
+                    ],
+                    chevron,
+                );
+
+                let grid_x = 16.0;
+                let col_w = (base_w - grid_x * 2.0) / 7.0;
+                for (col, name) in ["日", "一", "二", "三", "四", "五", "六"].iter().enumerate() {
+                    painter.text(
+                        at(grid_x + (col as f32 + 0.5) * col_w, 172.0),
+                        Align2::CENTER_CENTER,
+                        *name,
+                        font(12.0),
+                        MUTED,
+                    );
+                }
+                let grid_y = 196.0;
+                let row_h = 42.0;
+                let first_weekday = weekday_sunday0(state.view_year, state.view_month, 1) as i64;
+                let last_day = days_in_month(state.view_year, state.view_month) as i64;
+                let today = civil_from_days(now_local_seconds().div_euclid(86_400));
+                for row in 0..6_i64 {
+                    for col in 0..7_i64 {
+                        let day = row * 7 + col - first_weekday + 1;
+                        if !(1..=last_day).contains(&day) {
+                            continue;
+                        }
+                        let center = at(
+                            grid_x + (col as f32 + 0.5) * col_w,
+                            grid_y + (row as f32 + 0.5) * row_h,
+                        );
+                        let selected = state.sel_year == state.view_year
+                            && state.sel_month == state.view_month
+                            && state.sel_day as i64 == day;
+                        if selected {
+                            painter.circle_filled(center, px(17.0), BLUE);
+                        } else if today == (state.view_year, state.view_month, day as u32) {
+                            painter.circle_stroke(center, px(16.0), Stroke::new(1.2_f32, BLUE));
+                        }
+                        painter.text(
+                            center,
+                            Align2::CENTER_CENTER,
+                            day.to_string(),
+                            font(15.0),
+                            if selected { Color32::WHITE } else { INK },
+                        );
+                        let hit = Rect::from_center_size(center, Vec2::splat(px(38.0)));
+                        if ui
+                            .interact(hit, ui.id().with(("lp_day", row, col)), Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            state.sel_year = state.view_year;
+                            state.sel_month = state.view_month;
+                            state.sel_day = day as u32;
+                        }
+                    }
+                }
+            } else {
+                // ---- 时间弹窗 -------------------------------------------------
+                painter.text(
+                    at(18.0, 20.0),
+                    Align2::LEFT_CENTER,
+                    "选择时间",
+                    font(12.0),
+                    MUTED,
+                );
+                let am_rect = rect_at(14.0, 32.0, 38.0, 28.0);
+                let pm_rect = rect_at(14.0, 62.0, 38.0, 28.0);
+                let pm = state.hour >= 12;
+                for (rect, label, active) in [
+                    (am_rect, "上午", !pm),
+                    (pm_rect, "下午", pm),
+                ] {
+                    if active {
+                        painter.rect_filled(rect, px(2.0), BLUE_SOFT);
+                    }
+                    painter.text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        label,
+                        font(13.0),
+                        if active { BLUE } else { MUTED },
+                    );
+                }
+                if ui
+                    .interact(am_rect, ui.id().with("lp_ampm"), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    state.hour %= 12;
+                }
+                if ui
+                    .interact(pm_rect, ui.id().with("lp_ampm_pm"), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    state.hour = state.hour % 12 + 12;
+                }
+                let hour_rect = rect_at(64.0, 32.0, 80.0, 56.0);
+                let minute_rect = rect_at(172.0, 32.0, 80.0, 56.0);
+                let hour_mode = !state.dial_minute;
+                painter.rect_filled(
+                    hour_rect,
+                    px(2.0),
+                    if hour_mode { BLUE_SOFT } else { THUMB_GRAY },
+                );
+                painter.rect_filled(
+                    minute_rect,
+                    px(2.0),
+                    if hour_mode { THUMB_GRAY } else { BLUE_SOFT },
+                );
+                let hour12 = if state.hour % 12 == 0 { 12 } else { state.hour % 12 };
+                painter.text(
+                    hour_rect.center(),
+                    Align2::CENTER_CENTER,
+                    hour12.to_string(),
+                    font(30.0),
+                    if hour_mode { BLUE } else { INK },
+                );
+                painter.text(
+                    at(158.0, 60.0),
+                    Align2::CENTER_CENTER,
+                    "：",
+                    font(26.0),
+                    INK,
+                );
+                painter.text(
+                    minute_rect.center(),
+                    Align2::CENTER_CENTER,
+                    format!("{:02}", state.minute),
+                    font(30.0),
+                    if hour_mode { INK } else { BLUE },
+                );
+                if ui
+                    .interact(hour_rect, ui.id().with("lp_hour_box"), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    state.dial_minute = false;
+                }
+                if ui
+                    .interact(minute_rect, ui.id().with("lp_minute_box"), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    state.dial_minute = true;
+                }
+
+                // 钟面：小时是 1..12，分钟是 00,05,…55；12 个刻度都在外圈。
+                let center = at(165.0, 286.0);
+                let radius = px(96.0);
+                painter.circle_filled(center, radius, Color32::from_rgb(250, 250, 250));
+                painter.circle_stroke(
+                    center,
+                    radius,
+                    Stroke::new(1.0_f32, Color32::from_rgb(232, 232, 232)),
+                );
+                let ring = radius * 0.74;
+                let bubble = px(18.0);
+                let tick_pos = |index: i64, r: f32| -> Pos2 {
+                    let angle = (index as f32) * 30.0_f32.to_radians();
+                    center + Vec2::new(angle.sin() * r, -angle.cos() * r)
+                };
+                if hour_mode {
+                    let sel_h12 = if hour12 == 12 { 0 } else { hour12 as i64 };
+                    let selected_pos = tick_pos(sel_h12, ring);
+                    painter.line_segment(
+                        [center, selected_pos],
+                        Stroke::new(2.0_f32, BLUE),
+                    );
+                    painter.circle_filled(center, px(3.5), BLUE);
+                    for index in 0..12_i64 {
+                        let label = if index == 0 { 12 } else { index };
+                        let pos = tick_pos(index, ring);
+                        if index == sel_h12 {
+                            painter.circle_filled(pos, bubble, BLUE);
+                            painter.text(
+                                pos,
+                                Align2::CENTER_CENTER,
+                                label.to_string(),
+                                font(15.0),
+                                Color32::WHITE,
+                            );
+                        } else {
+                            painter.text(
+                                pos,
+                                Align2::CENTER_CENTER,
+                                label.to_string(),
+                                font(14.0),
+                                Color32::from_rgb(50, 50, 50),
+                            );
+                        }
+                    }
+                } else {
+                    let sel_index = (state.minute / 5) as i64;
+                    let selected_pos = tick_pos(sel_index, ring);
+                    painter.line_segment(
+                        [center, selected_pos],
+                        Stroke::new(2.0_f32, BLUE),
+                    );
+                    painter.circle_filled(center, px(3.5), BLUE);
+                    for index in 0..12_i64 {
+                        let pos = tick_pos(index, ring);
+                        let label = format!("{:02}", index * 5);
+                        if index == sel_index {
+                            painter.circle_filled(pos, bubble, BLUE);
+                            painter.text(
+                                pos,
+                                Align2::CENTER_CENTER,
+                                label,
+                                font(14.0),
+                                Color32::WHITE,
+                            );
+                        } else {
+                            painter.text(
+                                pos,
+                                Align2::CENTER_CENTER,
+                                label,
+                                font(13.0),
+                                Color32::from_rgb(50, 50, 50),
+                            );
+                        }
+                    }
+                }
+                let dial_rect = Rect::from_center_size(center, Vec2::splat(radius * 2.3));
+                let dial_response = ui
+                    .interact(dial_rect, ui.id().with("lp_dial"), Sense::click_and_drag())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if dial_response.clicked() || dial_response.dragged() {
+                    if let Some(pos) = dial_response.interact_pointer_pos() {
+                        let v = pos - center;
+                        if v.length() <= radius * 1.12 {
+                            let mut deg = v.x.atan2(-v.y).to_degrees();
+                            if deg < 0.0 {
+                                deg += 360.0;
+                            }
+                            if hour_mode {
+                                let index = ((deg / 30.0).round() as i64).rem_euclid(12);
+                                let h12 = if index == 0 { 12 } else { index as u32 };
+                                state.hour = (h12 % 12) + if pm { 12 } else { 0 };
+                                state.dial_minute = true;
+                            } else {
+                                let minute =
+                                    (((deg / 6.0).round() as i64 / 5) * 5).rem_euclid(60);
+                                state.minute = minute as u32;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 底部按钮：取消 / 确定。
+            let cancel_rect = rect_at(206.0, 468.0, 46.0, 34.0);
+            let ok_rect = rect_at(264.0, 468.0, 46.0, 34.0);
+            painter.text(
+                cancel_rect.center(),
+                Align2::CENTER_CENTER,
+                "取消",
+                font(14.0),
+                BLUE,
+            );
+            painter.text(ok_rect.center(), Align2::CENTER_CENTER, "确定", font(14.0), BLUE);
+            if ui
+                .interact(cancel_rect, ui.id().with("lp_cancel"), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                close = true;
+            }
+            if ui
+                .interact(ok_rect, ui.id().with("lp_ok"), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                if is_date {
+                    outcome = Some((
+                        1,
+                        format!(
+                            "{:04}-{:02}-{:02}",
+                            state.sel_year, state.sel_month, state.sel_day
+                        ),
+                    ));
+                } else {
+                    outcome = Some((2, format!("{:02}:{:02}", state.hour, state.minute)));
+                }
+            }
+        });
+
+    if let Some(value) = outcome {
+        state.open = 0;
+        return Some(value);
+    }
+    if close {
+        state.open = 0;
+    }
+    None
+}
+
 /// 到了锁单时间（含整分）就禁止落单；未设置或时间无法识别一律放行。
 fn order_lock_reason(rules: &Rules, now_secs: i64) -> Option<String> {
     if rules.order_lock_at.is_empty() {
@@ -11706,5 +12296,20 @@ mod order_lock_tests {
         let mut loaded = Rules::default();
         load_rules(&connection, &mut loaded);
         assert!(loaded.order_lock_at.is_empty(), "坏时间不能锁住落单");
+    }
+
+    #[test]
+    fn calendar_picker_math_matches_reference_dates() {
+        // 2026-12-16 是周三，2026-12-01 是周二。
+        assert_eq!(weekday_sunday0(2026, 12, 16), 3);
+        assert_eq!(weekday_sunday0(2026, 12, 1), 2);
+        // 2000-01-01 周六，1970-01-01 周四。
+        assert_eq!(weekday_sunday0(2000, 1, 1), 6);
+        assert_eq!(weekday_sunday0(1970, 1, 1), 4);
+        assert_eq!(days_in_month(2026, 2), 28);
+        assert_eq!(days_in_month(2028, 2), 29);
+        assert_eq!(days_in_month(2026, 12), 31);
+        assert!(leap_year(2000));
+        assert!(!leap_year(1900));
     }
 }
