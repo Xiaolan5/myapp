@@ -683,6 +683,7 @@ fn page_argument() -> Page {
         .map(|pair| pair[1].as_str())
     {
         Some("new-order") => Page::NewOrder,
+        Some("full-entry") => Page::FullEntry,
         Some("orders") => Page::Orders,
         Some("redeem") => Page::Redeem,
         Some("winners") => Page::Winners,
@@ -777,6 +778,7 @@ fn blank_user_edit(users: &[ManagedUser]) -> UserEdit {
 enum Page {
     Summary,
     NewOrder,
+    FullEntry,
     Orders,
     Redeem,
     Winners,
@@ -791,6 +793,7 @@ impl Page {
         match self {
             Self::Summary => "汇总",
             Self::NewOrder => "落单",
+            Self::FullEntry => "输入全单",
             Self::Orders => "落单记录",
             Self::Redeem => "兑奖",
             Self::Winners => "中奖号码",
@@ -817,6 +820,7 @@ impl Page {
         match self {
             Self::Summary => "按日期查看每日经营数据",
             Self::NewOrder => "录入号码并快速完成一张订单",
+            Self::FullEntry => "按号码表一次录入整单，数量金额一目了然",
             Self::Orders => "搜索、核对与管理已保存的订单",
             Self::Redeem => "处理中奖订单的兑奖状态",
             Self::Winners => "录入开奖号码并查看当前中奖结果",
@@ -828,10 +832,11 @@ impl Page {
     }
 
     /// Menu order inside the corner drawer, mirroring the reference screenshot.
-    fn menu() -> [Page; 9] {
+    fn menu() -> [Page; 10] {
         [
             Self::Summary,
             Self::NewOrder,
+            Self::FullEntry,
             Self::Orders,
             Self::Redeem,
             Self::Winners,
@@ -1182,6 +1187,11 @@ struct App {
     draft_tickets: Vec<Ticket>,
     entry_kind: TicketKind,
     entry_number: String,
+    /// 「输入全单」号码表：下标 00–99 为该号码的节数输入文本，与草稿里
+    /// 的 2 位数票保持同步。
+    full_grid: Vec<String>,
+    /// 进入页面时从草稿回填一次号码表（另一张落单页也会改同一份草稿）。
+    full_synced: bool,
     /// 备注 / 电子单小窗口与备注内容（落单页）。
     order_remark: String,
     remark_open: bool,
@@ -1693,8 +1703,14 @@ impl App {
             sellers,
             stores,
             draft_tickets: draft_argument(),
-            entry_kind: TicketKind::TwoDigit,
+            entry_kind: if page == Page::FullEntry {
+                TicketKind::FourDigit
+            } else {
+                TicketKind::TwoDigit
+            },
             entry_number: String::new(),
+            full_grid: vec![String::new(); 100],
+            full_synced: false,
             order_remark: String::new(),
             remark_open: false,
             draft_slip_open: false,
@@ -1919,6 +1935,13 @@ impl App {
             self.focus_epoch = self.focus_epoch.wrapping_add(1);
         }
         self.page = page;
+        if page == Page::FullEntry {
+            // 落单页也写同一份草稿，回到输入全单时按草稿重新铺一次号码表；
+            // 输入行默认 4 位数（号码表已经覆盖全部 2 位数）。
+            self.full_synced = false;
+            self.entry_kind = TicketKind::FourDigit;
+            self.entry_number.clear();
+        }
         self.selected_order = None;
         self.toast = None;
         self.drawer_open = false;
@@ -3875,6 +3898,15 @@ impl App {
             .clicked()
         {
             self.remark_open = true;
+            // 弹窗里的备注框立即接管输入焦点，避免仍聚焦的号码框把后续输入吃进去。
+            ui.memory_mut(|m| m.request_focus(egui::Id::new("order_remark")));
+            #[cfg(target_os = "android")]
+            ime::focus(
+                egui::Id::new("order_remark").value(),
+                &self.order_remark,
+                self.order_remark.chars().count(),
+                false,
+            );
         }
         if ui
             .interact(r_clip, ui.id().with("clip_btn"), Sense::click())
@@ -4087,9 +4119,13 @@ impl App {
                 .default_width(300.0)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(&ctx, |ui| {
+                    let remark_id = egui::Id::new("order_remark");
+                    if !ui.memory(|m| m.has_focus(remark_id)) {
+                        ui.memory_mut(|m| m.request_focus(remark_id));
+                    }
                     soft_text_field_styled(
                         ui,
-                        egui::Id::new("order_remark"),
+                        remark_id,
                         &mut remark,
                         "输入本单备注",
                         false,
@@ -4098,6 +4134,15 @@ impl App {
                 });
             self.order_remark = remark;
             self.remark_open = visible;
+            if !visible {
+                // 关闭备注弹窗：一起放掉它占着的焦点与键盘。
+                let id = egui::Id::new("order_remark");
+                ctx.memory_mut(|m| m.surrender_focus(id));
+                ctx.data_mut(|d| d.remove::<(bool, u64)>(id.with("was-focused")));
+                ctx.output_mut(|o| o.ime = None);
+                #[cfg(target_os = "android")]
+                ime::force_hide();
+            }
         }
         if self.draft_slip_open {
             let mut visible = self.draft_slip_open;
@@ -4150,54 +4195,687 @@ impl App {
         }
     }
 
-    fn add_draft_ticket(&mut self) {
-        let input = self.entry_number.trim();
-        let expected = self.entry_kind.digits();
-        // The reference screen writes a ticket as `*12*|3` (number * | 节数).
-        // Accept that form plus the older "123" shorthand: strip the stars,
-        // then either split on `|` or take the trailing digits as the count.
-        let normalized: String = input
-            .chars()
-            .filter(|c| *c != '*' && !c.is_whitespace())
-            .collect();
-        let parts: Vec<&str> = normalized.split('|').collect();
-        let bad = || {
-            format!(
-                "请输入 {expected} 位号码与节数，例如 {}",
-                if expected == 2 { "12*3" } else { "5464*1" }
-            )
+    /// 把草稿里的 2 位数票铺回号码表（进入页面时调用一次）。
+    fn sync_full_grid_from_draft(&mut self) {
+        self.full_grid = vec![String::new(); 100];
+        for ticket in &self.draft_tickets {
+            if ticket.kind == TicketKind::TwoDigit {
+                if let Ok(index) = ticket.number.parse::<usize>() {
+                    if index < self.full_grid.len() {
+                        self.full_grid[index] = ticket.quantity.to_string();
+                    }
+                }
+            }
+        }
+        self.full_synced = true;
+    }
+
+    /// 按号码查找或写入草稿里的 2 位数票；节数为 0 表示移除该号码。
+    fn set_two_digit_quantity(&mut self, number: &str, quantity: u32) {
+        if quantity == 0 {
+            self.draft_tickets.retain(|ticket| {
+                !(ticket.kind == TicketKind::TwoDigit && ticket.number == number)
+            });
+        } else if let Some(existing) = self
+            .draft_tickets
+            .iter_mut()
+            .find(|ticket| ticket.kind == TicketKind::TwoDigit && ticket.number == number)
+        {
+            existing.quantity = quantity;
+        } else {
+            self.draft_tickets.push(Ticket {
+                kind: TicketKind::TwoDigit,
+                number: number.to_owned(),
+                quantity,
+            });
+        }
+    }
+
+    /// 号码表某一格被输入法改写后：清洗为最多 4 位数字，校验锁单/锁定/限购，
+    /// 通过后写回草稿；被拦下时把格子恢复原值并同步清空输入法宿主文本。
+    fn on_full_grid_changed(&mut self, index: usize, number: &str) {
+        let raw = self.full_grid[index].clone();
+        let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).take(4).collect();
+        if digits != raw {
+            self.full_grid[index] = digits.clone();
+        }
+        let quantity: u32 = digits.parse::<u32>().unwrap_or(0);
+        let current: u32 = self
+            .draft_tickets
+            .iter()
+            .find(|ticket| ticket.kind == TicketKind::TwoDigit && ticket.number == number)
+            .map(|ticket| ticket.quantity)
+            .unwrap_or(0);
+        if quantity == current {
+            return;
+        }
+        let revert_text = if current == 0 {
+            String::new()
+        } else {
+            current.to_string()
         };
-        let (number, quantity) = match parts.as_slice() {
-            [number, count]
-                if number.len() == expected
-                    && number.chars().all(|c| c.is_ascii_digit())
-                    && !count.is_empty()
-                    && count.chars().all(|c| c.is_ascii_digit()) =>
-            {
-                match count.parse::<u32>() {
-                    Ok(quantity) if quantity > 0 => (number.to_string(), quantity),
-                    _ => {
-                        self.toast = Some("号码后的节数无效".to_owned());
-                        return;
-                    }
-                }
+        let mut reject = |toast: String| {
+            self.full_grid[index] = revert_text.clone();
+            sync_ime_host(&revert_text);
+            self.toast = Some(toast);
+        };
+        if let Some(reason) = order_lock_reason(&self.rules, now_local_seconds()) {
+            reject(format!("{reason}，不能再购买号码"));
+            return;
+        }
+        if draw_countdown_seconds() <= 0 {
+            reject("今日 15:00 已开奖，不能再购买号码".to_owned());
+            return;
+        }
+        if number_is_locked(&self.rules, TicketKind::TwoDigit, number) {
+            reject(format!("号码 {number} 已锁定，不能购买"));
+            return;
+        }
+        let others: u32 = self
+            .draft_tickets
+            .iter()
+            .filter(|ticket| ticket.kind == TicketKind::TwoDigit && ticket.number != number)
+            .map(|ticket| ticket.quantity)
+            .sum();
+        let limit = self.rules.limit_two;
+        if others.saturating_add(quantity) > limit {
+            reject(format!("超过本店限购数量：{limit}"));
+            return;
+        }
+        self.set_two_digit_quantity(number, quantity);
+    }
+
+    /// 「输入全单」下方输入行提交：2 位数写入号码表，4 位数加入号码 chip。
+    fn add_full_entry_ticket(&mut self) {
+        let (number, quantity) = match parse_ticket_entry(&self.entry_number, self.entry_kind) {
+            Ok(pair) => pair,
+            Err(message) => {
+                self.toast = Some(message);
+                return;
             }
-            [text] if text.len() >= expected && text.chars().all(|c| c.is_ascii_digit()) => {
-                if text.len() == expected {
-                    (text.to_string(), 1)
+        };
+        if let Some(reason) = order_lock_reason(&self.rules, now_local_seconds()) {
+            self.toast = Some(format!("{reason}，不能再购买号码"));
+            return;
+        }
+        if draw_countdown_seconds() <= 0 {
+            self.toast = Some("今日 15:00 已开奖，不能再购买号码".to_owned());
+            return;
+        }
+        if number_is_locked(&self.rules, self.entry_kind, &number) {
+            self.toast = Some(format!("号码 {number} 已锁定，不能购买"));
+            return;
+        }
+        let limit = match self.entry_kind {
+            TicketKind::TwoDigit => self.rules.limit_two,
+            TicketKind::FourDigit => self.rules.limit_four,
+        };
+        match self.entry_kind {
+            TicketKind::TwoDigit => {
+                let index = number.parse::<usize>().unwrap_or(0).min(99);
+                if !self.full_synced {
+                    self.sync_full_grid_from_draft();
+                }
+                let current: u32 = self
+                    .draft_tickets
+                    .iter()
+                    .find(|ticket| ticket.kind == TicketKind::TwoDigit && ticket.number == number)
+                    .map(|ticket| ticket.quantity)
+                    .unwrap_or(0);
+                let next = current.saturating_add(quantity);
+                self.full_grid[index] = next.to_string();
+                self.set_two_digit_quantity(&number, next);
+                let total_by_kind: u32 = self
+                    .draft_tickets
+                    .iter()
+                    .filter(|ticket| ticket.kind == TicketKind::TwoDigit)
+                    .map(|ticket| ticket.quantity)
+                    .sum();
+                if total_by_kind > limit {
+                    self.toast = Some(format!("超过本店限购数量：{limit}"));
                 } else {
-                    let (number, count) = text.split_at(expected);
-                    match count.parse::<u32>() {
-                        Ok(quantity) if quantity > 0 => (number.to_owned(), quantity),
-                        _ => {
-                            self.toast = Some("号码后的节数无效".to_owned());
-                            return;
-                        }
-                    }
+                    self.toast = Some("号码已加入订单".to_owned());
                 }
             }
-            _ => {
-                self.toast = Some(bad());
+            TicketKind::FourDigit => {
+                if let Some(existing) = self
+                    .draft_tickets
+                    .iter_mut()
+                    .find(|ticket| ticket.kind == self.entry_kind && ticket.number == number)
+                {
+                    existing.quantity = existing.quantity.saturating_add(quantity);
+                } else {
+                    self.draft_tickets.push(Ticket {
+                        kind: self.entry_kind,
+                        number,
+                        quantity,
+                    });
+                }
+                let total_by_kind: u32 = self
+                    .draft_tickets
+                    .iter()
+                    .filter(|ticket| ticket.kind == self.entry_kind)
+                    .map(|ticket| ticket.quantity)
+                    .sum();
+                if total_by_kind > limit {
+                    self.toast = Some(format!("超过本店限购数量：{limit}"));
+                } else {
+                    self.toast = Some("号码已加入订单".to_owned());
+                }
+            }
+        }
+        self.entry_number.clear();
+        sync_ime_host("");
+    }
+
+    /// 输入全单：日期标题 + 00–99 号码表（横向滚动，每列十位相同）+ 4 位数
+    /// chip + 号码输入行 + Section Number / Price / 落单 + 备注。
+    fn full_entry_page(&mut self, ui: &mut egui::Ui) {
+        if !self.full_synced {
+            self.sync_full_grid_from_draft();
+        }
+        let wrap_w = ui.available_width().min(460.0);
+        let content_left = ui.available_rect_before_wrap().left();
+        let left = content_left + ((ui.available_width() - wrap_w) * 0.5).max(0.0);
+        let lock_reason = order_lock_reason(&self.rules, now_local_seconds());
+        let open = draw_countdown_seconds() > 0 && lock_reason.is_none();
+
+        // ---- 日期标题（参照截图：2026-12-16 miércoles） ------------------
+        let header_h = 38.0;
+        let (header_rect, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), header_h), Sense::hover());
+        let painter = ui.painter().clone();
+        let title = format!("{} {}", local_date_string(), spanish_weekday());
+        let title_font = FontId::proportional(17.0);
+        for (dx, dy) in [(0.0, 0.0), (0.6, 0.0), (0.0, 0.6)] {
+            painter.text(
+                Pos2::new(left + dx, header_rect.center().y + dy),
+                Align2::LEFT_CENTER,
+                &title,
+                title_font.clone(),
+                Color32::BLACK,
+            );
+        }
+
+        // ---- 00–99 号码表：10 列 × 10 行，列 = 十位，行 = 个位 -----------
+        const GRID_COLS: usize = 10;
+        const GRID_ROWS: usize = 10;
+        let col_w = 80.0_f32;
+        let label_w = 25.0_f32;
+        let inner_gap = 3.0_f32;
+        let input_w = col_w - label_w - inner_gap;
+        let col_gap = 7.0_f32;
+        let row_h = 32.0_f32;
+        let row_gap = 5.0_f32;
+        let grid_w = GRID_COLS as f32 * col_w + (GRID_COLS as f32 - 1.0) * col_gap;
+        let grid_h = GRID_ROWS as f32 * row_h + (GRID_ROWS as f32 - 1.0) * row_gap;
+        let (grid_slot, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), grid_h), Sense::hover());
+        let grid_origin = Pos2::new(left, grid_slot.top());
+        ui.allocate_new_ui(
+            egui::UiBuilder::new().max_rect(Rect::from_min_size(
+                grid_origin,
+                Vec2::new(wrap_w, grid_h),
+            )),
+            |ui| {
+                egui::ScrollArea::horizontal()
+                    .id_salt("full_grid_scroll")
+                    .scroll_bar_visibility(
+                        egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                    )
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let (canvas, _) = ui.allocate_exact_size(
+                            Vec2::new(grid_w, grid_h),
+                            Sense::hover(),
+                        );
+                        let clip = ui.clip_rect();
+                        let focused = ui.memory(|m| m.focused());
+                        for col in 0..GRID_COLS {
+                            let col_x = canvas.left() + col as f32 * (col_w + col_gap);
+                            let col_rect = Rect::from_min_size(
+                                Pos2::new(col_x, canvas.top()),
+                                Vec2::new(col_w, grid_h),
+                            );
+                            let has_focus = (0..GRID_ROWS).any(|row| {
+                                let index = col * GRID_ROWS + row;
+                                focused == Some(egui::Id::new(("full_grid_qty", index)))
+                            });
+                            let offscreen = col_rect.right() <= clip.left()
+                                || col_rect.left() >= clip.right();
+                            if has_focus && offscreen {
+                                // 格子被横向滑出屏幕就放弃焦点并收键盘，避免输入落进
+                                // 看不见的号码；同时清掉 sticky 记录，滑回来不会再抢焦点。
+                                if let Some(id) = focused {
+                                    ui.memory_mut(|m| m.surrender_focus(id));
+                                    ui.data_mut(|d| {
+                                        d.remove::<(bool, u64)>(id.with("was-focused"))
+                                    });
+                                    ui.ctx().output_mut(|o| o.ime = None);
+                                    #[cfg(target_os = "android")]
+                                    ime::force_hide();
+                                }
+                                continue;
+                            }
+                            if !has_focus
+                                && (col_rect.right() < clip.left() - 12.0
+                                    || col_rect.left() > clip.right() + 12.0)
+                            {
+                                continue;
+                            }
+                            for row in 0..GRID_ROWS {
+                                let index = col * GRID_ROWS + row;
+                                let number = format!("{index:02}");
+                                let y = canvas.top() + row as f32 * (row_h + row_gap);
+                                let label_rect = Rect::from_min_size(
+                                    Pos2::new(col_x, y),
+                                    Vec2::new(label_w, row_h),
+                                );
+                                let painter = ui.painter().clone();
+                                painter.rect(
+                                    label_rect,
+                                    3.0,
+                                    Color32::from_rgb(242, 242, 242),
+                                    Stroke::new(1.0_f32, Color32::from_rgb(155, 155, 155)),
+                                    egui::StrokeKind::Inside,
+                                );
+                                painter.text(
+                                    label_rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    &number,
+                                    FontId::proportional(12.5),
+                                    Color32::from_rgb(35, 35, 35),
+                                );
+                                let field_rect = Rect::from_min_size(
+                                    Pos2::new(label_rect.right() + inner_gap, y),
+                                    Vec2::new(input_w, row_h),
+                                );
+                                let changed = ui
+                                    .allocate_new_ui(
+                                        egui::UiBuilder::new().max_rect(field_rect),
+                                        |ui| {
+                                            soft_text_field_styled(
+                                                ui,
+                                                egui::Id::new(("full_grid_qty", index)),
+                                                &mut self.full_grid[index],
+                                                "",
+                                                false,
+                                                FieldStyle::new()
+                                                    .width(input_w)
+                                                    .height(row_h)
+                                                    .text_size(13.0)
+                                                    .radius(3.0)
+                                                    .border_color(Color32::from_rgb(135, 135, 135))
+                                                    .focus_color(ENTRY_BLUE)
+                                                    .numeric(),
+                                            )
+                                            .changed
+                                        },
+                                    )
+                                    .inner;
+                                if changed {
+                                    self.on_full_grid_changed(index, &number);
+                                }
+                            }
+                        }
+                    });
+            },
+        );
+
+        // ---- 4 位数 chip（与落单页同一写法 *号码*|节数，× 删除） ---------
+        let chip_font = FontId::proportional(15.0);
+        let chip_h = 38.0_f32;
+        let chip_gap = 8.0_f32;
+        let mut chip_rows: Vec<Vec<(usize, f32, String)>> = Vec::new();
+        let mut current_row: Vec<(usize, f32, String)> = Vec::new();
+        let mut row_w = 0.0_f32;
+        for (idx, ticket) in self.draft_tickets.iter().enumerate() {
+            if ticket.kind != TicketKind::FourDigit {
+                continue;
+            }
+            let label = format!("*{}*|{}", ticket.number, ticket.quantity);
+            let text_w = ui
+                .fonts(|f| f.layout_no_wrap(label.clone(), chip_font.clone(), ENTRY_PURPLE))
+                .size()
+                .x;
+            let chip_w = text_w + 42.0;
+            if !current_row.is_empty() && row_w + chip_gap + chip_w > wrap_w {
+                chip_rows.push(std::mem::take(&mut current_row));
+                row_w = 0.0;
+            }
+            if !current_row.is_empty() {
+                row_w += chip_gap;
+            }
+            row_w += chip_w;
+            current_row.push((idx, chip_w, label));
+        }
+        if !current_row.is_empty() {
+            chip_rows.push(current_row);
+        }
+        let chips_top = 4.0_f32;
+        let chips_content_h = if chip_rows.is_empty() {
+            0.0
+        } else {
+            chip_rows.len() as f32 * chip_h + (chip_rows.len() as f32 - 1.0) * chip_gap
+        };
+        let chips_h = (chips_top + chips_content_h + 8.0).max(46.0);
+        let (chips_area, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), chips_h), Sense::hover());
+        let painter = ui.painter().clone();
+        let mut remove_chip = None;
+        for (r, chips) in chip_rows.iter().enumerate() {
+            let mut x = left;
+            let y = chips_area.top() + chips_top + r as f32 * (chip_h + chip_gap);
+            for (idx, chip_w, label) in chips {
+                let rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(*chip_w, chip_h));
+                painter.rect(
+                    rect,
+                    6.0,
+                    Color32::WHITE,
+                    Stroke::new(1.0_f32, Color32::from_rgb(224, 224, 228)),
+                    egui::StrokeKind::Inside,
+                );
+                painter.text(
+                    Pos2::new(rect.left() + 12.0, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    label,
+                    chip_font.clone(),
+                    ENTRY_PURPLE,
+                );
+                let cross = Pos2::new(rect.right() - 16.0, rect.center().y);
+                paint_cross(&painter, cross, 5.5, ENTRY_ORDER_RED);
+                if ui
+                    .interact(
+                        Rect::from_center_size(cross, Vec2::splat(28.0)),
+                        ui.id().with(("full_chip_rm", *idx)),
+                        Sense::click(),
+                    )
+                    .clicked()
+                {
+                    remove_chip = Some(*idx);
+                }
+                x += *chip_w + chip_gap;
+            }
+        }
+        if let Some(idx) = remove_chip {
+            self.draft_tickets.remove(idx);
+        }
+
+        // ---- 票种 + 号码输入（蓝色下划线）+ 确定 -------------------------
+        let row_h2 = 44.0_f32;
+        let (entry_area, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h2), Sense::hover());
+        let painter = ui.painter().clone();
+        let kind_w = 76.0_f32;
+        let confirm_w = 78.0_f32;
+        let confirm_x = left + wrap_w - confirm_w;
+        let field_x = left + kind_w;
+        let field_w = (confirm_x - 8.0 - field_x).max(40.0);
+        painter.text(
+            Pos2::new(left + 4.0, entry_area.center().y),
+            Align2::LEFT_CENTER,
+            format!(
+                "{}位数>",
+                match self.entry_kind {
+                    TicketKind::TwoDigit => "2",
+                    TicketKind::FourDigit => "4",
+                }
+            ),
+            FontId::proportional(15.5),
+            CHIP_BLUE,
+        );
+        if ui
+            .interact(
+                Rect::from_min_size(
+                    Pos2::new(left, entry_area.top()),
+                    Vec2::new(kind_w, row_h2),
+                ),
+                ui.id().with("full_kind_toggle"),
+                Sense::click(),
+            )
+            .clicked()
+        {
+            self.entry_kind = match self.entry_kind {
+                TicketKind::TwoDigit => TicketKind::FourDigit,
+                TicketKind::FourDigit => TicketKind::TwoDigit,
+            };
+            self.entry_number.clear();
+            sync_ime_host("");
+        }
+        let field_rect = Rect::from_min_size(
+            Pos2::new(field_x, entry_area.top() + 3.0),
+            Vec2::new(field_w, 36.0),
+        );
+        let mut submitted = false;
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(field_rect), |ui| {
+            submitted = soft_text_field_styled(
+                ui,
+                egui::Id::new("full_entry_number"),
+                &mut self.entry_number,
+                "",
+                false,
+                FieldStyle::new()
+                    .height(36.0)
+                    .width(field_w)
+                    .text_size(16.0)
+                    .radius(0.0)
+                    .focus_color(ENTRY_BLUE)
+                    .underline()
+                    .numeric(),
+            )
+            .submitted;
+        });
+        painter.line_segment(
+            [
+                Pos2::new(field_rect.left(), field_rect.bottom() - 1.0),
+                Pos2::new(field_rect.right(), field_rect.bottom() - 1.0),
+            ],
+            Stroke::new(1.6_f32, ENTRY_BLUE),
+        );
+        let confirm_rect = Rect::from_min_size(
+            Pos2::new(confirm_x, entry_area.top() + 2.0),
+            Vec2::new(confirm_w, 38.0),
+        );
+        painter.rect_filled(confirm_rect, 6.0, ENTRY_BLUE);
+        painter.text(
+            confirm_rect.center(),
+            Align2::CENTER_CENTER,
+            "确定",
+            FontId::proportional(15.0),
+            Color32::WHITE,
+        );
+        if ui
+            .interact(confirm_rect, ui.id().with("full_confirm_btn"), Sense::click())
+            .clicked()
+        {
+            if !open {
+                self.toast = Some(
+                    lock_reason
+                        .clone()
+                        .unwrap_or_else(|| "今日 15:00 已开奖，不能继续落单".to_owned()),
+                );
+            } else if !self.entry_number.trim().is_empty() {
+                self.add_full_entry_ticket();
+            }
+        }
+        let enter_pressed = !self.remark_open
+            && ui.ctx().input(|i| {
+                i.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Key {
+                            key: egui::Key::Enter,
+                            pressed: true,
+                            ..
+                        }
+                    )
+                })
+            });
+        let ime_enter = std::mem::take(&mut self.ime_enter_pending) && !self.remark_open;
+        if Self::order_submit_requested(submitted, enter_pressed, ime_enter) {
+            if !open {
+                self.toast = Some(
+                    lock_reason
+                        .clone()
+                        .unwrap_or_else(|| "今日 15:00 已开奖，不能继续落单".to_owned()),
+                );
+            } else if !self.entry_number.trim().is_empty() {
+                self.add_full_entry_ticket();
+            }
+        }
+
+        // ---- Section Number / Price + 落单 --------------------------------
+        let status_h = 46.0_f32;
+        let (status_area, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), status_h), Sense::hover());
+        let painter = ui.painter().clone();
+        let total_qty: u32 = self.draft_tickets.iter().map(|ticket| ticket.quantity).sum();
+        let total_price = self.draft_total();
+        painter.text(
+            Pos2::new(left + 4.0, status_area.center().y),
+            Align2::LEFT_CENTER,
+            format!(
+                "Section Number: {total_qty}    Price: {}",
+                money(total_price)
+            ),
+            FontId::proportional(14.5),
+            Color32::BLACK,
+        );
+        let submit_w = 78.0_f32;
+        let submit_rect = Rect::from_min_size(
+            Pos2::new(left + wrap_w - submit_w, status_area.top() + 3.0),
+            Vec2::new(submit_w, 38.0),
+        );
+        painter.rect_filled(
+            submit_rect,
+            6.0,
+            if open {
+                ENTRY_BLUE
+            } else {
+                Color32::from_rgb(176, 186, 199)
+            },
+        );
+        painter.text(
+            submit_rect.center(),
+            Align2::CENTER_CENTER,
+            "落单",
+            FontId::proportional(15.0),
+            Color32::WHITE,
+        );
+        if ui
+            .interact(submit_rect, ui.id().with("full_submit_btn"), Sense::click())
+            .clicked()
+        {
+            if !open {
+                self.toast = Some(
+                    lock_reason
+                        .clone()
+                        .unwrap_or_else(|| "今日 15:00 已开奖，不能继续落单".to_owned()),
+                );
+            } else if self.draft_tickets.is_empty() {
+                self.toast = Some("请先添加号码".to_owned());
+            } else {
+                self.save_order();
+            }
+        }
+
+        // ---- 备注（圆角输入框，点击打开备注弹窗） --------------------------
+        ui.add_space(4.0);
+        let remark_h = 52.0_f32;
+        let (remark_area, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), remark_h), Sense::hover());
+        let remark_rect = Rect::from_min_size(
+            Pos2::new(left, remark_area.top()),
+            Vec2::new(wrap_w, remark_h),
+        );
+        let painter = ui.painter().clone();
+        painter.rect(
+            remark_rect,
+            22.0,
+            Color32::WHITE,
+            Stroke::new(1.2_f32, Color32::from_rgb(130, 130, 135)),
+            egui::StrokeKind::Inside,
+        );
+        let remark_empty = self.order_remark.trim().is_empty();
+        let remark_text = if remark_empty {
+            "备注".to_owned()
+        } else {
+            self.order_remark.clone()
+        };
+        let remark_color = if remark_empty {
+            Color32::from_rgb(110, 110, 110)
+        } else {
+            INK
+        };
+        ui.painter()
+            .with_clip_rect(remark_rect.shrink2(Vec2::new(16.0, 4.0)))
+            .text(
+                Pos2::new(remark_rect.left() + 18.0, remark_rect.center().y),
+                Align2::LEFT_CENTER,
+                remark_text,
+                FontId::proportional(15.0),
+                remark_color,
+            );
+        if ui
+            .interact(remark_rect, ui.id().with("full_remark_btn"), Sense::click())
+            .clicked()
+        {
+            self.remark_open = true;
+            // 弹窗里的备注框立即接管输入焦点，避免仍聚焦的号码框把后续输入吃进去。
+            ui.memory_mut(|m| m.request_focus(egui::Id::new("order_remark")));
+            #[cfg(target_os = "android")]
+            ime::focus(
+                egui::Id::new("order_remark").value(),
+                &self.order_remark,
+                self.order_remark.chars().count(),
+                false,
+            );
+        }
+
+        let ctx = ui.ctx().clone();
+        if self.remark_open {
+            let mut visible = self.remark_open;
+            let mut remark = self.order_remark.clone();
+            egui::Window::new("备注")
+                .open(&mut visible)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(300.0)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(&ctx, |ui| {
+                    let remark_id = egui::Id::new("order_remark");
+                    if !ui.memory(|m| m.has_focus(remark_id)) {
+                        ui.memory_mut(|m| m.request_focus(remark_id));
+                    }
+                    soft_text_field_styled(
+                        ui,
+                        remark_id,
+                        &mut remark,
+                        "输入本单备注",
+                        false,
+                        FieldStyle::new(),
+                    );
+                });
+            self.order_remark = remark;
+            self.remark_open = visible;
+            if !visible {
+                // 关闭备注弹窗：一起放掉它占着的焦点与键盘。
+                let id = egui::Id::new("order_remark");
+                ctx.memory_mut(|m| m.surrender_focus(id));
+                ctx.data_mut(|d| d.remove::<(bool, u64)>(id.with("was-focused")));
+                ctx.output_mut(|o| o.ime = None);
+                #[cfg(target_os = "android")]
+                ime::force_hide();
+            }
+        }
+        ui.add_space(24.0);
+    }
+
+    fn add_draft_ticket(&mut self) {
+        let (number, quantity) = match parse_ticket_entry(&self.entry_number, self.entry_kind) {
+            Ok(pair) => pair,
+            Err(message) => {
+                self.toast = Some(message);
                 return;
             }
         };
@@ -4293,6 +4971,9 @@ impl App {
             redeemed: false,
         };
         self.orders.insert(0, order);
+        for cell in &mut self.full_grid {
+            cell.clear();
+        }
         self.toast = Some("落单已保存".to_owned());
     }
 
@@ -8202,6 +8883,7 @@ impl eframe::App for App {
                                 match self.page {
                                     Page::Summary => self.summary_page(ui),
                                     Page::NewOrder => self.new_order_page(ui),
+                                    Page::FullEntry => self.full_entry_page(ui),
                                     Page::Orders => self.orders_page(ui),
                                     Page::Redeem => self.redeem_page(ui),
                                     Page::Winners => self.winners_page(ui),
@@ -11093,6 +11775,48 @@ fn first_locked_ticket<'a>(rules: &Rules, tickets: &'a [Ticket]) -> Option<&'a s
         .map(|ticket| ticket.number.as_str())
 }
 
+/// 解析落单输入框里的 `号码*节数` / `号码|节数` / 连写数字三种写法，
+/// 返回 `(号码, 节数)`；节数必须大于 0，号码位数由票种决定。
+fn parse_ticket_entry(input: &str, kind: TicketKind) -> Result<(String, u32), String> {
+    let expected = kind.digits();
+    let normalized: String = input
+        .chars()
+        .filter(|c| *c != '*' && !c.is_whitespace())
+        .collect();
+    let parts: Vec<&str> = normalized.split('|').collect();
+    let bad = || {
+        format!(
+            "请输入 {expected} 位号码与节数，例如 {}",
+            if expected == 2 { "12*3" } else { "5464*1" }
+        )
+    };
+    match parts.as_slice() {
+        [number, count]
+            if number.len() == expected
+                && number.chars().all(|c| c.is_ascii_digit())
+                && !count.is_empty()
+                && count.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            match count.parse::<u32>() {
+                Ok(quantity) if quantity > 0 => Ok((number.to_string(), quantity)),
+                _ => Err("号码后的节数无效".to_owned()),
+            }
+        }
+        [text] if text.len() >= expected && text.chars().all(|c| c.is_ascii_digit()) => {
+            if text.len() == expected {
+                Ok((text.to_string(), 1))
+            } else {
+                let (number, count) = text.split_at(expected);
+                match count.parse::<u32>() {
+                    Ok(quantity) if quantity > 0 => Ok((number.to_owned(), quantity)),
+                    _ => Err("号码后的节数无效".to_owned()),
+                }
+            }
+        }
+        _ => Err(bad()),
+    }
+}
+
 fn countdown_text() -> String {
     let s = draw_countdown_seconds().max(0);
     format!("{:02}:{:02}:{:02}", s / 3_600, (s % 3_600) / 60, s % 60)
@@ -11733,7 +12457,8 @@ mod user_tests {
     #[test]
     fn user_management_is_in_the_drawer() {
         let menu = Page::menu();
-        assert_eq!(menu.len(), 9);
+        assert_eq!(menu.len(), 10);
+        assert!(menu.contains(&Page::FullEntry));
         assert!(menu.contains(&Page::UserManagement));
         assert_eq!(Page::UserManagement.menu_label(), "用户管理");
     }
@@ -11747,8 +12472,10 @@ mod role_tests {
     fn admin_sees_all_pages_employee_only_sales_pages() {
         let admin = Page::menu_for(AccountRole::Admin);
         let employee = Page::menu_for(AccountRole::Employee);
-        assert_eq!(admin.len(), 9);
-        assert_eq!(employee.len(), 6);
+        assert_eq!(admin.len(), 10);
+        assert_eq!(employee.len(), 7);
+        assert!(employee.contains(&Page::FullEntry), "员工也能用输入全单");
+        assert!(!Page::FullEntry.admin_only());
         for page in [Page::UserManagement, Page::MonthlySummary, Page::Winners] {
             assert!(page.admin_only());
             assert!(page.allowed(AccountRole::Admin));
@@ -12314,5 +13041,46 @@ mod order_lock_tests {
         assert_eq!(days_in_month(2026, 12), 31);
         assert!(leap_year(2000));
         assert!(!leap_year(1900));
+    }
+}
+
+#[cfg(test)]
+mod full_entry_tests {
+    use super::*;
+
+    #[test]
+    fn parses_full_entry_and_draft_inputs() {
+        assert_eq!(
+            parse_ticket_entry("12*3", TicketKind::TwoDigit),
+            Ok(("12".to_owned(), 3))
+        );
+        assert_eq!(
+            parse_ticket_entry("*2135*|6", TicketKind::FourDigit),
+            Ok(("2135".to_owned(), 6))
+        );
+        assert_eq!(
+            parse_ticket_entry("5654|2", TicketKind::FourDigit),
+            Ok(("5654".to_owned(), 2))
+        );
+        assert_eq!(
+            parse_ticket_entry("123", TicketKind::TwoDigit),
+            Ok(("12".to_owned(), 3))
+        );
+        assert_eq!(
+            parse_ticket_entry("54641", TicketKind::FourDigit),
+            Ok(("5464".to_owned(), 1))
+        );
+        assert_eq!(
+            parse_ticket_entry("12*0", TicketKind::TwoDigit),
+            Err("号码后的节数无效".to_owned())
+        );
+        assert_eq!(
+            parse_ticket_entry("12", TicketKind::FourDigit),
+            Err("请输入 4 位号码与节数，例如 5464*1".to_owned())
+        );
+        assert_eq!(
+            parse_ticket_entry("1|2", TicketKind::TwoDigit),
+            Err("请输入 2 位号码与节数，例如 12*3".to_owned())
+        );
     }
 }
