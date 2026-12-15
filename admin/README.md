@@ -9,7 +9,7 @@ node --no-warnings admin/server.mjs
 # 或双击 admin/start.cmd
 ```
 
-打开 <http://127.0.0.1:8788>，默认后台账号 **admin / 123456**（首次登录后到「账号设置」改掉）。
+打开 <http://127.0.0.1:8788>。首次启动会创建默认账号 `admin / 123456`；**当前部署已改名为 `superadmin` 并改过密码**，密码不要写进文档或外发，忘了就到服务端 `admins` 表重置。
 
 可选参数：`--port 8788`、`--host 127.0.0.1`（想让同网段手机访问就写 `--host 0.0.0.0`）。
 
@@ -82,11 +82,11 @@ node --no-warnings admin/server.mjs
 
 ### 已知边界
 
-- **有效期已经能拦住登录（App 0.6.2 起）**：后台除了写 `manage_users`，还会把每个会员的期限写进单独下发的 `licenses` 表——这样管理员这种没有档案行的账号也有期限可用。App 登录时先看 `licenses`，没有行再退回 `manage_users`，过期就停在登录页提示「账号已于 X 到期」。截止日当天仍然可用；没设期限（`待设置`）或日期格式认不出来时一律放行，避免把自己锁在门外。
-- **「停用」目前只是标记**：`active = 0` 不会拦住 App 登录，只影响后台列表的灰显。要一起拦需要再改一行判断，先跟店里确认口径。
+- **期限按角色生效（App 0.6.5 起）**：后台把每个会员的期限写进 `licenses` 表（管理员没有 `manage_users` 档案行，也能有期限）。App 登录先看 `licenses`，没有行再退回 `manage_users`。**员工**到期 / 未生效 → 拦在登录页；**管理员**只是后台授予的身份，到期 / 未生效照常登录，但进入只读模式（不能落单、开奖、兑奖、删除、改用户管理/设置），页面顶部有黄条说明，续期后自动解锁。截止日当天仍可用；没设期限（`待设置`）或日期格式认不出来时一律放行，避免把自己锁在门外。
+- **停用是硬闸门（0.6.3 起）**：`active = 0` 不分管理员/员工，立刻拦登录，且不看日期。会话中途下发停用也会马上踢回登录页。
 - 已经上线过的老会员需要点一次「重新下发」才会补上 `licenses` 行；没补之前登录走的是 `manage_users` 的期限，行为一样。
 - 推送后要等 App 下一次拉取（启动时或 25 秒空闲定时）才能在手机上看到。
-- 手机联调：`python scripts/prod_relay.py` + `adb reverse tcp:8791 tcp:8791`，手机端 `sync_url = http://127.0.0.1:8791`。
+- **当前部署的正式同步地址是 `https://sync.sanbiaolaoduo.com`**（Worker 自定义域名，国内可直连，不需要代理，也不要 `adb reverse`）。`python scripts/prod_relay.py` + `adb reverse tcp:8791 tcp:8791` 只是断网/调试时的兜底方案。
 - 同步走 LWW，本地有未推行时不会被远端更旧的版本覆盖；冲突以时间戳大者为准。
 
 ## 安卓 APK
@@ -147,6 +147,16 @@ node --no-warnings admin/server.mjs --host 0.0.0.0   # 局域网可访问
 | 前提 | 无 | 一个域名，NS 已指向 Cloudflare |
 
 临时隧道适合"先跑起来看看"，**不适合当日常入口**——地址一变，手机 App 里存的地址就失效了。
+
+**当前部署已切到固定隧道**：域名 `sanbiaolaoduo.com` 已接入 Cloudflare，固定隧道名 `sanbiao-admin`（ID `8137445d-1ed3-450e-a2ad-0733add997a4`），DNS 为 `admin.sanbiaolaoduo.com` → `<tunnel-id>.cfargotunnel.com`（已代理）。启动命令：
+
+```powershell
+# 在 cloudflare\bin 目录下，确保 config.yml 和 sanbiao-admin.json 都在
+cloudflared.exe tunnel --config config.yml run sanbiao-admin
+# 或直接在项目根目录：admin\start-public-named.cmd（会同时拉起后台服务和隧道）
+```
+
+后台固定入口：**https://admin.sanbiaolaoduo.com**；App/后台同步入口：**https://sync.sanbiaolaoduo.com**。两个地址都不再随重启变化，App 同步也不需要 `adb reverse`。
 
 ### 配置固定隧道（一次性）
 

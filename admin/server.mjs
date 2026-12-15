@@ -651,7 +651,7 @@ server.listen(PORT, HOST, () => {
   console.log('  三标捞多D · 后台管理');
   console.log(`  本机访问   http://127.0.0.1:${PORT}`);
   for (const ip of nets) console.log(`  局域网      http://${ip}:${PORT}`);
-  console.log('  默认登录   admin / 123456（登录后请到「账号设置」修改）');
+  console.log('  登录账号   首次启动为 admin / 123456，之后以 admins 表为准（当前已改名）');
   const s = sync.status();
   if (s.configured) {
     console.log(`  云同步     ${s.enabled ? '已启用' : '已暂停'} · ${s.url} · 待推 ${s.pending} 行`);
