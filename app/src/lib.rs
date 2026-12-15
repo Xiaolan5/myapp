@@ -2320,13 +2320,13 @@ impl App {
         paint_money_tree(&painter, avatar);
         let text_x = avatar.right() + if rail { 12.0 } else { 16.0 };
         painter.text(
-            Pos2::new(text_x, avatar.top() + if rail { 12.0 } else { 18.0 }),
+            Pos2::new(text_x, avatar.top() + if rail { 10.0 } else { 14.0 }),
             Align2::LEFT_CENTER,
             self.nav_name(),
             FontId::proportional(if rail { 16.0 } else { 18.5 }),
             INK,
         );
-        let role_y = avatar.top() + if rail { 32.0 } else { 48.0 };
+        let role_y = avatar.top() + if rail { 27.0 } else { 36.0 };
         painter.text(
             Pos2::new(text_x, role_y),
             Align2::LEFT_CENTER,
@@ -2334,7 +2334,18 @@ impl App {
             FontId::proportional(if rail { 12.0 } else { 13.5 }),
             MUTED,
         );
-        let rule_y = role_y + if rail { 14.0 } else { 18.0 };
+        // 用户名下方显示账户有效期，数值来自后台下发的 licenses（没有行退回
+        // manage_users），与登录闸门同源；手机抽屉显示完整起止，宽屏侧栏空间
+        // 有限只显示截止日。
+        let validity_y = role_y + if rail { 15.0 } else { 20.0 };
+        painter.text(
+            Pos2::new(text_x, validity_y),
+            Align2::LEFT_CENTER,
+            self.nav_validity(!rail),
+            FontId::proportional(if rail { 10.5 } else { 11.0 }),
+            MUTED,
+        );
+        let rule_y = validity_y + if rail { 15.0 } else { 14.0 };
         painter.line_segment(
             [
                 Pos2::new(text_x, rule_y),
@@ -2400,6 +2411,30 @@ impl App {
 
     fn nav_role(&self) -> String {
         self.current_role().label().to_owned()
+    }
+
+    /// 侧栏用户名下方那行「有效期」。数据与登录闸门同源：先看后台单向下发的
+    /// `licenses`，没有行再退回员工档案 `manage_users`；云同步拉到新期限后
+    /// 下一次重绘就会读到新值。手机抽屉 `full_range` 显示起止，宽屏侧栏只显示
+    /// 截止日。日期统一成后台列表的 `YYYY/MM/DD` 写法。
+    fn nav_validity(&self, full_range: bool) -> String {
+        let Some(user) = self.current_user.as_deref() else {
+            return String::new();
+        };
+        let row = self
+            .db
+            .as_ref()
+            .and_then(|db| load_license(db, user).or_else(|| load_manage_license(db, user)));
+        let Some(row) = row else {
+            return "有效期未设置".to_owned();
+        };
+        let start = format_license_date(&row.license_start);
+        let end = format_license_date(&row.license_end);
+        match (start, end) {
+            (Some(start), Some(end)) if full_range => format!("有效期 {} → {}", start, end),
+            (_, Some(end)) => format!("有效期至 {}", end),
+            _ => "有效期未设置".to_owned(),
+        }
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
@@ -7148,6 +7183,12 @@ fn parse_license_date(text: &str) -> Option<(i64, u32, u32)> {
         return None;
     }
     Some((year, month, day))
+}
+
+/// 把 `M/D/YYYY` / `YYYY-MM-DD` 统一成后台列表的 `YYYY/MM/DD` 写法；
+/// 认不出的日期返回 `None`，由调用方显示「有效期未设置」。
+fn format_license_date(text: &str) -> Option<String> {
+    parse_license_date(text).map(|(year, month, day)| format!("{:04}/{:02}/{:02}", year, month, day))
 }
 
 /// 公历日期 → 距 1970-01-01 的天数（Howard Hinnant 的 days_from_civil）。
