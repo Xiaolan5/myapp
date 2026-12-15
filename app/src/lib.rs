@@ -5368,6 +5368,9 @@ impl App {
                                 }
                             }
                             locked_input.clear();
+                            // 手机输入法的隐藏 EditText 仍是旧号码：不同步清空，
+                            // 下次输入时它会把「旧号码 + 新号码」整串快照送回来。
+                            sync_ime_host("");
                             lock_message = Some(format!("已锁定 {added} 个号码"));
                         }
                     }
