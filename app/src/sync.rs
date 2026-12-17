@@ -18,7 +18,7 @@ use rusqlite::{params, Connection};
 use serde_json::{json, Map, Value};
 
 /// 默认云端地址；可在设置页「云同步」里改，改后存进 settings 表。
-pub const DEFAULT_BASE_URL: &str = "https://sanbiao-lite-sync.2411762397.workers.dev";
+pub const DEFAULT_BASE_URL: &str = "https://sync.sanbiaolaoduo.com";
 
 const PUSH_BATCH: usize = 200;
 const PULL_PAGE: i64 = 5_000;

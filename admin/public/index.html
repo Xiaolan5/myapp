@@ -33,15 +33,14 @@
       <p class="muted">仅限后台管理员账号</p>
       <label class="field">
         <span>账号</span>
-        <input id="login-user" name="username" type="text" autocomplete="username" placeholder="admin" required autofocus>
+        <input id="login-user" name="username" type="text" autocomplete="username" required autofocus>
       </label>
       <label class="field">
         <span>密码</span>
-        <input id="login-pass" name="password" type="password" autocomplete="current-password" placeholder="••••••" required>
+        <input id="login-pass" name="password" type="password" autocomplete="current-password" required>
       </label>
       <p class="form-error" id="login-error" hidden></p>
       <button class="btn primary block" type="submit" id="login-submit">登录</button>
-      <p class="muted tiny center">默认账号 admin / 123456 · 登录后请立即修改</p>
     </form>
   </div>
 </section>
@@ -175,7 +174,7 @@
           <form id="sync-form" class="sync-body">
             <label class="field">
               <span>Worker 地址</span>
-              <input id="s-url" placeholder="https://sanbiao-lite-sync.xxxx.workers.dev" spellcheck="false">
+              <input id="s-url" placeholder="https://sync.sanbiaolaoduo.com" spellcheck="false">
             </label>
             <label class="field">
               <span>同步令牌</span>
@@ -185,7 +184,7 @@
             <label class="field">
               <span>出网代理（可选）</span>
               <input id="s-proxy" placeholder="socks5h://127.0.0.1:1080" spellcheck="false">
-              <p class="hint">国内直连 *.workers.dev 会被重置，填本机 SOCKS5 即可；留空走直连。</p>
+              <p class="hint">默认走自定义域名 sync.sanbiaolaoduo.com，国内可直连；留空走默认地址。</p>
             </label>
             <label class="switch-row">
               <span>自动推送<small>保存会员后立刻把改动推到云端</small></span>
