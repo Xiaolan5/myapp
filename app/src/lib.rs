@@ -1290,6 +1290,9 @@ struct App {
     print_order: Option<usize>,
     /// 点「打印」但未连接打印设备时弹出的引导确认框。
     print_connect_confirm: bool,
+    /// 中奖页锁单三操作（保存时间/立即锁单/解除锁单）点下后先存这里，
+    /// 弹确认框，确认后才真正写入 rules.order_lock_at。
+    lock_confirm: Option<LockAction>,
     editing_order: Option<usize>,
     edit_tickets: Vec<Ticket>,
     toast: Option<String>,
@@ -1811,6 +1814,7 @@ impl App {
             selected_order: order_detail_argument(),
             print_order: None,
             print_connect_confirm: false,
+            lock_confirm: None,
             editing_order: None,
             edit_tickets: Vec::new(),
             toast: None,
@@ -2325,6 +2329,7 @@ impl App {
         self.readonly_reason = None;
         self.logout_confirm = false;
         self.print_connect_confirm = false;
+        self.lock_confirm = None;
         self.page = Page::Summary;
     }
 
@@ -2458,6 +2463,83 @@ impl App {
             self.set_page(Page::Bluetooth);
         } else if cancelled || !open {
             self.print_connect_confirm = false;
+        }
+    }
+
+    /// 中奖页锁单三操作的确认框：取消则丢弃，确认才写入 rules.order_lock_at
+    /// 并给出提示。只有管理员能进中奖页，这里不再单独判角色。
+    fn lock_confirm_window(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.lock_confirm.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut confirmed = false;
+        let mut cancelled = false;
+        let title = match action {
+            LockAction::Unlock => "解除锁单",
+            _ => "锁单确认",
+        };
+        egui::Window::new(title)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(300.0);
+                ui.label(
+                    RichText::new(title)
+                        .size(15.0)
+                        .strong()
+                        .color(INK),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(action.confirm_text())
+                        .size(12.0)
+                        .color(MUTED),
+                );
+                ui.add_space(18.0);
+                ui.horizontal(|ui| {
+                    let button_width = ((ui.available_width() - 8.0) / 2.0).max(96.0);
+                    if ui
+                        .add_sized(
+                            [button_width, 36.0],
+                            egui::Button::new(
+                                RichText::new("取消").size(12.5).color(INK),
+                            )
+                            .fill(Color32::from_rgb(242, 242, 237))
+                            .corner_radius(7.0),
+                        )
+                        .clicked()
+                    {
+                        cancelled = true;
+                    }
+                    let danger = matches!(action, LockAction::LockNow);
+                    if ui
+                        .add_sized(
+                            [button_width, 36.0],
+                            egui::Button::new(
+                                RichText::new("确认").size(12.5).strong().color(Color32::WHITE),
+                            )
+                            .fill(if danger { CORAL } else { TEAL })
+                            .corner_radius(7.0),
+                        )
+                        .clicked()
+                    {
+                        confirmed = true;
+                    }
+                });
+            });
+
+        if confirmed {
+            let now = now_local_seconds();
+            let value = action.resolved_value(now);
+            let message = action.done_message(&value);
+            self.rules.order_lock_at = value;
+            self.toast = Some(message);
+            self.lock_confirm = None;
+        } else if cancelled || !open {
+            self.lock_confirm = None;
         }
     }
 
@@ -3965,9 +4047,12 @@ impl App {
         let lock_reason = order_lock_reason(&self.rules, now_local_seconds());
         let open = draw_countdown_seconds() > 0 && lock_reason.is_none();
 
-        // ---- countdown to today's 15:00 draw -------------------------------
+        // ---- countdown：优先显示距锁单的剩余可下单时间，否则到 15:00 开奖 ----
         let count_rect = Rect::from_min_size(Pos2::new(left, top), Vec2::new(w, count_h));
-        let clock = countdown_text();
+        let clock = seconds_clock_text(order_countdown_seconds(
+            &self.rules,
+            now_local_seconds(),
+        ));
         let count_font = FontId::proportional(26.0);
         let galley = ui
             .fonts(|f| f.layout_no_wrap(clock.clone(), count_font, Color32::BLACK));
@@ -6296,7 +6381,7 @@ impl App {
             lock_time = time.to_owned();
             ui.data_mut(|d| d.insert_temp(lock_source_id, saved_lock.clone()));
         }
-        let mut next_lock: Option<String> = None;
+        let mut lock_action_clicked: Option<LockAction> = None;
         let mut next_locked: Vec<String> = self.rules.locked_numbers.clone();
         let mut lock_message: Option<String> = None;
         let now = now_local_seconds();
@@ -6368,19 +6453,16 @@ impl App {
                     if ui.button("保存锁单时间").clicked() {
                         let candidate = format!("{lock_date} {lock_time}");
                         if parse_lock_datetime(&candidate).is_some() {
-                            next_lock = Some(candidate.clone());
-                            lock_message = Some(format!("锁单时间已设为 {candidate}"));
+                            lock_action_clicked = Some(LockAction::Save(candidate));
                         } else {
                             lock_message = Some("请先选择锁单日期和时间".to_owned());
                         }
                     }
                     if ui.button("立即锁单").clicked() {
-                        next_lock = Some(format!("{} {}", local_date_string(), local_time_string()));
-                        lock_message = Some("已立即锁单，不能再落单".to_owned());
+                        lock_action_clicked = Some(LockAction::LockNow);
                     }
                     if ui.button("解除锁单").clicked() {
-                        next_lock = Some(String::new());
-                        lock_message = Some("已解除锁单".to_owned());
+                        lock_action_clicked = Some(LockAction::Unlock);
                     }
                 });
                 ui.add_space(12.0);
@@ -6464,8 +6546,9 @@ impl App {
             data.insert_temp(locked_input_id, locked_input);
             data.insert_temp(picker_id, picker);
         });
-        if let Some(value) = next_lock {
-            self.rules.order_lock_at = value;
+        // 锁单三操作点击后不立即生效，交给确认弹窗处理（见 lock_confirm_window）。
+        if lock_action_clicked.is_some() {
+            self.lock_confirm = lock_action_clicked;
         }
         self.rules.locked_numbers = next_locked;
         if let Some(message) = lock_message {
@@ -9662,6 +9745,7 @@ impl eframe::App for App {
         // view). Placed after both branches so it is never missed.
         self.logout_window(ctx);
         self.print_connect_window(ctx);
+        self.lock_confirm_window(ctx);
         self.handle_screenshot(ctx);
 
         #[cfg(target_os = "android")]
@@ -11861,16 +11945,25 @@ fn billete_level(number: &str, drawn: &str, place: usize) -> Option<usize> {
 }
 
 fn local_date_string() -> String {
-    let seconds = now_local_seconds();
+    local_date_from_seconds(now_local_seconds())
+}
+
+fn local_time_string() -> String {
+    local_time_from_seconds(now_local_seconds())
+}
+
+/// 把「已带本地时区偏移」的秒数格式化成本地日期，纯函数便于测试。
+fn local_date_from_seconds(seconds: i64) -> String {
     let days = seconds.div_euclid(86_400);
     let (year, month, day) = civil_from_days(days);
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-fn local_time_string() -> String {
-    let seconds = now_local_seconds().rem_euclid(86_400);
-    let hour = seconds / 3_600;
-    let minute = (seconds % 3_600) / 60;
+/// 同上，格式化成本地 `HH:MM`。
+fn local_time_from_seconds(seconds: i64) -> String {
+    let within = seconds.rem_euclid(86_400);
+    let hour = within / 3_600;
+    let minute = (within % 3_600) / 60;
     format!("{hour:02}:{minute:02}")
 }
 
@@ -12972,6 +13065,52 @@ fn draw_lock_picker(ctx: &egui::Context, state: &mut LockPickerState) -> Option<
     None
 }
 
+/// 中奖页三种锁单操作，点击后先记录动作、弹确认框，确认后才写入 rules。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LockAction {
+    /// 保存指定的锁单时间（`YYYY-MM-DD HH:MM`）。
+    Save(String),
+    /// 立即锁单（当前时刻）。
+    LockNow,
+    /// 解除锁单。
+    Unlock,
+}
+
+impl LockAction {
+    /// 确认框正文：告诉用户这一步会造成什么后果。
+    fn confirm_text(&self) -> String {
+        match self {
+            LockAction::Save(value) => {
+                format!("确定把锁单时间设为 {value} 吗？\n到点后所有销售员都不能再落单。")
+            }
+            LockAction::LockNow => "确定立即锁单吗？\n确认后所有销售员都不能再落单。".to_owned(),
+            LockAction::Unlock => "确定解除锁单吗？\n确认后恢复落单。".to_owned(),
+        }
+    }
+
+    /// 确认后真正写入 `rules.order_lock_at` 的值。
+    fn resolved_value(&self, now_secs: i64) -> String {
+        match self {
+            LockAction::Save(value) => value.clone(),
+            LockAction::LockNow => format!(
+                "{} {}",
+                local_date_from_seconds(now_secs),
+                local_time_from_seconds(now_secs)
+            ),
+            LockAction::Unlock => String::new(),
+        }
+    }
+
+    /// 确认后的提示文案。
+    fn done_message(&self, value: &str) -> String {
+        match self {
+            LockAction::Save(_) => format!("锁单时间已设为 {value}"),
+            LockAction::LockNow => "已立即锁单，不能再落单".to_owned(),
+            LockAction::Unlock => "已解除锁单".to_owned(),
+        }
+    }
+}
+
 /// 到了锁单时间（含整分）就禁止落单；未设置或时间无法识别一律放行。
 fn order_lock_reason(rules: &Rules, now_secs: i64) -> Option<String> {
     if rules.order_lock_at.is_empty() {
@@ -13055,9 +13194,21 @@ fn parse_ticket_entry(input: &str, kind: TicketKind) -> Result<(String, u32), St
     }
 }
 
-fn countdown_text() -> String {
-    let s = draw_countdown_seconds().max(0);
+/// 把秒数渲染成 `HH:MM:SS`，负数按 0 处理。
+fn seconds_clock_text(secs: i64) -> String {
+    let s = secs.max(0);
     format!("{:02}:{:02}:{:02}", s / 3_600, (s % 3_600) / 60, s % 60)
+}
+
+/// 落单页大倒计时用的「剩余可下单时间」：取「距锁单时刻」与「距 15:00 开奖」
+/// 两者中较早到点的一个，与 `open`（能否下单）的判断口径完全一致。
+/// 锁单时间未设置或非法时只按 15:00 开奖倒计时。
+fn order_countdown_seconds(rules: &Rules, now_secs: i64) -> i64 {
+    let to_draw = deadline_delta(now_secs);
+    match parse_lock_datetime(&rules.order_lock_at) {
+        Some(deadline) => to_draw.min(deadline - now_secs).max(0),
+        None => to_draw,
+    }
 }
 
 /// `--draft 12*3,33*3,5464*1` seeds the order canvas for screenshot checks.
@@ -14302,6 +14453,44 @@ mod order_lock_tests {
         assert_eq!(days_in_month(2026, 12), 31);
         assert!(leap_year(2000));
         assert!(!leap_year(1900));
+    }
+
+    #[test]
+    fn countdown_uses_lock_deadline_when_set() {
+        // 以某天 00:00（本地秒）为基准，15:00 开奖还有 15 小时。
+        let midnight = days_from_civil((2026, 12, 18)) * 86_400;
+        let mut rules = Rules::default();
+        assert_eq!(order_countdown_seconds(&rules, midnight), 15 * 3_600);
+
+        // 锁单设在 14:00：比 15:00 开奖更早，取锁单点（14 小时）。
+        rules.order_lock_at = "2026-12-18 14:00".to_owned();
+        assert_eq!(order_countdown_seconds(&rules, midnight), 14 * 3_600);
+
+        // 锁单设在 16:00：晚于开奖，仍以 15:00 为准（与能否下单一致）。
+        rules.order_lock_at = "2026-12-18 16:00".to_owned();
+        assert_eq!(order_countdown_seconds(&rules, midnight), 15 * 3_600);
+
+        // 已过锁单点返回 0；坏数据回落到开奖倒计时。
+        rules.order_lock_at = "2026-12-18 14:00".to_owned();
+        assert_eq!(order_countdown_seconds(&rules, midnight + 15 * 3_600), 0);
+        rules.order_lock_at = "坏数据".to_owned();
+        assert_eq!(order_countdown_seconds(&rules, midnight), 15 * 3_600);
+    }
+
+    #[test]
+    fn lock_action_resolves_value_and_message() {
+        // 立即锁单用「当前时刻」落地，格式与 order_lock_at 一致。
+        let noon = days_from_civil((2026, 12, 18)) * 86_400 + 12 * 3_600;
+        let now = LockAction::LockNow.resolved_value(noon);
+        assert_eq!(now, "2026-12-18 12:00");
+        assert!(LockAction::LockNow.done_message(&now).contains("立即锁单"));
+
+        let save = LockAction::Save("2026-12-18 14:30".to_owned());
+        assert_eq!(save.resolved_value(noon), "2026-12-18 14:30");
+        assert!(save.confirm_text().contains("14:30"));
+
+        assert_eq!(LockAction::Unlock.resolved_value(noon), "");
+        assert!(LockAction::Unlock.done_message("").contains("解除"));
     }
 }
 
