@@ -10,9 +10,13 @@
  * 接口：
  *   GET  /                      概览页（各表行数）
  *   GET  /v1/health             健康检查
+ *   POST /v1/auth/login         登录校验（账号/密码必须与后台同步的 accounts 一致）
  *   POST /v1/push               推送变更
  *   GET  /v1/pull?since=<ms>    拉取增量
  *   POST /v1/devices/register   登记设备
+ *
+ * 登录不再由 App 本地明文比对，而是统一到这里查 D1。后台管理系统里的账号
+ * 经 sync.mjs 同步进 accounts 表，后台改密码/停用/删号，App 下次登录立即生效。
  */
 
 type Env = { DB: any; SYNC_TOKEN?: string };
@@ -106,6 +110,74 @@ function normalizeRow(table: string, meta: TableMeta, raw: any, deviceId: string
   row.deleted = raw.deleted ? 1 : 0;
   row.device_id = String(raw.device_id || deviceId || '').slice(0, 64);
   return row;
+}
+
+/**
+ * 登录校验：App 点登录时把账号/密码发到这里，查 D1 的 accounts 表比对。
+ * 只有后台管理系统里存在、未删除、密码相符的账号才能登录——后台改密码或
+ * 删号后，App 本地那份旧副本即使还在也不作数。
+ *
+ * 返回账号画像（不含密码）+ 许可行，App 用它们走与本地一致的期限闸门，
+ * 这样「停用/到期」也以后台为准；密码绝不下发。
+ * 失败原因统一成一句，避免泄露「账号存在但密码错」这类信息。
+ */
+async function authLogin(req: Request, env: Env): Promise<Response> {
+  let body: any;
+  try {
+    body = await req.json();
+  } catch {
+    return json({ ok: false, error: '请求体不是合法 JSON' }, 400);
+  }
+  const username = String(body?.username || '').trim().slice(0, 64);
+  const password = String(body?.password ?? '');
+  if (!username || !password) {
+    return json({ ok: false, error: '请输入账号和密码' }, 400);
+  }
+
+  const row = await env.DB.prepare(
+    `SELECT username, store, role, position FROM accounts
+     WHERE username = ?1 AND password = ?2 AND deleted = 0 LIMIT 1`,
+  )
+    .bind(username, password)
+    .first();
+  if (!row) {
+    return json({ ok: false, error: '账号或密码不正确，或账号不存在' }, 401);
+  }
+
+  // 许可行：管理员没有 manage_users 档案，只靠 licenses；员工两边都有。
+  // 与 App 端 license_decision 同源：优先 licenses，缺行再退回 manage_users。
+  let license = await env.DB.prepare(
+    `SELECT license_start, license_end, active FROM licenses
+     WHERE account = ?1 AND deleted = 0 LIMIT 1`,
+  )
+    .bind(username)
+    .first();
+  if (!license) {
+    license = await env.DB.prepare(
+      `SELECT license_start, license_end, active FROM manage_users
+       WHERE account = ?1 AND deleted = 0 LIMIT 1`,
+    )
+      .bind(username)
+      .first();
+  }
+
+  return json({
+    ok: true,
+    account: {
+      username: String(row.username),
+      store: String(row.store ?? ''),
+      role: String(row.role ?? 'employee'),
+      position: Number(row.position ?? 0),
+    },
+    license: license
+      ? {
+          license_start: String(license.license_start ?? ''),
+          license_end: String(license.license_end ?? ''),
+          active: Number(license.active ?? 0) !== 0,
+        }
+      : null,
+    server_time: Date.now(),
+  });
 }
 
 async function push(req: Request, env: Env): Promise<Response> {
@@ -312,6 +384,9 @@ export default {
     }
     if (!authorized(req, env)) {
       return json({ ok: false, error: '未授权：缺少或错误的 Bearer token' }, 401);
+    }
+    if (req.method === 'POST' && url.pathname === '/v1/auth/login') {
+      return authLogin(req, env);
     }
     if (req.method === 'POST' && url.pathname === '/v1/push') {
       return push(req, env);

@@ -1136,6 +1136,123 @@ fn describe(err: &ureq::Error) -> String {
     }
 }
 
+/* ------------------------------------------------------------------ 登录校验 */
+
+/// 后台下发的许可镜像；None 表示没有期限行，按「放行」处理。
+#[derive(Clone, Debug)]
+pub struct AuthLicense {
+    pub license_start: String,
+    pub license_end: String,
+    pub active: bool,
+}
+
+/// 一次登录校验的结果（后台线程 → UI）。账号密码一律由服务器裁决，
+/// 本地旧副本哪怕还在，也不能让一个后台已删除/改密的账号登录。
+#[derive(Clone, Debug)]
+pub enum LoginOutcome {
+    /// 校验通过，带回后台的账号画像（不含密码）与许可行。
+    Authenticated {
+        username: String,
+        store: String,
+        role: String,
+        position: i64,
+        license: Option<AuthLicense>,
+    },
+    /// 服务器明确拒绝：账号不存在、密码不符或账号已删除（带服务器文案）。
+    BadCredentials(String),
+    /// 断网 / 未配置令牌 / 服务器异常——一律禁止登录，绝不用本地缓存兜底。
+    Error(String),
+}
+
+/// 向服务器发起一次登录校验。ureq 是阻塞的，放到专用后台线程；
+/// 调用方持有返回的 Receiver，在渲染循环里 try_recv 取结果。
+pub fn login_async(
+    base_url: &str,
+    token: &str,
+    username: &str,
+    password: &str,
+) -> Receiver<LoginOutcome> {
+    let (tx, rx) = channel();
+    let url = format!("{}/v1/auth/login", base_url.trim_end_matches('/'));
+    let token = token.to_owned();
+    let username = username.to_owned();
+    let password = password.to_owned();
+    let spawned = std::thread::Builder::new()
+        .name("sanbiao-login".to_owned())
+        .spawn(move || {
+            install_crypto();
+            let outcome = login_once(&url, &token, &username, &password);
+            let _ = tx.send(outcome);
+        });
+    if spawned.is_err() {
+        // 线程都起不来时也要给 UI 一个明确结果，否则登录按钮会永远转圈。
+        let (tx2, rx2) = channel();
+        let _ = tx2.send(LoginOutcome::Error("无法启动校验线程".to_owned()));
+        return rx2;
+    }
+    rx
+}
+
+fn login_once(url: &str, token: &str, username: &str, password: &str) -> LoginOutcome {
+    if token.trim().is_empty() {
+        return LoginOutcome::Error("未配置同步令牌，无法校验账号".to_owned());
+    }
+    let body = json!({ "username": username, "password": password }).to_string();
+    let text = match http_post(url, token, &body) {
+        Ok(text) => text,
+        Err(err) => {
+            // 断网 / 服务器不可达一律拦住，绝不使用本地缓存放行。
+            return LoginOutcome::Error(format!("无法连接服务器校验账号：{err}"));
+        }
+    };
+    parse_login_response(&text)
+}
+
+/// 纯解析：服务器响应 → 登录结果。抽出来单独测试「拒绝 / 成功 / 坏响应」三条路。
+fn parse_login_response(text: &str) -> LoginOutcome {
+    let value: Value = match serde_json::from_str(text) {
+        Ok(value) => value,
+        Err(_) => return LoginOutcome::Error("服务器返回异常，请稍后重试".to_owned()),
+    };
+    match value.get("ok").and_then(|v| v.as_bool()) {
+        Some(true) => {}
+        // 服务器明确返回 ok:false —— 账号密码被拒（账号不存在/密码不符/已删）。
+        Some(false) => {
+            let reason = value
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("账号或密码不正确")
+                .to_owned();
+            return LoginOutcome::BadCredentials(reason);
+        }
+        // 缺 ok 字段或结构异常一律当错误处理，绝不误判成「凭据错误」，
+        // 更不能被当成放行。
+        None => return LoginOutcome::Error("服务器返回异常，请稍后重试".to_owned()),
+    }
+    let account = match value.get("account") {
+        Some(account) => account,
+        None => return LoginOutcome::Error("服务器返回缺少账号信息".to_owned()),
+    };
+    let license = value.get("license").and_then(|lic| {
+        if lic.is_null() {
+            None
+        } else {
+            Some(AuthLicense {
+                license_start: lic.get("license_start").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                license_end: lic.get("license_end").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                active: lic.get("active").and_then(|v| v.as_bool()).unwrap_or(true),
+            })
+        }
+    });
+    LoginOutcome::Authenticated {
+        username: account.get("username").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+        store: account.get("store").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+        role: account.get("role").and_then(|v| v.as_str()).unwrap_or("employee").to_owned(),
+        position: account.get("position").and_then(|v| v.as_i64()).unwrap_or(0),
+        license,
+    }
+}
+
 /// 同步日志：桌面走 stderr，Android 额外写 logcat（tag `sanbiao`）。
 ///
 /// 手机上没有终端，出问题时只能靠 `adb logcat -s sanbiao` 看失败原因。
@@ -1322,6 +1439,48 @@ pub fn ensure_device_id(connection: &Connection) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_response_success_carries_account_and_license() {
+        let text = r#"{"ok":true,"account":{"username":"admin","store":"中心店","role":"admin","position":3},"license":{"license_start":"1/1/2026","license_end":"12/1/2026","active":true},"server_time":1}"#;
+        match parse_login_response(text) {
+            LoginOutcome::Authenticated { username, store, role, position, license } => {
+                assert_eq!(username, "admin");
+                assert_eq!(store, "中心店");
+                assert_eq!(role, "admin");
+                assert_eq!(position, 3);
+                let lic = license.expect("许可行");
+                assert_eq!(lic.license_end, "12/1/2026");
+                assert!(lic.active);
+            }
+            other => panic!("期望成功，实得 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn login_response_null_license_is_allowed() {
+        let text = r#"{"ok":true,"account":{"username":"boss","role":"admin"},"license":null}"#;
+        match parse_login_response(text) {
+            LoginOutcome::Authenticated { license, .. } => assert!(license.is_none()),
+            other => panic!("期望成功，实得 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn login_response_rejection_keeps_server_reason() {
+        let text = r#"{"ok":false,"error":"账号或密码不正确，或账号不存在"}"#;
+        match parse_login_response(text) {
+            LoginOutcome::BadCredentials(reason) => assert!(reason.contains("账号或密码")),
+            other => panic!("期望拒绝，实得 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn login_response_garbage_is_error_not_authenticated() {
+        // 坏响应绝不能被当成放行（否则断网/中间人返回垃圾就能进系统）。
+        assert!(matches!(parse_login_response("not json"), LoginOutcome::Error(_)));
+        assert!(matches!(parse_login_response("{}"), LoginOutcome::Error(_)));
+    }
 
     fn settings_db() -> Connection {
         let connection = Connection::open_in_memory().expect("open memory db");

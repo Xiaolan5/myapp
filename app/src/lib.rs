@@ -2,6 +2,7 @@
 // cdylib (NativeActivity) both enter through this module.
 
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -633,7 +634,6 @@ pub fn android_main(app: PlatformApp) {
 fn run_app(android_app: Option<PlatformApp>) -> eframe::Result<()> {
     let screenshot_path = screenshot_argument();
     let initial_page = page_argument();
-    let autologin = autologin_argument();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("三标捞多D · 简洁版")
         .with_inner_size([430.0, 860.0])
@@ -677,7 +677,6 @@ fn run_app(android_app: Option<PlatformApp>) -> eframe::Result<()> {
                 cc,
                 screenshot_path,
                 initial_page,
-                autologin,
             )))
         }),
     )
@@ -730,11 +729,9 @@ fn scroll_argument() -> Option<f32> {
         .and_then(|pair| pair[1].trim().parse().ok())
 }
 
-fn autologin_argument() -> bool {
-    std::env::args().any(|arg| arg == "--autologin")
-}
-
-/// Credential lookup shared by the login screen and the dev harness.
+/// Credential lookup kept only for local unit tests of the account model.
+/// Real logins are verified by the server (`/v1/auth/login`); this never
+/// decides whether a user may enter the app.
 fn authenticate_accounts(accounts: &[Account], username: &str, password: &str) -> Option<Account> {
     accounts
         .iter()
@@ -742,8 +739,9 @@ fn authenticate_accounts(accounts: &[Account], username: &str, password: &str) -
         .cloned()
 }
 
-/// Dev-only: `--login <user>:<password>` logs in through the same credential
-/// lookup as the real screen, so role-restricted layouts can be captured.
+/// Dev-only: `--login <user>:<password>` pre-fills the login form so
+/// role-restricted layouts can be captured. It no longer authenticates locally —
+/// the screenshot harness goes through the same server check as a real login.
 fn login_argument() -> Option<(String, String)> {
     let args: Vec<String> = std::env::args().collect();
     args.windows(2)
@@ -1313,6 +1311,12 @@ struct App {
     auth_username: String,
     auth_password: String,
     auth_error: Option<String>,
+    /// 正在等服务器返回登录校验结果；期间禁用按钮，避免重复提交。
+    auth_pending: bool,
+    /// 后台登录校验线程的结果接收端（ureq 阻塞，不能在 UI 线程调用）。
+    login_rx: Option<Receiver<sync::LoginOutcome>>,
+    /// 截图 harness 用 --login 预填并自动校验，成功后跳回 --page 指定页。
+    harness_page: Option<Page>,
     /// 管理员有效期到了仍能进页面，但业务写入全部锁住；员工不会用到这个字段
     /// （他们到期直接被挡在登录页）。云端下发新期限后会自动刷新。
     readonly_reason: Option<String>,
@@ -1692,7 +1696,6 @@ impl App {
         cc: &eframe::CreationContext<'_>,
         screenshot_path: Option<PathBuf>,
         initial_page: Page,
-        autologin: bool,
     ) -> Self {
         // 排查用：`--sync-once` 直接推送 + 拉取一次再退出，不进入 UI 循环。
         if std::env::args().any(|arg| arg == "--sync-once") {
@@ -1710,36 +1713,13 @@ impl App {
         let (db, rules, sellers, stores, orders, draws) = Self::open_state();
         let accounts = load_accounts(db.as_ref());
         let users = load_manage_users(db.as_ref());
-        // `--login` 也得过同一道期限闸门，否则截图脚本能绕过「到期登不上」。
-        let mut harness_error = None;
-        let mut harness_readonly = None;
-        let auto_account = if autologin {
-            authenticate_accounts(&accounts, "admin", "123456").map(|account| {
-                harness_readonly = license_gate(db.as_ref(), &account.username, account.role).1;
-                account
-            })
-        } else {
-            login_argument().and_then(|(user, pass)| {
-                let account = authenticate_accounts(&accounts, &user, &pass)?;
-                let (blocked, readonly) = license_gate(db.as_ref(), &account.username, account.role);
-                if let Some(reason) = blocked {
-                    harness_error = Some(reason);
-                    None
-                } else {
-                    harness_readonly = readonly;
-                    Some(account)
-                }
-            })
-        };
-        let role = auto_account
-            .as_ref()
-            .map(|a| a.role)
-            .unwrap_or(AccountRole::Employee);
-        let page = if initial_page.allowed(role) {
-            initial_page
-        } else {
-            Page::Summary
-        };
+        // 登录一律由服务器裁决（/v1/auth/login）：本地 accounts 只是展示用的缓存，
+        // 不再负责放行。`--autologin` 后门已删除；`--login` 只预填表单，截图脚本
+        // 同样走服务器校验，拿不到服务器结果就停在登录页。
+        let harness_login = login_argument();
+        // 启动时一律未登录；截图脚本登录后跳回 --page 指定页，校验放到
+        // LoginOutcome 处理里按服务器返回的 role 做。
+        let page = initial_page;
         let user_edit = if new_user_argument() {
             Some(blank_user_edit(&users))
         } else {
@@ -1804,7 +1784,7 @@ impl App {
             users: users.clone(),
         });
 
-        Self {
+        let mut app = Self {
             page,
             rules,
             orders,
@@ -1838,17 +1818,21 @@ impl App {
             people_store: "所有店铺".to_owned(),
             people_seller: String::new(),
             accounts,
-            current_user: auto_account.as_ref().map(|a| a.username.clone()),
-            current_store: auto_account.map(|a| a.store).unwrap_or_default(),
+            current_user: None,
+            current_store: String::new(),
             summary_date,
             summary_store: "所有店铺".to_owned(),
             summary_seller: "全部销售员".to_owned(),
             summary_sort_by_number: true,
             drawer_open: std::env::args().any(|arg| arg == "--drawer"),
-            auth_username: String::new(),
-            auth_password: String::new(),
-            auth_error: harness_error,
-            readonly_reason: harness_readonly,
+            // --login 只预填表单；校验仍走服务器，和真人点登录完全同一条路。
+            auth_username: harness_login.as_ref().map(|(u, _)| u.clone()).unwrap_or_default(),
+            auth_password: harness_login.as_ref().map(|(_, p)| p.clone()).unwrap_or_default(),
+            auth_error: None,
+            auth_pending: false,
+            login_rx: None,
+            harness_page: harness_login.as_ref().map(|_| initial_page),
+            readonly_reason: None,
             db,
             persisted: None,
             loaded,
@@ -1871,13 +1855,22 @@ impl App {
             users,
             user_edit,
             sync: sync_handle,
-            sync_url,
-            sync_token,
+            sync_url: sync_url.clone(),
+            sync_token: sync_token.clone(),
             sync_enabled,
             sync_last_error: String::new(),
             account_baseline,
             sync_revision,
+        };
+        // 截图 harness：--login 预填了账号密码，启动时就走一次服务器校验，
+        // 和真人点登录完全同一条路径（拿不到服务器结果就停在登录页）。
+        if let Some((user, pass)) = harness_login {
+            app.login_rx = Some(sync::login_async(
+                &sync_url, &sync_token, &user, &pass,
+            ));
+            app.auth_pending = true;
         }
+        app
     }
 
     fn open_state() -> (Option<Connection>, Rules, Vec<Seller>, Vec<Store>, Vec<Order>, Vec<DrawRecord>) {
@@ -2181,9 +2174,15 @@ impl App {
 
                         ui.add_space(4.0);
                         let ready = !self.auth_username.trim().is_empty()
-                            && !self.auth_password.is_empty();
+                            && !self.auth_password.is_empty()
+                            && !self.auth_pending;
+                        let label = if self.auth_pending {
+                            "正在校验…"
+                        } else {
+                            "登录"
+                        };
                         let button = egui::Button::new(
-                            RichText::new("登录").size(14.0).strong().color(Color32::WHITE),
+                            RichText::new(label).size(14.0).strong().color(Color32::WHITE),
                         )
                         .fill(if ready {
                             TEAL
@@ -2203,33 +2202,114 @@ impl App {
     }
 
     fn submit_auth(&mut self) {
+        if self.auth_pending {
+            return;
+        }
         let username = self.auth_username.trim().to_owned();
         let password = self.auth_password.clone();
-        if let Some(account) = self.authenticate(&username, &password) {
-            // 密码对了还要看期限：员工到期直接挡在门外；管理员只是身份，
-            // 到期照样能进页面，但改成只读，不能再落单/开奖/改资料。
-            let (blocked, readonly) =
-                license_gate(self.db.as_ref(), &account.username, account.role);
-            if let Some(reason) = blocked {
-                self.auth_password.clear();
-                self.readonly_reason = None;
-                self.auth_error = Some(reason);
+        if username.is_empty() || password.is_empty() {
+            return;
+        }
+        // 账号密码不再本地比对：后台管理系统才是权威，交给服务器裁决。
+        // ureq 阻塞，放到后台线程；结果在 update() 里 poll 处理。
+        self.auth_pending = true;
+        self.auth_error = None;
+        self.login_rx = Some(sync::login_async(
+            &self.sync_url,
+            &self.sync_token,
+            &username,
+            &password,
+        ));
+    }
+
+    /// 取回后台线程的登录校验结果。只有服务器判定通过才放行，
+    /// 账号被后台删除/改密、或断网，都停在登录页。
+    fn poll_login(&mut self) {
+        let Some(rx) = self.login_rx.as_ref() else {
+            return;
+        };
+        let outcome = match rx.try_recv() {
+            Ok(outcome) => outcome,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.login_rx = None;
+                self.auth_pending = false;
+                self.auth_error = Some("校验线程异常退出，请重试".to_owned());
                 return;
             }
-            self.readonly_reason = readonly;
-            self.current_user = Some(account.username.clone());
-            self.current_store = account.store;
-            self.auth_error = None;
-            self.clear_auth_fields();
-            self.set_page(Page::Summary);
-            // The login page is gone, so the keyboard must go with it: `set_page`
-            // only resets focus when the page actually changed, which it did not
-            // here (summary is the default page).
-            #[cfg(target_os = "android")]
-            ime::force_hide();
-        } else {
-            self.auth_error = Some("用户名或密码不正确".to_owned());
+        };
+        self.login_rx = None;
+        self.auth_pending = false;
+        match outcome {
+            sync::LoginOutcome::Authenticated {
+                username,
+                store,
+                role,
+                position,
+                license,
+            } => {
+                let role = AccountRole::from_str(&role);
+                // 期限闸门用服务器下发的许可行，和后台的停用/到期口径一致。
+                let license_row = license.map(|lic| LicenseRow {
+                    license_start: lic.license_start,
+                    license_end: lic.license_end,
+                    active: lic.active,
+                });
+                let (blocked, readonly) =
+                    license_decision_row(license_row.as_ref(), role, &local_date_string());
+                if let Some(reason) = blocked {
+                    self.auth_password.clear();
+                    self.readonly_reason = None;
+                    self.auth_error = Some(reason);
+                    return;
+                }
+                self.readonly_reason = readonly;
+                self.current_user = Some(username);
+                self.current_store = store;
+                self.auth_error = None;
+                self.clear_auth_fields();
+                // 服务器回带 position：同步本地展示用的 accounts 画像，
+                // 让侧栏角色、销售员归属等和后台保持一致。
+                self.adopt_remote_account(
+                    self.current_user.clone().unwrap_or_default(),
+                    self.current_store.clone(),
+                    role,
+                    position,
+                );
+                let target = self.harness_page.take().unwrap_or(Page::Summary);
+                let target = if target.allowed(role) { target } else { Page::Summary };
+                self.set_page(target);
+                #[cfg(target_os = "android")]
+                ime::force_hide();
+            }
+            sync::LoginOutcome::BadCredentials(reason) => {
+                self.auth_password.clear();
+                self.auth_error = Some(reason);
+            }
+            sync::LoginOutcome::Error(reason) => {
+                self.auth_error = Some(reason);
+            }
         }
+    }
+
+    /// 用服务器返回的账号画像覆盖本地展示缓存（不写库、不触发同步）：
+    /// 只影响角色/门店/排序这些展示字段，权威数据始终在后台。
+    fn adopt_remote_account(&mut self, username: String, store: String, role: AccountRole, position: i64) {
+        if username.is_empty() {
+            return;
+        }
+        if let Some(existing) = self.accounts.iter_mut().find(|a| a.username == username) {
+            existing.store = store;
+            existing.role = role;
+        } else {
+            self.accounts.push(Account {
+                username,
+                password: String::new(),
+                store,
+                role,
+            });
+        }
+        let _ = position; // 排序展示暂不消费，保留字段以便后续复用。
     }
 
     fn clear_auth_fields(&mut self) {
@@ -8709,7 +8789,17 @@ fn license_decision(
     };
     let row =
         load_license(connection, account).or_else(|| load_manage_license(connection, account));
-    let Some(reason) = license_reason(row.as_ref(), today_text) else {
+    license_decision_row(row.as_ref(), role, today_text)
+}
+
+/// 与 `license_decision` 共用的分流逻辑，区别是许可行由调用方给：
+/// 本地会话刷新走数据库读出的行，服务器登录校验走响应里下发的行。
+fn license_decision_row(
+    row: Option<&LicenseRow>,
+    role: AccountRole,
+    today_text: &str,
+) -> (Option<String>, Option<String>) {
+    let Some(reason) = license_reason(row, today_text) else {
         return (None, None);
     };
     if reason.hard_stop || !role.is_admin() {
@@ -9367,6 +9457,12 @@ fn seed_stores() -> Vec<Store> {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 服务器登录校验结果：通过才放行，断网/账号被删都停在登录页。
+        if self.auth_pending || self.login_rx.is_some() {
+            self.poll_login();
+            // 等网络期间保持出帧，否则结果回来了界面也不刷新。
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
         // 后台同步线程的结果：成功只更新状态，失败提示一次（同一错误不重复弹）。
         for event in self.sync.poll() {
             match event {
