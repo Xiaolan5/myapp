@@ -4101,7 +4101,7 @@ impl App {
 
         // ---- countdown：显示距管理员锁单时刻的剩余可下单时间 ----
         let count_rect = Rect::from_min_size(Pos2::new(left, top), Vec2::new(w, count_h));
-        let clock = seconds_clock_text(order_countdown_seconds(&self.rules, now_secs));
+        let clock = order_countdown_text(&self.rules, now_secs);
         let count_font = FontId::proportional(26.0);
         let galley = ui
             .fonts(|f| f.layout_no_wrap(clock.clone(), count_font, Color32::BLACK));
@@ -13286,6 +13286,16 @@ fn order_countdown_seconds(rules: &Rules, now_secs: i64) -> i64 {
     }
 }
 
+/// 落单页顶部时钟文本：未设置合法锁单时刻（尚未开设新期）时显示「未设」，
+/// 不再用 00:00:00 误导为「已锁单/已开奖」；已设置则照常显示剩余 HH:MM:SS。
+fn order_countdown_text(rules: &Rules, now_secs: i64) -> String {
+    if parse_lock_datetime(&rules.order_lock_at).is_none() {
+        "未设".to_owned()
+    } else {
+        seconds_clock_text(order_countdown_seconds(rules, now_secs))
+    }
+}
+
 /// 落单页右上角常态显示的「本期锁单时间」徽标文字。管理员在中奖录入页设的
 /// 锁单时间经云同步下发到员工端，员工虽进不了中奖页，也能在这里看到具体时点。
 /// 只有设置了合法锁单时间才返回，例如「14:30 锁单」；未设置返回 None。
@@ -14609,6 +14619,25 @@ mod order_lock_tests {
         assert_eq!(order_countdown_seconds(&rules, midnight + 15 * 3_600), 0);
         rules.order_lock_at = "坏数据".to_owned();
         assert_eq!(order_countdown_seconds(&rules, midnight), 0);
+    }
+
+    #[test]
+    fn countdown_text_shows_unset_instead_of_zero() {
+        let midnight = days_from_civil((2026, 12, 18)) * 86_400;
+        let mut rules = Rules::default();
+        // 未设锁单：时钟位置显示「未设」，不再误导成 00:00:00。
+        assert_eq!(order_countdown_text(&rules, midnight), "未设");
+        // 非法数据同样视为未设。
+        rules.order_lock_at = "坏数据".to_owned();
+        assert_eq!(order_countdown_text(&rules, midnight), "未设");
+        // 设了合法锁单时刻：照常显示剩余 HH:MM:SS。
+        rules.order_lock_at = "2026-12-18 16:00:00".to_owned();
+        assert_eq!(order_countdown_text(&rules, midnight), "16:00:00");
+        // 已过锁单点：显示 00:00:00，配合「已锁单」徽标。
+        assert_eq!(
+            order_countdown_text(&rules, midnight + 17 * 3_600),
+            "00:00:00"
+        );
     }
 
     #[test]
