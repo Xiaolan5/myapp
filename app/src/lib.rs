@@ -813,7 +813,7 @@ impl Page {
             Self::FullEntry => "输入全单",
             Self::Orders => "落单记录",
             Self::Redeem => "兑奖",
-            Self::Winners => "中奖号码",
+            Self::Winners => "中奖信息录入",
             Self::People => "个人销售",
             Self::Settings => "规则设置",
             // The reference screen calls this page "余额" in the top bar.
@@ -984,8 +984,8 @@ impl Default for Rules {
         Self {
             price_two: 0.25,
             price_four: 1.0,
-            limit_two: 4000,
-            limit_four: 40,
+            limit_two: 2000,
+            limit_four: 20,
             seller_commission: 0.5,
             chance_first: 56.0,
             chance_second: 12.0,
@@ -5899,6 +5899,99 @@ impl App {
             self.rules.drawn_third = draft[2].clone();
         }
         if let Some(message) = save_result {
+            self.toast = Some(message);
+        }
+
+        // ---- 购买限制：2 位数 / 4 位数，与规则设置页共用同一份 rules --------
+        let limit_two_id = egui::Id::new("winners_limit_two");
+        let limit_four_id = egui::Id::new("winners_limit_four");
+        let limit_source_id = egui::Id::new("winners_limit_source");
+        let saved_limits = format!("{}|{}", self.rules.limit_two, self.rules.limit_four);
+        let limit_source: String = ui.data(|d| d.get_temp(limit_source_id)).unwrap_or_default();
+        if limit_source != saved_limits {
+            // 规则设置页或云同步改了限购值后，输入框跟着刷新。
+            ui.data_mut(|d| {
+                d.insert_temp(limit_two_id, self.rules.limit_two.to_string());
+                d.insert_temp(limit_four_id, self.rules.limit_four.to_string());
+                d.insert_temp(limit_source_id, saved_limits);
+            });
+        }
+        let mut limit_two_text: String = ui
+            .data(|d| d.get_temp(limit_two_id))
+            .unwrap_or_else(|| self.rules.limit_two.to_string());
+        let mut limit_four_text: String = ui
+            .data(|d| d.get_temp(limit_four_id))
+            .unwrap_or_else(|| self.rules.limit_four.to_string());
+        let mut limit_message: Option<String> = None;
+        ui.add_space(16.0);
+        Frame::new()
+            .fill(SURFACE)
+            .stroke(Stroke::new(1.0_f32, BORDER))
+            .corner_radius(8.0)
+            .inner_margin(Margin::same(18))
+            .show(ui, |ui| {
+                section_heading(ui, "购买限制", "单笔订单的张数上限");
+                ui.add_space(12.0);
+                ui.columns(2, |columns| {
+                    for (index, column) in columns.iter_mut().enumerate() {
+                        let (label, id, text) = if index == 0 {
+                            ("2 位数限购（张）", limit_two_id, &mut limit_two_text)
+                        } else {
+                            ("4 位数限购（张）", limit_four_id, &mut limit_four_text)
+                        };
+                        field_label(column, label);
+                        column.add_space(4.0);
+                        let width = column.available_width();
+                        soft_text_field_styled(
+                            column,
+                            id,
+                            text,
+                            "",
+                            false,
+                            FieldStyle::new()
+                                .width(width)
+                                .height(40.0)
+                                .mono_size(18.0)
+                                .numeric(),
+                        );
+                    }
+                });
+                ui.add_space(12.0);
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 38.0],
+                        egui::Button::new(
+                            RichText::new("保存购买限制")
+                                .size(13.0)
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(TEAL)
+                        .corner_radius(7.0),
+                    )
+                    .clicked()
+                {
+                    match (
+                        limit_two_text.trim().parse::<u32>().ok(),
+                        limit_four_text.trim().parse::<u32>().ok(),
+                    ) {
+                        (Some(two), Some(four)) if two > 0 && four > 0 && two <= 1_000_000 && four <= 1_000_000 => {
+                            self.rules.limit_two = two;
+                            self.rules.limit_four = four;
+                            limit_message = Some(format!(
+                                "购买限制已保存：2 位数 {two} 张 / 4 位数 {four} 张"
+                            ));
+                            sync_ime_host("");
+                        }
+                        _ => limit_message = Some("两项都需为大于 0 的整数".to_owned()),
+                    }
+                }
+            });
+        ui.data_mut(|d| {
+            d.insert_temp(limit_two_id, limit_two_text);
+            d.insert_temp(limit_four_id, limit_four_text);
+        });
+        if let Some(message) = limit_message {
             self.toast = Some(message);
         }
 
@@ -12796,6 +12889,10 @@ mod user_tests {
         assert!(menu.contains(&Page::FullEntry));
         assert!(menu.contains(&Page::UserManagement));
         assert_eq!(Page::UserManagement.menu_label(), "用户管理");
+        assert_eq!(Page::Winners.menu_label(), "中奖信息录入");
+        let defaults = Rules::default();
+        assert_eq!(defaults.limit_two, 2000);
+        assert_eq!(defaults.limit_four, 20);
     }
 }
 
