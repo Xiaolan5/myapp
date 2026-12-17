@@ -776,6 +776,14 @@ fn order_detail_argument() -> Option<usize> {
         .and_then(|pair| pair[1].trim().parse().ok())
 }
 
+/// Dev-only: `--win-detail <period>` opens the read-only history drawer for screenshots.
+fn win_detail_argument() -> Option<String> {
+    let args: Vec<String> = std::env::args().collect();
+    args.windows(2)
+        .find(|pair| pair[0] == "--win-detail")
+        .map(|pair| pair[1].trim().to_owned())
+}
+
 fn blank_user_edit(users: &[ManagedUser]) -> UserEdit {
     UserEdit {
         index: users.len(),
@@ -813,7 +821,7 @@ impl Page {
             Self::FullEntry => "输入全单",
             Self::Orders => "落单记录",
             Self::Redeem => "兑奖",
-            Self::Winners => "中奖信息录入",
+            Self::Winners => "中奖信息录入››",
             Self::People => "个人销售",
             Self::Settings => "规则设置",
             // The reference screen calls this page "余额" in the top bar.
@@ -1010,6 +1018,48 @@ impl Default for Rules {
     }
 }
 
+/// 往期中奖记录：每次在「中奖信息录入」页保存开奖号码时自动归档一期。
+///
+/// 独立成表（不走 `persist()` 的全量重写），归档时增量入库并入队同步，
+/// 与账号体系一样对待，避免全量 diff 误伤云端历史。
+#[derive(Clone, PartialEq)]
+struct DrawRecord {
+    /// 期号（如 `127`），同时作云端/本地主键，同期号再次开奖会覆盖。
+    id: String,
+    /// 开奖日期 `YYYY-MM-DD`，列表里显示为「开奖时间」。
+    draw_date: String,
+    limit_two: u32,
+    limit_four: u32,
+    /// 锁单时间 `YYYY-MM-DD HH:MM`，空表示未锁单。
+    lock_at: String,
+    first: String,
+    second: String,
+    third: String,
+    /// 锁定的特别号码。
+    locked: Vec<String>,
+}
+
+impl DrawRecord {
+    /// 从当期规则快照出一期历史；`draw_date` 取今天。
+    fn from_rules(rules: &Rules, draw_date: String) -> Self {
+        Self {
+            id: period_number(&rules.event_name),
+            draw_date,
+            limit_two: rules.limit_two,
+            limit_four: rules.limit_four,
+            lock_at: rules.order_lock_at.clone(),
+            first: rules.drawn_first.clone(),
+            second: rules.drawn_second.clone(),
+            third: rules.drawn_third.clone(),
+            locked: rules.locked_numbers.clone(),
+        }
+    }
+
+    fn period_label(&self) -> String {
+        format!("第{}期", self.id)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OrderFilter {
     All,
@@ -1201,6 +1251,12 @@ struct App {
     orders: Vec<Order>,
     sellers: Vec<Seller>,
     stores: Vec<Store>,
+    /// 往期中奖记录，独立增量同步；按开奖日期从新到旧在列表展示。
+    draws: Vec<DrawRecord>,
+    /// 中奖信息录入页的 tab：true=往期列表（默认），false=当前录入。
+    winners_history_tab: bool,
+    /// 只读抽屉里正在查看的往期记录（期号），None 表示抽屉关闭。
+    winners_detail: Option<String>,
     draft_tickets: Vec<Ticket>,
     entry_kind: TicketKind,
     entry_number: String,
@@ -1634,7 +1690,7 @@ impl App {
         configure_fonts(&cc.egui_ctx);
         configure_style(&cc.egui_ctx);
 
-        let (db, rules, sellers, stores, orders) = Self::open_state();
+        let (db, rules, sellers, stores, orders, draws) = Self::open_state();
         let accounts = load_accounts(db.as_ref());
         let users = load_manage_users(db.as_ref());
         // `--login` 也得过同一道期限闸门，否则截图脚本能绕过「到期登不上」。
@@ -1737,6 +1793,9 @@ impl App {
             orders,
             sellers,
             stores,
+            draws,
+            winners_history_tab: true,
+            winners_detail: win_detail_argument(),
             draft_tickets: draft_argument(),
             entry_kind: if page == Page::FullEntry {
                 TicketKind::FourDigit
@@ -1804,13 +1863,14 @@ impl App {
         }
     }
 
-    fn open_state() -> (Option<Connection>, Rules, Vec<Seller>, Vec<Store>, Vec<Order>) {
+    fn open_state() -> (Option<Connection>, Rules, Vec<Seller>, Vec<Store>, Vec<Order>, Vec<DrawRecord>) {
         let mut rules = Rules::default();
         let mut sellers = seed_sellers();
         let mut stores = seed_stores();
         // 不再注入演示订单：假单会经 persist() 写进本地库并推到云端。
         // 订单一律来自本地 SQLite / 云端同步，首次安装就是空列表。
         let mut orders: Vec<Order> = Vec::new();
+        let mut draws: Vec<DrawRecord> = Vec::new();
         // 桌面端没有 Android 那个「入口先建 data 目录」的步骤，这里补上：
         // 目录不存在时 SQLite 直接打不开文件，会静默退化成纯种子模式。
         let path = database_path();
@@ -1830,9 +1890,10 @@ impl App {
                 None => load_sellers(connection, &mut sellers),
             }
             load_stores(connection, &mut stores);
+            load_draws(connection, &mut draws);
         }
 
-        (db, rules, sellers, stores, orders)
+        (db, rules, sellers, stores, orders, draws)
     }
 
     fn total_sales(&self) -> f64 {
@@ -5765,7 +5826,8 @@ impl App {
         ui.add_space(20.0);
     }
 
-    fn winners_page(&mut self, ui: &mut egui::Ui) {
+    /// 中奖信息录入（当前期编辑）：开奖号码 / 购买限制 / 锁单 / 中奖明细。
+    fn winners_editor(&mut self, ui: &mut egui::Ui) {
         let event_name = self.rules.event_name.clone();
         // Only reading the saved numbers here. The editable fields below write
         // into a draft buffer, because a plain local `String` gets rebuilt from
@@ -5897,6 +5959,13 @@ impl App {
             self.rules.drawn_first = draft[0].clone();
             self.rules.drawn_second = draft[1].clone();
             self.rules.drawn_third = draft[2].clone();
+            // 每次成功保存开奖号码即归档一期历史（同期号覆盖）。
+            if let Some(db) = self.db.as_ref() {
+                if let Some(record) = archive_draw(db, &self.rules) {
+                    upsert_draw(&mut self.draws, record);
+                    self.winners_history_tab = true;
+                }
+            }
         }
         if let Some(message) = save_result {
             self.toast = Some(message);
@@ -6261,6 +6330,155 @@ impl App {
                 }
             });
         ui.add_space(20.0);
+    }
+
+    /// 中奖信息录入页容器：顶部两个 tab（铅笔=当前录入、列表=往期记录），
+    /// 默认落在往期列表，与参考图一致。
+    fn winners_page(&mut self, ui: &mut egui::Ui) {
+        // ── tab 切换（居中两个图标，选中项下方蓝色下划线）────────────────
+        let tab_w = 120.0_f32;
+        let tab_h = 44.0_f32;
+        let total = tab_w * 2.0;
+        let start_x = ui.max_rect().left() + (ui.available_width() - total) * 0.5;
+        let top = ui.cursor().top() + 8.0;
+        let editor_rect = Rect::from_min_size(Pos2::new(start_x, top), Vec2::new(tab_w, tab_h));
+        let history_rect = Rect::from_min_size(
+            Pos2::new(start_x + tab_w, top),
+            Vec2::new(tab_w, tab_h),
+        );
+        let editor_hover = ui.interact(editor_rect, ui.id().with("win_tab_editor"), Sense::click());
+        let history_hover = ui.interact(history_rect, ui.id().with("win_tab_history"), Sense::click());
+        if editor_hover.clicked() {
+            self.winners_history_tab = false;
+        }
+        if history_hover.clicked() {
+            self.winners_history_tab = true;
+        }
+        let painter = ui.painter();
+        let (active_rect, _) = if self.winners_history_tab {
+            (history_rect, editor_rect)
+        } else {
+            (editor_rect, history_rect)
+        };
+        // 选中 tab 下方蓝色下划线
+        painter.line_segment(
+            [
+                Pos2::new(active_rect.left(), active_rect.bottom() - 2.0),
+                Pos2::new(active_rect.right(), active_rect.bottom() - 2.0),
+            ],
+            Stroke::new(3.0_f32, BLUE),
+        );
+        // 铅笔 / 列表图标：直接用线条绘制，避免手机字体缺字形显示成方框。
+        let icon_color = |active: bool| if active { INK } else { MUTED };
+        let pencil = editor_rect.center();
+        let pc = icon_color(!self.winners_history_tab);
+        // 铅笔：一条粗斜线作笔身 + 短横线作笔尖
+        painter.line_segment(
+            [
+                Pos2::new(pencil.x - 8.0, pencil.y + 8.0),
+                Pos2::new(pencil.x + 6.0, pencil.y - 6.0),
+            ],
+            Stroke::new(3.0_f32, pc),
+        );
+        painter.line_segment(
+            [
+                Pos2::new(pencil.x - 9.0, pencil.y + 10.0),
+                Pos2::new(pencil.x - 6.0, pencil.y + 7.0),
+            ],
+            Stroke::new(2.0_f32, pc),
+        );
+        let list = history_rect.center();
+        let lc = icon_color(self.winners_history_tab);
+        for row in -1..=1 {
+            let y = list.y + row as f32 * 5.0;
+            painter.line_segment(
+                [Pos2::new(list.x - 9.0, y), Pos2::new(list.x + 9.0, y)],
+                Stroke::new(2.0_f32, lc),
+            );
+        }
+        ui.allocate_space(Vec2::new(ui.available_width(), tab_h + 16.0));
+
+        if self.winners_history_tab {
+            self.winners_history_list(ui);
+        } else {
+            self.winners_editor(ui);
+        }
+    }
+
+    /// 往期开奖记录列表：每张卡片显示期号 + 开奖时间 + 「查看」按钮。
+    fn winners_history_list(&mut self, ui: &mut egui::Ui) {
+        if self.draws.is_empty() {
+            ui.add_space(60.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("暂无往期开奖记录").size(14.0).color(MUTED));
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("在左侧铅笔页保存开奖号码后会自动归档")
+                        .size(11.0)
+                        .color(MUTED),
+                );
+            });
+            return;
+        }
+        let card_h = 96.0_f32;
+        let gap = 10.0_f32;
+        let ids: Vec<String> = self.draws.iter().map(|d| d.id.clone()).collect();
+        let mut opened: Option<String> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("winners_history_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for id in &ids {
+                    let draw = self.draws.iter().find(|d| &d.id == id).unwrap();
+                    let (rect, _) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), card_h),
+                        Sense::hover(),
+                    );
+                    let painter = ui.painter();
+                    painter.rect_filled(rect, 4.0, SURFACE);
+                    painter.rect_stroke(
+                        rect,
+                        4.0,
+                        Stroke::new(1.0_f32, INK),
+                        egui::StrokeKind::Outside,
+                    );
+                    let left = rect.left() + 14.0;
+                    painter.text(
+                        Pos2::new(left, rect.top() + 30.0),
+                        Align2::LEFT_CENTER,
+                        draw.period_label(),
+                        FontId::proportional(19.0),
+                        INK,
+                    );
+                    painter.text(
+                        Pos2::new(left, rect.top() + 62.0),
+                        Align2::LEFT_CENTER,
+                        format!("开奖时间：{}", draw.draw_date),
+                        FontId::proportional(14.0),
+                        INK,
+                    );
+                    let btn = Rect::from_min_size(
+                        Pos2::new(rect.right() - 88.0, rect.center().y - 19.0),
+                        Vec2::new(72.0, 38.0),
+                    );
+                    let br = ui.interact(btn, ui.id().with(("view", id.clone())), Sense::click());
+                    painter.rect_filled(btn, 4.0, BLUE);
+                    painter.text(
+                        btn.center(),
+                        Align2::CENTER_CENTER,
+                        "查看",
+                        FontId::proportional(15.0),
+                        Color32::WHITE,
+                    );
+                    if br.clicked() {
+                        opened = Some(id.clone());
+                    }
+                    ui.add_space(gap);
+                }
+            });
+        if let Some(id) = opened {
+            self.winners_detail = Some(id);
+        }
     }
 
     /// 个人销售：日期 / 门店 / 销售员 三个筛选 +「Fecha / Sorteo」汇总条
@@ -7955,6 +8173,17 @@ fn init_schema(connection: &Connection) {
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS draws(
+            id TEXT PRIMARY KEY,
+            draw_date TEXT NOT NULL,
+            limit_two INTEGER NOT NULL,
+            limit_four INTEGER NOT NULL,
+            lock_at TEXT NOT NULL,
+            first TEXT NOT NULL,
+            second TEXT NOT NULL,
+            third TEXT NOT NULL,
+            locked TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS sync_outbox(
             seq INTEGER PRIMARY KEY AUTOINCREMENT,
             tbl TEXT NOT NULL,
@@ -8418,13 +8647,14 @@ impl App {
     /// `persist()`，所以统一重读；再把 `persisted` 重置成这份快照，免得下一次
     /// `persist()` 把刚拉下来的数据当成「本地改动」又推回去。
     fn reload_from_db(&mut self) {
-        let (_, rules, sellers, stores, orders) = Self::open_state();
+        let (_, rules, sellers, stores, orders, draws) = Self::open_state();
         let accounts = load_accounts(self.db.as_ref());
         let users = load_manage_users(self.db.as_ref());
         self.rules = rules;
         self.orders = orders;
         self.sellers = sellers;
         self.stores = stores;
+        self.draws = draws;
         self.accounts = accounts;
         self.users = users;
         self.persisted = Some(PersistedState {
@@ -8730,6 +8960,100 @@ fn load_stores(connection: &Connection, stores: &mut Vec<Store>) {
     }
 }
 
+fn load_draws(connection: &Connection, draws: &mut Vec<DrawRecord>) {
+    let mut statement = connection
+        .prepare(
+            "SELECT id, draw_date, limit_two, limit_four, lock_at, first, second, third, locked
+             FROM draws ORDER BY draw_date DESC, id DESC",
+        )
+        .ok();
+    let Some(statement) = statement.as_mut() else {
+        return;
+    };
+    let rows = statement
+        .query_map([], |row| {
+            let locked: String = row.get(8)?;
+            Ok(DrawRecord {
+                id: row.get(0)?,
+                draw_date: row.get(1)?,
+                limit_two: row.get::<_, i64>(2)? as u32,
+                limit_four: row.get::<_, i64>(3)? as u32,
+                lock_at: row.get(4)?,
+                first: row.get(5)?,
+                second: row.get(6)?,
+                third: row.get(7)?,
+                locked: locked
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|item| !item.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+            })
+        })
+        .ok();
+    if let Some(rows) = rows {
+        *draws = rows.flatten().collect();
+    }
+}
+
+/// 把归档/拉取到的一期记录并入内存列表，同期号覆盖，按开奖日期从新到旧。
+fn upsert_draw(draws: &mut Vec<DrawRecord>, record: DrawRecord) {
+    if let Some(existing) = draws.iter_mut().find(|item| item.id == record.id) {
+        *existing = record;
+    } else {
+        draws.push(record);
+    }
+    draws.sort_by(|a, b| b.draw_date.cmp(&a.draw_date).then(b.id.cmp(&a.id)));
+}
+
+/// 归档一期开奖记录：写本地 draws 表 + 入同步 outbox + 记本地版本。
+/// 与账号体系一样是增量写，不进 `persist()` 的全量重写。
+/// 同期号再次归档会覆盖（LWW 依赖 `now` 递增）。
+fn archive_draw(connection: &Connection, rules: &Rules) -> Option<DrawRecord> {
+    let record = DrawRecord::from_rules(rules, local_date_string());
+    if record.id.is_empty() {
+        return None;
+    }
+    let now = sync::now_ms();
+    let locked_text = record.locked.join(",");
+    let _ = connection.execute(
+        "INSERT INTO draws(id, draw_date, limit_two, limit_four, lock_at, first, second, third, locked)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(id) DO UPDATE SET
+            draw_date = excluded.draw_date, limit_two = excluded.limit_two,
+            limit_four = excluded.limit_four, lock_at = excluded.lock_at,
+            first = excluded.first, second = excluded.second, third = excluded.third,
+            locked = excluded.locked",
+        params![
+            record.id, record.draw_date, record.limit_two as i64, record.limit_four as i64,
+            record.lock_at, record.first, record.second, record.third, locked_text,
+        ],
+    );
+    let payload = serde_json::json!({
+        "id": record.id,
+        "draw_date": record.draw_date,
+        "limit_two": record.limit_two,
+        "limit_four": record.limit_four,
+        "lock_at": record.lock_at,
+        "first": record.first,
+        "second": record.second,
+        "third": record.third,
+        "locked": locked_text,
+        "updated_at": now,
+        "deleted": 0,
+    });
+    let _ = connection.execute(
+        "DELETE FROM sync_outbox WHERE tbl = 'draws' AND pk = ?1",
+        params![record.id],
+    );
+    let _ = connection.execute(
+        "INSERT INTO sync_outbox(tbl, pk, payload, created_at) VALUES ('draws', ?1, ?2, ?3)",
+        params![record.id, payload.to_string(), now],
+    );
+    sync::note_local_version(connection, "draws", &record.id, now);
+    Some(record)
+}
+
 /// Billete prize for one drawn number; shared by the App method and the
 /// 个人销售 table so both read the same rules.
 fn billete_place_prize_for(rules: &Rules, number: &str, drawn: &str, place: usize) -> f64 {
@@ -8998,6 +9322,16 @@ impl eframe::App for App {
             self.bluetooth_window(ctx);
             self.edit_order_window(ctx);
             self.user_edit_window(ctx);
+            // 往期开奖详情只读抽屉（需要 Page::Winners 下点击「查看」打开）。
+            if let Some(id) = self.winners_detail.clone() {
+                if let Some(draw) = self.draws.iter().find(|d| d.id == id).cloned() {
+                    if draw_winners_detail(ctx, &draw) {
+                        self.winners_detail = None;
+                    }
+                } else {
+                    self.winners_detail = None;
+                }
+            }
             self.persist();
         } else {
             self.keyboard_gap(ctx);
@@ -11694,6 +12028,157 @@ fn lock_picker_field(
 
 /// 画日期 / 时间弹窗。返回 `Some((1, "YYYY-MM-DD"))` 或 `Some((2, "HH:MM"))`
 /// 表示点了「确定」，取消、点遮罩或按 Esc 返回 `None`。
+/// 往期开奖详情只读抽屉：遮罩 + 白色卡片，X / 点遮罩 / Esc 关闭。
+/// 返回 true 表示本帧请求关闭。
+fn draw_winners_detail(ctx: &egui::Context, draw: &DrawRecord) -> bool {
+    let screen = ctx.screen_rect();
+    let scrim_clicked = egui::Area::new(egui::Id::new("win_detail_scrim"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let response = ui.allocate_rect(screen, Sense::click());
+            ui.painter()
+                .rect_filled(screen, 0.0, Color32::from_black_alpha(140));
+            response.clicked()
+        })
+        .inner;
+
+    let mut close = scrim_clicked || ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let scale = (screen.width() / 500.0).min(screen.height() / 1100.0);
+    let px = |v: f32| v * scale;
+    let card = Rect::from_center_size(
+        screen.center(),
+        Vec2::new(px(410.0), px(940.0)),
+    );
+    egui::Area::new(egui::Id::new("win_detail_card"))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(card.min)
+        .show(ctx, |ui| {
+            let (whole, _) = ui.allocate_exact_size(card.size(), Sense::click());
+            let painter = ui.painter().clone();
+            painter.rect_filled(whole, px(8.0), SURFACE);
+            let at = |x: f32, y: f32| Pos2::new(card.min.x + px(x), card.min.y + px(y));
+            let font = |size: f32| FontId::proportional(size * scale);
+
+            // 右上角关闭 X
+            let close_rect = Rect::from_min_size(at(352.0, 26.0), Vec2::new(px(34.0), px(34.0)));
+            if ui
+                .interact(close_rect, ui.id().with("win_detail_close"), Sense::click())
+                .clicked()
+            {
+                close = true;
+            }
+            painter.text(
+                close_rect.center(),
+                Align2::CENTER_CENTER,
+                "×",
+                font(26.0),
+                INK,
+            );
+
+            // 2 位数 / 4 位数限制
+            let label_y = 78.0_f32;
+            painter.text(at(24.0, label_y), Align2::LEFT_TOP, "2位数限制", font(13.0), MUTED);
+            painter.text(at(214.0, label_y), Align2::LEFT_TOP, "4 位数限制", font(13.0), MUTED);
+            painter.text(
+                at(24.0, label_y + 22.0),
+                Align2::LEFT_TOP,
+                draw.limit_two.to_string(),
+                font(19.0),
+                INK,
+            );
+            painter.text(
+                at(214.0, label_y + 22.0),
+                Align2::LEFT_TOP,
+                draw.limit_four.to_string(),
+                font(19.0),
+                INK,
+            );
+            for x in [24.0_f32, 214.0_f32] {
+                painter.line_segment(
+                    [at(x, label_y + 50.0), at(x + 166.0, label_y + 50.0)],
+                    Stroke::new(1.0_f32, BORDER),
+                );
+            }
+
+            // 锁单时间
+            let lock_y = 158.0_f32;
+            painter.text(at(24.0, lock_y), Align2::LEFT_TOP, "锁单时间:", font(16.0), INK);
+            let field_y = lock_y + 28.0;
+            let (date_text, time_text) = match draw.lock_at.split_once(' ') {
+                Some((d, t)) => (d.to_owned(), t.to_owned()),
+                None => (draw.lock_at.clone(), String::new()),
+            };
+            let draw_field = |x: f32, w: f32, text: &str| {
+                let r = Rect::from_min_size(at(x, field_y), Vec2::new(px(w), px(44.0)));
+                painter.rect_filled(r, px(5.0), SURFACE);
+                painter.rect_stroke(r, px(5.0), Stroke::new(1.0_f32, BORDER), egui::StrokeKind::Outside);
+                painter.text(r.center(), Align2::CENTER_CENTER, text, font(15.0), INK);
+            };
+            draw_field(24.0, 168.0, &date_text);
+            draw_field(200.0, 92.0, &time_text);
+            let confirm_rect = Rect::from_min_size(at(300.0, field_y), Vec2::new(px(78.0), px(44.0)));
+            painter.rect_filled(confirm_rect, px(5.0), BLUE);
+            painter.text(confirm_rect.center(), Align2::CENTER_CENTER, "确认", font(14.0), Color32::WHITE);
+
+            // 中奖号码 (nacional)
+            let prize_y = 250.0_f32;
+            painter.text(
+                at(24.0, prize_y),
+                Align2::LEFT_TOP,
+                "中奖号码: (nacional)",
+                font(17.0),
+                CORAL,
+            );
+            let table_top = prize_y + 32.0;
+            let col_w = 118.0_f32;
+            let row_h = 44.0_f32;
+            let table_left = 24.0_f32;
+            for (col, label) in ["一标", "二标", "三标"].iter().enumerate() {
+                let cell = Rect::from_min_size(
+                    at(table_left + col as f32 * col_w, table_top),
+                    Vec2::new(px(col_w), px(row_h)),
+                );
+                painter.rect_filled(cell, 0.0, CARD_BLUE);
+                painter.rect_stroke(cell, 0.0, Stroke::new(1.0_f32, BORDER), egui::StrokeKind::Outside);
+                painter.text(cell.center(), Align2::CENTER_CENTER, *label, font(15.0), INK);
+            }
+            let values = [&draw.first, &draw.second, &draw.third];
+            for (col, value) in values.iter().enumerate() {
+                let cell = Rect::from_min_size(
+                    at(table_left + col as f32 * col_w, table_top + row_h),
+                    Vec2::new(px(col_w), px(row_h)),
+                );
+                painter.rect_filled(cell, 0.0, SURFACE);
+                painter.rect_stroke(cell, 0.0, Stroke::new(1.0_f32, BORDER), egui::StrokeKind::Outside);
+                painter.text(cell.center(), Align2::CENTER_CENTER, value, font(16.0), INK);
+            }
+            let prize_confirm = Rect::from_min_size(
+                at(300.0, table_top + row_h * 2.0 + 10.0),
+                Vec2::new(px(78.0), px(44.0)),
+            );
+            painter.rect_filled(prize_confirm, px(5.0), BLUE);
+            painter.text(prize_confirm.center(), Align2::CENTER_CENTER, "确认", font(14.0), Color32::WHITE);
+
+            // 锁特别号码
+            let locked_y = table_top + row_h * 2.0 + 84.0;
+            painter.text(at(24.0, locked_y), Align2::LEFT_TOP, "锁特别号码:", font(16.0), INK);
+            let plus_rect = Rect::from_min_size(at(300.0, locked_y - 4.0), Vec2::new(px(78.0), px(44.0)));
+            painter.rect_filled(plus_rect, px(5.0), BLUE);
+            painter.text(plus_rect.center(), Align2::CENTER_CENTER, "+", font(24.0), Color32::WHITE);
+            for (row, number) in draw.locked.iter().enumerate() {
+                painter.text(
+                    at(30.0, locked_y + 40.0 + row as f32 * 30.0),
+                    Align2::LEFT_TOP,
+                    number,
+                    font(15.0),
+                    INK,
+                );
+            }
+        });
+    close
+}
+
 fn draw_lock_picker(ctx: &egui::Context, state: &mut LockPickerState) -> Option<(u8, String)> {
     if state.open == 0 {
         return None;
@@ -12889,7 +13374,7 @@ mod user_tests {
         assert!(menu.contains(&Page::FullEntry));
         assert!(menu.contains(&Page::UserManagement));
         assert_eq!(Page::UserManagement.menu_label(), "用户管理");
-        assert_eq!(Page::Winners.menu_label(), "中奖信息录入");
+        assert_eq!(Page::Winners.menu_label(), "中奖信息录入››");
         let defaults = Rules::default();
         assert_eq!(defaults.limit_two, 2000);
         assert_eq!(defaults.limit_four, 20);
@@ -13531,6 +14016,67 @@ mod full_entry_tests {
             parse_ticket_entry("1|2", TicketKind::TwoDigit),
             Err("请输入 2 位号码与节数，例如 12*3".to_owned())
         );
+    }
+}
+
+#[cfg(test)]
+mod draw_archive_tests {
+    use super::*;
+
+    #[test]
+    fn archive_snapshot_copies_current_rules() {
+        let mut rules = Rules::default();
+        rules.event_name = "第 100 期".to_owned();
+        rules.limit_two = 2000;
+        rules.limit_four = 20;
+        rules.order_lock_at = "2026-12-16 15:00".to_owned();
+        rules.drawn_first = "7124".to_owned();
+        rules.drawn_second = "3577".to_owned();
+        rules.drawn_third = "4935".to_owned();
+        rules.locked_numbers = vec!["12".to_owned(), "3456".to_owned()];
+        let draw = DrawRecord::from_rules(&rules, "2026-12-16".to_owned());
+        assert_eq!(draw.id, "100");
+        assert_eq!(draw.period_label(), "第100期");
+        assert_eq!(draw.draw_date, "2026-12-16");
+        assert_eq!(draw.limit_two, 2000);
+        assert_eq!(draw.limit_four, 20);
+        assert_eq!(draw.lock_at, "2026-12-16 15:00");
+        assert_eq!([draw.first.as_str(), draw.second.as_str(), draw.third.as_str()], ["7124", "3577", "4935"]);
+        assert_eq!(draw.locked, vec!["12", "3456"]);
+    }
+
+    #[test]
+    fn upsert_draw_replaces_same_period_and_sorts_newest_first() {
+        let mut draws = vec![
+            DrawRecord { id: "98".into(), draw_date: "2026-12-10".into(), limit_two: 2000, limit_four: 20, lock_at: String::new(), first: "1".into(), second: "2".into(), third: "3".into(), locked: vec![] },
+            DrawRecord { id: "99".into(), draw_date: "2026-12-13".into(), limit_two: 2000, limit_four: 20, lock_at: String::new(), first: "4".into(), second: "5".into(), third: "6".into(), locked: vec![] },
+        ];
+        // 同期号覆盖，不新增
+        upsert_draw(&mut draws, DrawRecord { id: "98".into(), draw_date: "2026-12-10".into(), limit_two: 9, limit_four: 9, lock_at: String::new(), first: "x".into(), second: "y".into(), third: "z".into(), locked: vec![] });
+        assert_eq!(draws.len(), 2);
+        assert_eq!(draws.iter().find(|d| d.id == "98").unwrap().first, "x");
+        // 新一期排到最前
+        upsert_draw(&mut draws, DrawRecord { id: "100".into(), draw_date: "2026-12-16".into(), limit_two: 2000, limit_four: 20, lock_at: String::new(), first: "7".into(), second: "8".into(), third: "9".into(), locked: vec![] });
+        assert_eq!(draws.len(), 3);
+        assert_eq!(draws[0].id, "100");
+        assert_eq!(draws[2].id, "98");
+    }
+
+    #[test]
+    fn archive_draw_writes_local_and_outbox() {
+        use rusqlite::Connection;
+        let connection = Connection::open_in_memory().unwrap();
+        crate::init_schema(&connection);
+        let mut rules = Rules::default();
+        rules.event_name = "第 77 期".to_owned();
+        let record = archive_draw(&connection, &rules).unwrap();
+        assert_eq!(record.id, "77");
+        let count: i64 = connection.query_row("SELECT COUNT(*) FROM draws", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1);
+        let outbox: i64 = connection
+            .query_row("SELECT COUNT(*) FROM sync_outbox WHERE tbl = 'draws' AND pk = '77'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(outbox, 1);
     }
 }
 

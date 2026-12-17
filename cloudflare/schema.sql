@@ -96,6 +96,22 @@ CREATE TABLE IF NOT EXISTS stores (
     device_id     TEXT NOT NULL DEFAULT ''
 );
 
+-- 往期中奖记录：每次保存开奖号码时自动归档一期，同期号覆盖。
+CREATE TABLE IF NOT EXISTS draws (
+    id          TEXT PRIMARY KEY,
+    draw_date   TEXT NOT NULL,
+    limit_two   INTEGER NOT NULL,
+    limit_four  INTEGER NOT NULL,
+    lock_at     TEXT NOT NULL,
+    first       TEXT NOT NULL,
+    second      TEXT NOT NULL,
+    third       TEXT NOT NULL,
+    locked      TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    deleted    INTEGER NOT NULL DEFAULT 0,
+    device_id  TEXT NOT NULL DEFAULT ''
+);
+
 -- Rules（含 drawn_first/second/third 开奖号码）整体以 JSON 存在这里
 CREATE TABLE IF NOT EXISTS settings (
     key        TEXT PRIMARY KEY,
@@ -121,4 +137,5 @@ CREATE INDEX IF NOT EXISTS idx_limits_updated      ON user_limits(updated_at);
 CREATE INDEX IF NOT EXISTS idx_licenses_updated    ON licenses(updated_at);
 CREATE INDEX IF NOT EXISTS idx_sellers_updated     ON sellers(updated_at);
 CREATE INDEX IF NOT EXISTS idx_stores_updated      ON stores(updated_at);
+CREATE INDEX IF NOT EXISTS idx_draws_updated       ON draws(updated_at);
 CREATE INDEX IF NOT EXISTS idx_settings_updated    ON settings(updated_at);

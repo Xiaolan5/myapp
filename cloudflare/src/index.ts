@@ -37,6 +37,10 @@ const TABLES: Record<string, TableMeta> = {
   tickets: { pk: ['order_id', 'kind', 'number'], cols: ['order_id', 'kind', 'number', 'quantity'] },
   sellers: { pk: ['name'], cols: ['name', 'store', 'commission_rate', 'active'] },
   stores: { pk: ['name'], cols: ['name', 'manager', 'license_end', 'monthly_sales'] },
+  draws: {
+    pk: ['id'],
+    cols: ['id', 'draw_date', 'limit_two', 'limit_four', 'lock_at', 'first', 'second', 'third', 'locked'],
+  },
   settings: { pk: ['key'], cols: ['key', 'value'] },
 };
 

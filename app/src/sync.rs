@@ -692,6 +692,7 @@ pub fn row_key(table: &str, row: &Value) -> String {
         "manage_users" => text("account"),
         "user_limits" => format!("{}|{}", text("account"), text("digits")),
         "settings" => text("key"),
+        "draws" => text("id"),
         _ => String::new(),
     }
 }
@@ -788,6 +789,19 @@ fn upsert_row(connection: &Connection, table: &str, row: &Value) -> rusqlite::Re
              ON CONFLICT(account, digits) DO UPDATE SET limit_value = excluded.limit_value",
             params![s("account"), i("digits"), i("limit_value")],
         ),
+        "draws" => connection.execute(
+            "INSERT INTO draws(id, draw_date, limit_two, limit_four, lock_at, first, second, third, locked)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                draw_date = excluded.draw_date, limit_two = excluded.limit_two,
+                limit_four = excluded.limit_four, lock_at = excluded.lock_at,
+                first = excluded.first, second = excluded.second, third = excluded.third,
+                locked = excluded.locked",
+            params![
+                s("id"), s("draw_date"), i("limit_two"), i("limit_four"), s("lock_at"),
+                s("first"), s("second"), s("third"), s("locked"),
+            ],
+        ),
         "settings" => {
             let key = s("key");
             if key == "rules" {
@@ -859,6 +873,7 @@ fn delete_row(connection: &Connection, table: &str, row: &Value) -> rusqlite::Re
             "DELETE FROM user_limits WHERE account = ?1 AND digits = ?2",
             params![s("account"), i("digits")],
         ),
+        "draws" => connection.execute("DELETE FROM draws WHERE id = ?1", params![s("id")]),
         "settings" => Ok(0),
         _ => Ok(0),
     }
