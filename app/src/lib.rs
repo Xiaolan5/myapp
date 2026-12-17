@@ -22,11 +22,11 @@ const NAV: Color32 = Color32::WHITE;
 const NAV_ACTIVE: Color32 = Color32::from_rgb(253, 246, 168);
 const NAV_TEXT: Color32 = Color32::from_rgb(26, 26, 26);
 const NAV_MUTED: Color32 = Color32::from_rgb(120, 120, 120);
-const BG: Color32 = Color32::from_rgb(254, 250, 249);
+const BG: Color32 = Color32::from_rgb(246, 249, 252);
 const SURFACE: Color32 = Color32::WHITE;
-const INK: Color32 = Color32::from_rgb(20, 20, 20);
-const MUTED: Color32 = Color32::from_rgb(110, 110, 110);
-const BORDER: Color32 = Color32::from_rgb(216, 214, 211);
+const INK: Color32 = Color32::from_rgb(28, 32, 38);
+const MUTED: Color32 = Color32::from_rgb(124, 132, 142);
+const BORDER: Color32 = Color32::from_rgb(222, 227, 233);
 const TEAL: Color32 = Color32::from_rgb(47, 123, 196);
 const TEAL_SOFT: Color32 = Color32::from_rgb(232, 240, 250);
 const GOLD: Color32 = Color32::from_rgb(214, 164, 46);
@@ -47,7 +47,7 @@ const BLUETOOTH_PRINTERS: &[&str] = &[
 /// Flat table container of the summary page.
 const CARD_GREY: Color32 = Color32::from_rgb(238, 238, 238);
 /// Hairline between table cells.
-const TBL_LINE: Color32 = Color32::from_rgb(197, 197, 197);
+const TBL_LINE: Color32 = Color32::from_rgb(212, 219, 227);
 /// Section band above every mini table.
 const BAR_SAND: Color32 = Color32::from_rgb(250, 225, 184);
 /// Positive result cell.
@@ -784,6 +784,15 @@ fn login_argument() -> Option<(String, String)> {
                 .split_once(':')
                 .map(|(user, pass)| (user.trim().to_owned(), pass.to_owned()))
         })
+}
+
+/// Dev-only（桌面）：截图脚本用该账号直接建立本地会话，绕过服务器校验。
+#[cfg(not(target_os = "android"))]
+fn harness_session_argument() -> Option<String> {
+    let args: Vec<String> = std::env::args().collect();
+    args.windows(2)
+        .find(|pair| pair[0] == "--harness-session")
+        .map(|pair| pair[1].trim().to_owned())
 }
 
 /// Dev-only: `--user-edit <index>` opens the edit popup on a chosen account so
@@ -1913,6 +1922,31 @@ impl App {
             ));
             app.auth_pending = true;
         }
+        // Dev-only 桌面截图旁路：服务器校验在无外网的开发机上会失败，截图脚本
+        // 用 `--harness-session <账号>` 直接从本地 accounts 建立会话以便拍页面。
+        // `#[cfg(not(android))]` 保证这段绝不进 APK，真机登录逻辑完全不受影响。
+        #[cfg(not(target_os = "android"))]
+        if app.screenshot_path.is_some() {
+            if let Some(user) = harness_session_argument() {
+                let role = app
+                    .accounts
+                    .iter()
+                    .find(|a| a.username == user)
+                    .map(|a| a.role)
+                    .unwrap_or(AccountRole::Employee);
+                let store = app
+                    .accounts
+                    .iter()
+                    .find(|a| a.username == user)
+                    .map(|a| a.store.clone())
+                    .unwrap_or_default();
+                let (_, readonly) = license_gate(app.db.as_ref(), &user, role);
+                app.current_user = Some(user);
+                app.current_store = store;
+                app.readonly_reason = readonly;
+                app.harness_page = None;
+            }
+        }
         app
     }
 
@@ -2875,13 +2909,14 @@ impl App {
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         let mobile = ui.available_width() < 620.0;
+        let full = ui.available_rect_before_wrap();
         Frame::new()
             .fill(SURFACE)
             .inner_margin(Margin {
-                left: 0,
-                right: 0,
-                top: 4,
-                bottom: 8,
+                left: 12,
+                right: 12,
+                top: 8,
+                bottom: 10,
             })
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -2904,25 +2939,32 @@ impl App {
                         );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("退出登录").size(12.5).color(RED_FIG),
-                                )
-                                .frame(false),
-                            )
-                            .clicked()
-                        {
+                        // 退出登录做成淡红胶囊，取代突兀的红字。
+                        let logout = egui::Button::new(
+                            RichText::new("退出登录").size(12.0).color(CORAL),
+                        )
+                        .fill(CORAL_SOFT)
+                        .stroke(Stroke::new(0.0, CORAL_SOFT))
+                        .corner_radius(14.0);
+                        if ui.add(logout).clicked() {
                             self.logout_confirm = true;
                         }
-                        ui.add_space(10.0);
+                        ui.add_space(8.0);
                         if bluetooth_icon_button(ui).clicked() {
                             self.set_page(Page::Bluetooth);
                         }
                     });
                 });
             });
-        ui.add_space(if mobile { 8.0 } else { 14.0 });
+        // 顶栏与内容之间的一条极淡分隔线，给页面一个清晰的视觉起点。
+        ui.painter().line_segment(
+            [
+                Pos2::new(full.left(), full.bottom()),
+                Pos2::new(full.right(), full.bottom()),
+            ],
+            Stroke::new(1.0, Color32::from_rgb(236, 240, 244)),
+        );
+        ui.add_space(if mobile { 10.0 } else { 14.0 });
     }
 
     fn summary_page(&mut self, ui: &mut egui::Ui) {
@@ -8089,7 +8131,14 @@ impl App {
             return;
         };
         self.frame_count += 1;
-        if self.frame_count >= 120 && !self.screenshot_requested {
+        // `--login` 走服务器异步校验，固定 120 帧常在「登录中」过渡态就截图。
+        // 有登录时等到会话就绪再计数；网络异常则用帧数上限兜底，避免脚本挂死。
+        let login_pending = std::env::args().any(|arg| arg == "--login")
+            && self.current_user.is_none();
+        let login_timeout = self.frame_count >= 600; // ~10s @ 60fps
+        if (login_timeout || (!login_pending && self.frame_count >= 120))
+            && !self.screenshot_requested
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
             self.screenshot_requested = true;
         }
@@ -9986,30 +10035,36 @@ fn configure_style(ctx: &egui::Context) {
     visuals.override_text_color = Some(INK);
     visuals.selection.bg_fill = TEAL_SOFT;
     visuals.selection.stroke = Stroke::new(1.0_f32, TEAL);
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(250, 249, 244);
+    // 统一的柔和控件外观：更白的底、更淡的中性描边、更大的圆角，
+    // hover/active 只用主色的极浅色调，避免灰黄混杂的脏旧感。
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(255, 255, 255);
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(245, 244, 237);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(194, 194, 184));
+    visuals.widgets.hovered.bg_fill = TEAL_SOFT;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(170, 197, 226));
     visuals.widgets.active.bg_fill = TEAL_SOFT;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, TEAL);
-    visuals.window_corner_radius = 9.0.into();
+    visuals.widgets.active.bg_stroke = Stroke::new(1.2_f32, TEAL);
+    visuals.widgets.inactive.corner_radius = 8.0.into();
+    visuals.widgets.hovered.corner_radius = 8.0.into();
+    visuals.widgets.active.corner_radius = 8.0.into();
+    visuals.widgets.noninteractive.corner_radius = 8.0.into();
+    visuals.window_corner_radius = 12.0.into();
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = Vec2::new(10.0, 8.0);
-    style.spacing.button_padding = Vec2::new(12.0, 7.0);
-    style.spacing.interact_size.y = 32.0;
+    style.spacing.item_spacing = Vec2::new(10.0, 9.0);
+    style.spacing.button_padding = Vec2::new(14.0, 8.0);
+    style.spacing.interact_size.y = 34.0;
     style.text_styles.insert(
         egui::TextStyle::Body,
-        FontId::new(12.5, FontFamily::Proportional),
+        FontId::new(13.0, FontFamily::Proportional),
     );
     style.text_styles.insert(
         egui::TextStyle::Button,
-        FontId::new(12.0, FontFamily::Proportional),
+        FontId::new(12.5, FontFamily::Proportional),
     );
     style.text_styles.insert(
         egui::TextStyle::Small,
-        FontId::new(10.5, FontFamily::Proportional),
+        FontId::new(11.0, FontFamily::Proportional),
     );
     ctx.set_style(style);
 }
@@ -10766,7 +10821,7 @@ fn soft_text_field_styled(
         let bg = if focused || style.border_color.is_some() {
             SURFACE
         } else {
-            Color32::from_rgb(248, 247, 241)
+            Color32::from_rgb(250, 251, 253)
         };
         let stroke = if let Some(color) = style.border_color {
             Stroke::new(1.6_f32, color)
