@@ -4085,6 +4085,15 @@ impl App {
                 FontId::proportional(12.0),
                 ENTRY_ORDER_RED,
             );
+        } else if let Some(badge) = lock_time_badge(&self.rules) {
+            // 同步到员工端的管理员锁单时间：可落单期间常显示本期锁单时点。
+            painter.text(
+                Pos2::new(count_rect.right() - 4.0, cy),
+                Align2::RIGHT_CENTER,
+                badge,
+                FontId::proportional(10.5),
+                MUTED,
+            );
         }
 
         // ---- grey ticket canvas --------------------------------------------
@@ -13211,6 +13220,17 @@ fn order_countdown_seconds(rules: &Rules, now_secs: i64) -> i64 {
     }
 }
 
+/// 落单页右上角常态显示的「本期锁单时间」徽标文字。管理员在中奖录入页设的
+/// 锁单时间经云同步下发到员工端，员工虽进不了中奖页，也能在这里看到具体时点。
+/// 只有设置了合法锁单时间才返回，例如「14:30 锁单」；未设置返回 None。
+fn lock_time_badge(rules: &Rules) -> Option<String> {
+    let _ = parse_lock_datetime(&rules.order_lock_at)?;
+    rules
+        .order_lock_at
+        .split_once(' ')
+        .map(|(_, time)| format!("{time} 锁单"))
+}
+
 /// `--draft 12*3,33*3,5464*1` seeds the order canvas for screenshot checks.
 /// Desktop-only convenience: Android has no such argument.
 fn draft_argument() -> Vec<Ticket> {
@@ -14491,6 +14511,18 @@ mod order_lock_tests {
 
         assert_eq!(LockAction::Unlock.resolved_value(noon), "");
         assert!(LockAction::Unlock.done_message("").contains("解除"));
+    }
+
+    #[test]
+    fn lock_badge_shows_time_only_for_valid_lock() {
+        let mut rules = Rules::default();
+        assert_eq!(lock_time_badge(&rules), None, "未设锁单不显示徽标");
+
+        rules.order_lock_at = "2026-12-18 14:30".to_owned();
+        assert_eq!(lock_time_badge(&rules).as_deref(), Some("14:30 锁单"));
+
+        rules.order_lock_at = "坏数据".to_owned();
+        assert_eq!(lock_time_badge(&rules), None, "非法时间不显示徽标");
     }
 }
 
