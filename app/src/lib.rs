@@ -158,13 +158,23 @@ mod ime {
             .lock()
             .map(|mut q| std::mem::take(&mut *q))
             .unwrap_or_default();
-        // TextWatcher callbacks already in flight when Rust cleared a field
-        // describe the OLD buffer. Replaying them would resurrect the number.
-        let epoch = HOST_SEQ.load(Ordering::SeqCst);
+        // Snapshots carry a strictly increasing sequence assigned when they
+        // enter the queue. Only apply ones newer than the last applied (or than
+        // a programmatic clear): a composing echo delivered a frame late keeps
+        // an older number and can no longer resurrect deleted text.
+        let base = HOST_SEQ.load(Ordering::SeqCst);
+        let mut applied = base;
         messages.retain(|msg| match msg {
-            Msg::Text(_, _, at) => *at >= epoch,
+            Msg::Text(_, _, seq) => {
+                let keep = *seq > base;
+                if keep {
+                    applied = applied.max(*seq);
+                }
+                keep
+            }
             Msg::Enter => true,
         });
+        HOST_SEQ.store(applied, Ordering::SeqCst);
         if let Some(Msg::Text(text, _, _)) = messages
             .iter()
             .rev()
@@ -177,8 +187,18 @@ mod ime {
         messages
     }
 
-    /// Bumped whenever Rust changes a buffer behind the IME's back.
+    /// Highest snapshot sequence already applied, or invalidated by a
+    /// programmatic buffer change. Text snapshots at or below it are stale.
     static HOST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    /// Monotonic sequence assigned to each snapshot when it enters the queue.
+    /// Unlike the old epoch (only bumped on programmatic clears), this advances
+    /// on every keystroke, so a late echo can be told apart from a fresh edit.
+    static SEND_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn next_seq() -> u64 {
+        SEND_SEQ.fetch_add(1, Ordering::SeqCst) + 1
+    }
 
     /// Last text known to be held by the hidden EditText.
     fn host_text() -> &'static Mutex<String> {
@@ -187,7 +207,10 @@ mod ime {
     }
 
     fn bump_host() {
-        HOST_SEQ.fetch_add(1, Ordering::SeqCst);
+        // Programmatic change: invalidate every snapshot already queued (and
+        // any echo of the OLD text still in flight). Fresh keystrokes get a
+        // larger sequence from next_seq() and still come through.
+        HOST_SEQ.store(SEND_SEQ.load(Ordering::SeqCst), Ordering::SeqCst);
         if let Ok(mut host) = host_text().lock() {
             host.clear();
         }
@@ -537,11 +560,10 @@ mod ime {
         cursor: jint,
     ) {
         let value = unsafe { read_string(env, text) };
-        push(Msg::Text(
-            value,
-            cursor.max(0) as usize,
-            HOST_SEQ.load(Ordering::SeqCst),
-        ));
+        // Stamp with the arrival sequence, not the current epoch. Two normal
+        // keystrokes share the same epoch; only a strictly increasing sequence
+        // lets take() drop a composing echo that arrives after a backspace.
+        push(Msg::Text(value, cursor.max(0) as usize, next_seq()));
     }
 
     #[no_mangle]
@@ -582,29 +604,40 @@ mod ime {
     mod tests {
         use super::*;
 
-        /// Reproduces the reported bug: enter submits "123", Rust clears the
-        /// buffer, but a TextWatcher snapshot of "123" was already queued.
+        /// Covers both resurrection paths in one test: the static IME state is
+        /// process-global, so these scenarios must run serially in one function.
         #[test]
-        fn stale_host_text_does_not_replay_after_submit() {
-            push(Msg::Text(
-                "123".to_owned(),
-                3,
-                HOST_SEQ.load(Ordering::SeqCst),
-            ));
+        fn stale_ime_snapshots_do_not_resurrect_deleted_text() {
+            // (1) Submit clears the buffer, but an old "123" snapshot was queued.
+            push(Msg::Text("123".to_owned(), 3, next_seq()));
             set_host_text("");
             assert!(
                 take().is_empty(),
                 "a snapshot from before the clear must not resurrect the number"
             );
-
-            // The next keystroke arrives on the new epoch and is kept.
-            push(Msg::Text("5".to_owned(), 1, HOST_SEQ.load(Ordering::SeqCst)));
+            push(Msg::Text("5".to_owned(), 1, next_seq()));
             let messages = take();
             assert!(
                 matches!(messages.as_slice(), [Msg::Text(text, 1, _)] if text == "5"),
                 "fresh keystrokes must still reach the field"
             );
             assert_eq!(*host_text().lock().unwrap(), "5");
+
+            // (2) Type "adm", then backspace to "ad". The IME replays a stale
+            // "adm" echo (older sequence) that lands after the fresh snapshot.
+            push(Msg::Text("adm".to_owned(), 3, next_seq()));
+            let first = take();
+            assert!(matches!(first.as_slice(), [Msg::Text(text, 3, _)] if text == "adm"));
+
+            let fresh_seq = next_seq();
+            push(Msg::Text("ad".to_owned(), 2, fresh_seq));
+            push(Msg::Text("adm".to_owned(), 3, fresh_seq - 1));
+            let messages = take();
+            assert!(
+                matches!(messages.as_slice(), [Msg::Text(text, 2, _)] if text == "ad"),
+                "a late echo of the pre-backspace buffer must not restore it"
+            );
+            assert_eq!(*host_text().lock().unwrap(), "ad");
         }
     }
 }
