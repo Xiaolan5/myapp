@@ -1789,7 +1789,9 @@ impl App {
         let mut rules = Rules::default();
         let mut sellers = seed_sellers();
         let mut stores = seed_stores();
-        let mut orders = seed_orders(&rules);
+        // 不再注入演示订单：假单会经 persist() 写进本地库并推到云端。
+        // 订单一律来自本地 SQLite / 云端同步，首次安装就是空列表。
+        let mut orders: Vec<Order> = Vec::new();
         // 桌面端没有 Android 那个「入口先建 data 目录」的步骤，这里补上：
         // 目录不存在时 SQLite 直接打不开文件，会静默退化成纯种子模式。
         let path = database_path();
@@ -10508,16 +10510,6 @@ fn paint_people_orders_table(ui: &mut egui::Ui, rows: &[PeopleRow], viewport: f3
             ],
             Stroke::new(1.0_f32, grid),
         );
-        painter.text(
-            Pos2::new(
-                rect.left() + viewport.min(width) * 0.5,
-                body_top + PEOPLE_ROW_H * 0.5,
-            ),
-            Align2::CENTER_CENTER,
-            "暂无落单记录",
-            FontId::proportional(15.0),
-            MUTED,
-        );
     } else {
         for (row_index, row) in rows.iter().enumerate() {
             let top = body_top + row_index as f32 * PEOPLE_ROW_H;
@@ -10529,15 +10521,6 @@ fn paint_people_orders_table(ui: &mut egui::Ui, rows: &[PeopleRow], viewport: f3
                 ],
                 Stroke::new(1.0_f32, grid),
             );
-            if row_index + 1 == rows.len() {
-                painter.line_segment(
-                    [
-                        Pos2::new(rect.left(), bottom),
-                        Pos2::new(rect.right(), bottom),
-                    ],
-                    Stroke::new(1.0_f32, grid),
-                );
-            }
             let cells = [
                 row.order_no.as_str(),
                 row.remark.as_str(),
@@ -10584,11 +10567,28 @@ fn paint_people_orders_table(ui: &mut egui::Ui, rows: &[PeopleRow], viewport: f3
     );
     painter.line_segment(
         [
-            Pos2::new(rect.right(), body_top),
+            Pos2::new(rect.left(), body_bottom),
             Pos2::new(rect.right(), body_bottom),
         ],
         Stroke::new(1.0_f32, grid),
     );
+
+    if rows.is_empty() {
+        // 空状态文字放在表格下方，不占用表格行、不与网格线重叠。
+        let text_rect = ui
+            .allocate_exact_size(Vec2::new(width, PEOPLE_ROW_H), Sense::hover())
+            .0;
+        painter.text(
+            Pos2::new(
+                text_rect.left() + viewport.min(width) * 0.5,
+                text_rect.center().y,
+            ),
+            Align2::CENTER_CENTER,
+            "暂无落单记录",
+            FontId::proportional(15.0),
+            MUTED,
+        );
+    }
 }
 
 /// Round black "›" query button next to the date picker.
