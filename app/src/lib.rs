@@ -2257,8 +2257,16 @@ impl App {
                 role,
                 position,
                 license,
+                server_time,
             } => {
                 let role = AccountRole::from_str(&role);
+                // 登录成功即按服务器时间校准本机时钟：锁单截止时刻与落单页
+                // 倒计时都基于这个统一基准，各端算出的剩余时间才会一致。
+                if server_time > 0 {
+                    if let Some(db) = self.db.as_ref() {
+                        sync::note_server_time(db, server_time);
+                    }
+                }
                 // 期限闸门用服务器下发的许可行，和后台的停用/到期口径一致。
                 let license_row = license.map(|lic| LicenseRow {
                     license_start: lic.license_start,
@@ -2538,7 +2546,9 @@ impl App {
             });
 
         if confirmed {
-            let now = now_local_seconds();
+            // 锁单截止时刻用服务器校准时钟生成；写入 rules 后随 settings.rules
+            // 同步上云，各端再按同一基准算剩余时间。
+            let now = self.now_seconds();
             let value = action.resolved_value(now);
             let message = action.done_message(&value);
             self.rules.order_lock_at = value;
@@ -4052,15 +4062,13 @@ impl App {
         let left = area.left() + (area.width() - w) * 0.5;
         let top = area.top();
         let painter = ui.painter().clone();
-        let lock_reason = order_lock_reason(&self.rules, now_local_seconds());
-        let open = draw_countdown_seconds() > 0 && lock_reason.is_none();
+        let now_secs = self.now_seconds();
+        let lock_reason = order_lock_reason(&self.rules, now_secs);
+        let open = draw_countdown_seconds_at(now_secs) > 0 && lock_reason.is_none();
 
         // ---- countdown：优先显示距锁单的剩余可下单时间，否则到 15:00 开奖 ----
         let count_rect = Rect::from_min_size(Pos2::new(left, top), Vec2::new(w, count_h));
-        let clock = seconds_clock_text(order_countdown_seconds(
-            &self.rules,
-            now_local_seconds(),
-        ));
+        let clock = seconds_clock_text(order_countdown_seconds(&self.rules, now_secs));
         let count_font = FontId::proportional(26.0);
         let galley = ui
             .fonts(|f| f.layout_no_wrap(clock.clone(), count_font, Color32::BLACK));
@@ -4077,7 +4085,7 @@ impl App {
                 Color32::BLACK,
             );
         }
-        if let Some(badge) = countdown_badge(&self.rules, now_local_seconds()) {
+        if let Some(badge) = countdown_badge(&self.rules, now_secs) {
             let urgent = badge == "已锁单" || badge == "今日已开奖";
             painter.text(
                 Pos2::new(count_rect.right() - 4.0, cy),
@@ -4585,16 +4593,18 @@ impl App {
         } else {
             current.to_string()
         };
+        // 先取校准时钟：下面的 reject 闭包会独占借用 self，闭包之后不能再借。
+        let now_secs = self.now_seconds();
         let mut reject = |toast: String| {
             self.full_grid[index] = revert_text.clone();
             sync_ime_host(&revert_text);
             self.toast = Some(toast);
         };
-        if let Some(reason) = order_lock_reason(&self.rules, now_local_seconds()) {
+        if let Some(reason) = order_lock_reason(&self.rules, now_secs) {
             reject(format!("{reason}，不能再购买号码"));
             return;
         }
-        if draw_countdown_seconds() <= 0 {
+        if draw_countdown_seconds_at(now_secs) <= 0 {
             reject("今日 15:00 已开奖，不能再购买号码".to_owned());
             return;
         }
@@ -4625,11 +4635,11 @@ impl App {
                 return;
             }
         };
-        if let Some(reason) = order_lock_reason(&self.rules, now_local_seconds()) {
+        if let Some(reason) = order_lock_reason(&self.rules, self.now_seconds()) {
             self.toast = Some(format!("{reason}，不能再购买号码"));
             return;
         }
-        if draw_countdown_seconds() <= 0 {
+        if draw_countdown_seconds_at(self.now_seconds()) <= 0 {
             self.toast = Some("今日 15:00 已开奖，不能再购买号码".to_owned());
             return;
         }
@@ -4708,8 +4718,8 @@ impl App {
         let wrap_w = ui.available_width().min(460.0);
         let content_left = ui.available_rect_before_wrap().left();
         let left = content_left + ((ui.available_width() - wrap_w) * 0.5).max(0.0);
-        let lock_reason = order_lock_reason(&self.rules, now_local_seconds());
-        let open = draw_countdown_seconds() > 0 && lock_reason.is_none();
+        let lock_reason = order_lock_reason(&self.rules, self.now_seconds());
+        let open = draw_countdown_seconds_at(self.now_seconds()) > 0 && lock_reason.is_none();
 
         // ---- 日期标题（参照截图：2026-12-16 miércoles） ------------------
         let header_h = 38.0;
@@ -5210,7 +5220,7 @@ impl App {
                 return;
             }
         };
-        if let Some(reason) = order_lock_reason(&self.rules, now_local_seconds()) {
+        if let Some(reason) = order_lock_reason(&self.rules, self.now_seconds()) {
             self.toast = Some(format!("{reason}，不能再购买号码"));
             return;
         }
@@ -5260,7 +5270,7 @@ impl App {
             return;
         }
         // 后台/中奖号码页设置的锁单时间优先于固定的 15:00 截止。
-        if let Some(reason) = order_lock_reason(&self.rules, now_local_seconds()) {
+        if let Some(reason) = order_lock_reason(&self.rules, self.now_seconds()) {
             self.toast = Some(format!("{reason}，不能落单"));
             return;
         }
@@ -5271,7 +5281,7 @@ impl App {
             return;
         }
         // The 15:00 draw is a hard cutoff: never persist an order afterwards.
-        if draw_countdown_seconds() <= 0 {
+        if draw_countdown_seconds_at(self.now_seconds()) <= 0 {
             self.toast = Some("今日 15:00 已开奖，不能继续落单".to_owned());
             return;
         }
@@ -6385,7 +6395,7 @@ impl App {
         let mut lock_action_clicked: Option<LockAction> = None;
         let mut next_locked: Vec<String> = self.rules.locked_numbers.clone();
         let mut lock_message: Option<String> = None;
-        let now = now_local_seconds();
+        let now = self.now_seconds();
         let locked_now = order_lock_reason(&self.rules, now).is_some();
         ui.add_space(16.0);
         Frame::new()
@@ -7757,6 +7767,19 @@ impl App {
                 .arg("ms-settings:bluetooth")
                 .spawn();
         }
+    }
+
+    /// 锁单截止时刻与落单倒计时的唯一时间基准：本机墙钟秒 + 服务器校准偏差。
+    /// 管理员写入、员工端读取都走这里，各设备时钟不一致时也能算出同一份剩余时间。
+    /// 未登录 / 未校准时偏差为 0，退化为原来的本机时间。
+    fn now_seconds(&self) -> i64 {
+        let offset_secs = self
+            .db
+            .as_ref()
+            .map(sync::clock_offset_ms)
+            .unwrap_or(0)
+            / 1_000;
+        now_local_seconds() + offset_secs
     }
 
     fn persist(&mut self) {
@@ -12325,10 +12348,6 @@ fn countdown_badge(rules: &Rules, now_secs: i64) -> Option<String> {
         return Some("今日已开奖".to_owned());
     }
     lock_time_badge(rules)
-}
-
-fn draw_countdown_seconds() -> i64 {
-    deadline_delta(now_local_seconds())
 }
 
 fn draw_countdown_seconds_at(secs: i64) -> i64 {

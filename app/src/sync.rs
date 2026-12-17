@@ -959,6 +959,18 @@ fn read_state_i64(connection: &Connection, key: &str) -> i64 {
         .unwrap_or(0)
 }
 
+/// 本机相对服务器的时钟偏差（毫秒）。锁单倒计时统一用它校准，
+/// 避免各设备本机时间不一致导致剩余时间对不上。
+pub fn clock_offset_ms(connection: &Connection) -> i64 {
+    read_state_i64(connection, "clock_offset")
+}
+
+/// 用服务器下发的 UTC 毫秒校准本机时钟；供登录成功后立即调用。
+/// 与 pull/push 响应里的 note_clock 同源，偏差小于 2 秒不写。
+pub fn note_server_time(connection: &Connection, server_ms: i64) {
+    note_clock(connection, &json!({ "server_time": server_ms }));
+}
+
 fn write_state_i64(connection: &Connection, key: &str, value: i64) {
     let _ = connection.execute(
         "INSERT INTO sync_state(key, value) VALUES (?1, ?2)
@@ -1187,6 +1199,8 @@ pub enum LoginOutcome {
         role: String,
         position: i64,
         license: Option<AuthLicense>,
+        /// 服务器下发的 UTC 毫秒时间，用于校准各设备的锁单倒计时基准。
+        server_time: i64,
     },
     /// 服务器明确拒绝：账号不存在、密码不符或账号已删除（带服务器文案）。
     BadCredentials(String),
@@ -1279,6 +1293,8 @@ fn parse_login_response(text: &str) -> LoginOutcome {
         role: account.get("role").and_then(|v| v.as_str()).unwrap_or("employee").to_owned(),
         position: account.get("position").and_then(|v| v.as_i64()).unwrap_or(0),
         license,
+        // 服务器 UTC 毫秒；响应缺失时为 0，调用方据此决定是否校准。
+        server_time: value.get("server_time").and_then(|v| v.as_i64()).unwrap_or(0),
     }
 }
 
@@ -1473,11 +1489,12 @@ mod tests {
     fn login_response_success_carries_account_and_license() {
         let text = r#"{"ok":true,"account":{"username":"admin","store":"中心店","role":"admin","position":3},"license":{"license_start":"1/1/2026","license_end":"12/1/2026","active":true},"server_time":1}"#;
         match parse_login_response(text) {
-            LoginOutcome::Authenticated { username, store, role, position, license } => {
+            LoginOutcome::Authenticated { username, store, role, position, license, server_time } => {
                 assert_eq!(username, "admin");
                 assert_eq!(store, "中心店");
                 assert_eq!(role, "admin");
                 assert_eq!(position, 3);
+                assert_eq!(server_time, 1);
                 let lic = license.expect("许可行");
                 assert_eq!(lic.license_end, "12/1/2026");
                 assert!(lic.active);
@@ -1760,6 +1777,19 @@ mod tests {
         write_state_i64(&connection, "clock_offset", 0);
         note_clock(&connection, &json!({"server_time": now_ms() + 500}));
         assert_eq!(read_state_i64(&connection, "clock_offset"), 0);
+    }
+
+    /// 登录响应里的 server_time 必须能直接校准时钟，供锁单倒计时共用。
+    #[test]
+    fn note_server_time_sets_offset_for_lock_countdown() {
+        let connection = sync_db();
+        note_server_time(&connection, now_ms() + 120_000);
+        let offset = clock_offset_ms(&connection);
+        assert!(offset > 110_000, "偏差应写入 clock_offset，实得 {offset}");
+        // 偏差小于 2 秒不动，避免网络抖动把校准值清零。
+        write_state_i64(&connection, "clock_offset", 90_000);
+        note_server_time(&connection, now_ms() + 300);
+        assert_eq!(clock_offset_ms(&connection), 90_000);
     }
 
     /// `licenses` 是后台单向下发的镜像：pull 要能落行，墓碑要能删行。
