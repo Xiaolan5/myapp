@@ -1465,6 +1465,20 @@ const AVISO_LINES: [&str; 10] = [
     "NO SERA PAGADO",
 ];
 
+/// 下一张落单的单号：取现有 `127-xxxx` 单号里最大的数字再加一。
+/// 不能用 `orders.len() + 187`：删过单之后列表长度和最大单号脱节，
+/// 新单号会撞上已有单号；而本地 `orders.id` 与云端 `orders` 主键都是 id，
+/// 同号下单会导致两条记录互相覆盖、号码被合并到同一单。
+fn next_order_id(orders: &[Order]) -> String {
+    let max = orders
+        .iter()
+        .filter_map(|order| order.id.strip_prefix("127-"))
+        .filter_map(|tail| tail.parse::<u32>().ok())
+        .max()
+        .unwrap_or(186);
+    format!("127-{:04}", max + 1)
+}
+
 /// Stable, database-free receipt order number: `g` + 12 digits derived from the
 /// order id and timestamp, so the same order always shows the same value.
 fn order_no(order: &Order) -> String {
@@ -4958,10 +4972,10 @@ impl App {
             return;
         }
         let total = self.draft_total();
-        let next = self.orders.len() + 187;
+        let id = next_order_id(&self.orders);
         let seller = self.current_seller_name();
         let order = Order {
-            id: format!("127-{next:04}"),
+            id,
             date: format!("{} {}", local_date_string(), local_time_string()),
             seller,
             customer: "现场客户".to_owned(),
@@ -12612,6 +12626,23 @@ mod receipt_tests {
         assert!(a[1..].chars().all(|c| c.is_ascii_digit()));
         assert_eq!(a, order_no(&order("127-0187", "2026-12-11 20:33:51")));
         assert_ne!(a, order_no(&order("127-0188", "2026-12-11 20:33:51")));
+    }
+
+    #[test]
+    fn next_order_id_takes_max_plus_one_instead_of_list_length() {
+        // 列表 9 笔、最大单号 0196：旧算法 9 + 187 = 196 会撞上已有 0196。
+        let orders = vec![
+            order("127-0196", "2026-12-16 01:31"),
+            order("127-0195", "2026-12-15 07:54"),
+            order("127-0194", "2026-12-15 00:32"),
+            order("127-0192", "2026-12-14 14:43"),
+        ];
+        assert_eq!(next_order_id(&orders), "127-0197");
+        // 删过单留下的空号不回填，永远接在最大单号后面。
+        let with_gap = vec![order("127-0188", "x"), order("127-0192", "y")];
+        assert_eq!(next_order_id(&with_gap), "127-0193");
+        // 空库沿用原来的起始号 0187。
+        assert_eq!(next_order_id(&[]), "127-0187");
     }
 
     #[test]
