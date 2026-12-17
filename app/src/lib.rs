@@ -824,7 +824,7 @@ impl Page {
             Self::Orders => "搜索、核对与管理已保存的订单",
             Self::Redeem => "处理中奖订单的兑奖状态",
             Self::Winners => "录入开奖号码并查看当前中奖结果",
-            Self::People => "查看后台同步的销售人员和门店资料",
+            Self::People => "按日期与销售员查看每笔落单明细",
             Self::Settings => "集中调整价格、限量、赔率与佣金",
             Self::MonthlySummary => "按月查看销售额、支出与余额",
             Self::UserManagement => "维护用户账号、佣金与位数限制",
@@ -1205,8 +1205,10 @@ struct App {
     editing_order: Option<usize>,
     edit_tickets: Vec<Ticket>,
     toast: Option<String>,
-    new_store_name: String,
-    new_store_manager: String,
+    /// 个人销售页的三个筛选：日期 / 门店 / 销售员。
+    people_date: String,
+    people_store: String,
+    people_seller: String,
     accounts: Vec<Account>,
     current_user: Option<String>,
     current_store: String,
@@ -1737,8 +1739,9 @@ impl App {
             editing_order: None,
             edit_tickets: Vec::new(),
             toast: None,
-            new_store_name: String::new(),
-            new_store_manager: String::new(),
+            people_date: String::new(),
+            people_store: "所有店铺".to_owned(),
+            people_seller: String::new(),
             accounts,
             current_user: auto_account.as_ref().map(|a| a.username.clone()),
             current_store: auto_account.map(|a| a.store).unwrap_or_default(),
@@ -1857,35 +1860,7 @@ impl App {
     /// when its leading digits match the draw, so a four-digit number is never
     /// split into a tail match ("last 2 digits") to produce a prize.
     fn billete_place_prize(&self, number: &str, drawn: &str, place: usize) -> f64 {
-        if number == drawn {
-            return match place {
-                0 => self.rules.four_first_full,
-                1 => self.rules.four_second_full,
-                _ => self.rules.four_third_full,
-            };
-        }
-
-        if prefix(number, 3) == prefix(drawn, 3) {
-            return match place {
-                0 => self.rules.four_first_three,
-                1 => self.rules.four_second_three,
-                _ => self.rules.four_third_three,
-            };
-        }
-
-        if prefix(number, 2) == prefix(drawn, 2) {
-            return match place {
-                0 => self.rules.four_first_two,
-                1 => self.rules.four_second_two,
-                _ => self.rules.four_third_two,
-            };
-        }
-
-        if place == 0 && prefix(number, 1) == prefix(drawn, 1) {
-            self.rules.four_first_last
-        } else {
-            0.0
-        }
+        billete_place_prize_for(&self.rules, number, drawn, place)
     }
 
     fn total_unredeemed(&self) -> f64 {
@@ -6174,174 +6149,135 @@ impl App {
         ui.add_space(20.0);
     }
 
+    /// 个人销售：日期 / 门店 / 销售员 三个筛选 +「Fecha / Sorteo」汇总条
+    /// + 蓝色表头的横向滚动明细表（单号 / 备注 / 合计 / 中奖总金额 / 是否兑奖 / 落单时间）。
     fn people_page(&mut self, ui: &mut egui::Ui) {
-        let sellers = std::mem::take(&mut self.sellers);
-        let mut stores = std::mem::take(&mut self.stores);
-        let mut new_store_name = std::mem::take(&mut self.new_store_name);
-        let mut new_store_manager = std::mem::take(&mut self.new_store_manager);
-        let mut added_store = false;
-        two_panels(
-            ui,
-            |ui| {
-                Frame::new()
-                    .fill(SURFACE)
-                    .stroke(Stroke::new(1.0_f32, BORDER))
-                    .corner_radius(8.0)
-                    .inner_margin(Margin::same(16))
+        let dates = self.available_dates();
+        if self.people_date.is_empty() || !dates.contains(&self.people_date) {
+            if let Some(latest) = dates.last() {
+                self.people_date = latest.clone();
+            }
+        }
+        let date_options: Vec<String> = dates.iter().rev().cloned().collect();
+
+        let mut store_options = vec!["所有店铺".to_owned()];
+        for store in &self.stores {
+            let name = store.name.trim();
+            if !name.is_empty() && !store_options.iter().any(|option| option == name) {
+                store_options.push(name.to_owned());
+            }
+        }
+        if !store_options.iter().any(|option| option == &self.people_store) {
+            self.people_store = "所有店铺".to_owned();
+        }
+
+        let mut seller_options: Vec<String> = Vec::new();
+        for seller in &self.sellers {
+            let name = seller.name.trim();
+            if (self.people_store == "所有店铺" || seller.store == self.people_store)
+                && !name.is_empty()
+                && !seller_options.iter().any(|option| option == name)
+            {
+                seller_options.push(name.to_owned());
+            }
+        }
+        if !seller_options.iter().any(|option| option == &self.people_seller) {
+            // 默认挑一位启用中的销售员，全停用时才退回第一位。
+            self.people_seller = self
+                .sellers
+                .iter()
+                .find(|seller| {
+                    seller.active
+                        && (self.people_store == "所有店铺" || seller.store == self.people_store)
+                })
+                .map(|seller| seller.name.clone())
+                .or_else(|| seller_options.first().cloned())
+                .unwrap_or_default();
+        }
+
+        let mut people_date = std::mem::take(&mut self.people_date);
+        let mut people_store = std::mem::take(&mut self.people_store);
+        let mut people_seller = std::mem::take(&mut self.people_seller);
+        let sorteo = period_number(&self.rules.event_name);
+        let rows = people_rows_for(&self.rules, &self.orders, &people_date, &people_seller);
+
+        let total_width = ui.available_width().min(560.0);
+        egui::Frame::new()
+            .fill(Color32::WHITE)
+            .corner_radius(14.0)
+            .inner_margin(Margin::symmetric(8, 10))
+            .show(ui, |ui| {
+                ui.set_width(total_width - 16.0);
+                // ── 筛选卡片 ──────────────────────────────────────────────
+                egui::Frame::new()
+                    .fill(BG)
+                    .corner_radius(14.0)
+                    .inner_margin(Margin::symmetric(11, 14))
                     .show(ui, |ui| {
-                        section_heading(
+                        let full = ui.available_width();
+                        people_select_field(
                             ui,
-                            "销售人员",
-                            &format!("{} 位 · 后台同步", sellers.len()),
+                            "people_date",
+                            full,
+                            60.0,
+                            &mut people_date,
+                            &date_options,
+                            false,
                         );
-                        ui.add_space(10.0);
-                        if sellers.is_empty() {
-                            ui.label(
-                                RichText::new("后台管理系统暂无员工，添加员工并同步后会显示在这里")
-                                    .size(11.0)
-                                    .color(MUTED),
-                            );
-                        } else {
-                            Grid::new("people_table")
-                                .num_columns(3)
-                                .spacing([14.0, 10.0])
-                                .show(ui, |ui| {
-                                    table_header(ui, "姓名");
-                                    table_header(ui, "门店");
-                                    table_header(ui, "状态");
-                                    ui.end_row();
-                                    for seller in &sellers {
-                                        ui.horizontal(|ui| {
-                                            avatar(ui, &seller.name, BLUE);
-                                            ui.label(
-                                                RichText::new(&seller.name).size(11.5).color(INK),
-                                            );
-                                        });
-                                        ui.label(
-                                            RichText::new(&seller.store).size(11.0).color(MUTED),
-                                        );
-                                        ui.label(
-                                            RichText::new(if seller.active {
-                                                "启用"
-                                            } else {
-                                                "停用"
-                                            })
-                                            .size(10.5)
-                                            .color(if seller.active { TEAL } else { MUTED }),
-                                        );
-                                        ui.end_row();
-                                    }
-                                });
-                        }
-                        ui.add_space(12.0);
-                        ui.separator();
-                        ui.add_space(10.0);
-                        ui.label(
-                            RichText::new(
-                                "销售人员来自后台管理系统的员工，姓名、门店、佣金和启停都以后台为准，同步后自动更新",
-                            )
-                            .size(10.5)
-                            .color(MUTED),
-                        );
-                    });
-            },
-            |ui| {
-                Frame::new()
-                    .fill(SURFACE)
-                    .stroke(Stroke::new(1.0_f32, BORDER))
-                    .corner_radius(8.0)
-                    .inner_margin(Margin::same(16))
-                    .show(ui, |ui| {
-                        section_heading(ui, "门店", &format!("{} 家", stores.len()));
-                        ui.add_space(10.0);
-                        for store in &stores {
-                            Frame::new()
-                                .fill(Color32::from_rgb(250, 249, 244))
-                                .stroke(Stroke::new(1.0_f32, BORDER))
-                                .corner_radius(7.0)
-                                .inner_margin(Margin::same(11))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.vertical(|ui| {
-                                            ui.label(
-                                                RichText::new(&store.name)
-                                                    .size(12.0)
-                                                    .strong()
-                                                    .color(INK),
-                                            );
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "管理员 {} · 许可至 {}",
-                                                    store.manager, store.license_end
-                                                ))
-                                                .size(10.5)
-                                                .color(MUTED),
-                                            );
-                                        });
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                ui.label(
-                                                    RichText::new(money(store.monthly_sales))
-                                                        .size(12.0)
-                                                        .color(TEAL),
-                                                );
-                                            },
-                                        );
-                                    });
-                                });
-                            ui.add_space(8.0);
-                        }
-                        ui.add_space(6.0);
-                        ui.separator();
-                        ui.add_space(10.0);
-                        field_label(ui, "新增门店");
+                        ui.add_space(16.0);
+                        let gap = 16.0;
+                        let half = (full - gap) * 0.5;
                         ui.horizontal(|ui| {
-                            soft_text_field_styled(
+                            ui.spacing_mut().item_spacing.x = gap;
+                            let store_dim = people_store == "所有店铺";
+                            let seller_dim = people_seller.is_empty();
+                            people_select_field(
                                 ui,
-                                egui::Id::new("new_store_name"),
-                                &mut new_store_name,
-                                "门店名称",
-                                false,
-                                FieldStyle::new().width(120.0).height(30.0).text_size(14.0),
+                                "people_store",
+                                half,
+                                60.0,
+                                &mut people_store,
+                                &store_options,
+                                store_dim,
                             );
-                            soft_text_field_styled(
+                            people_select_field(
                                 ui,
-                                egui::Id::new("new_store_manager"),
-                                &mut new_store_manager,
-                                "管理员",
-                                false,
-                                FieldStyle::new().width(100.0).height(30.0).text_size(14.0),
+                                "people_seller",
+                                half,
+                                60.0,
+                                &mut people_seller,
+                                &seller_options,
+                                seller_dim,
                             );
-                            if ui.small_button("新增").clicked()
-                                && !new_store_name.trim().is_empty()
-                            {
-                                stores.push(Store {
-                                    name: new_store_name.trim().to_owned(),
-                                    manager: if new_store_manager.trim().is_empty() {
-                                        "未分配".to_owned()
-                                    } else {
-                                        new_store_manager.trim().to_owned()
-                                    },
-                                    license_end: "待设置".to_owned(),
-                                    monthly_sales: 0.0,
-                                });
-                                new_store_name.clear();
-                                new_store_manager.clear();
-                                added_store = true;
-                            }
                         });
                     });
-            },
-        );
-        self.sellers = sellers;
-        self.stores = stores;
-        self.new_store_name = new_store_name;
-        self.new_store_manager = new_store_manager;
-        if added_store {
-            self.toast = Some("已新增门店".to_owned());
-        }
-        ui.add_space(20.0);
+                ui.add_space(16.0);
+                // ── 明细卡片 ──────────────────────────────────────────────
+                egui::Frame::new()
+                    .fill(BG)
+                    .corner_radius(14.0)
+                    .inner_margin(Margin {
+                        left: 11,
+                        right: 11,
+                        top: 15,
+                        bottom: 14,
+                    })
+                    .show(ui, |ui| {
+                        let full = ui.available_width();
+                        paint_people_summary_strip(ui, full, &people_date, &sorteo);
+                        ui.add_space(18.0);
+                        let viewport = ui.available_width();
+                        egui::ScrollArea::horizontal()
+                            .id_salt("people_orders_scroll")
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                paint_people_orders_table(ui, &rows, viewport);
+                            });
+                    });
+            });
+        self.people_date = people_date;
+        self.people_store = people_store;
+        self.people_seller = people_seller;
     }
 
     fn settings_page(&mut self, ui: &mut egui::Ui) {
@@ -8680,6 +8616,37 @@ fn load_stores(connection: &Connection, stores: &mut Vec<Store>) {
     }
 }
 
+/// Billete prize for one drawn number; shared by the App method and the
+/// 个人销售 table so both read the same rules.
+fn billete_place_prize_for(rules: &Rules, number: &str, drawn: &str, place: usize) -> f64 {
+    if number == drawn {
+        return match place {
+            0 => rules.four_first_full,
+            1 => rules.four_second_full,
+            _ => rules.four_third_full,
+        };
+    }
+    if prefix(number, 3) == prefix(drawn, 3) {
+        return match place {
+            0 => rules.four_first_three,
+            1 => rules.four_second_three,
+            _ => rules.four_third_three,
+        };
+    }
+    if prefix(number, 2) == prefix(drawn, 2) {
+        return match place {
+            0 => rules.four_first_two,
+            1 => rules.four_second_two,
+            _ => rules.four_third_two,
+        };
+    }
+    if place == 0 && prefix(number, 1) == prefix(drawn, 1) {
+        rules.four_first_last
+    } else {
+        0.0
+    }
+}
+
 fn ticket_kind_name(kind: TicketKind) -> &'static str {
     match kind {
         TicketKind::TwoDigit => "two",
@@ -10286,6 +10253,341 @@ fn select_field(
                     }
                 });
         },
+    );
+}
+
+/// One row of the 个人销售 detail table.
+struct PeopleRow {
+    order_no: String,
+    remark: String,
+    total: String,
+    winnings: String,
+    redeemed: String,
+    time: String,
+}
+
+/// Column titles and widths (egui points) of the wide, horizontally scrollable
+/// 个人销售 table. Total width is wider than a phone card on purpose: the
+/// reference scrolls sideways through 单号 → 落单时间.
+const PEOPLE_COLS: [(&str, f32); 6] = [
+    ("单号", 185.0),
+    ("备注", 185.0),
+    ("合计", 148.0),
+    ("中奖总金额", 148.0),
+    ("是否兑奖", 151.0),
+    ("落单时间", 185.0),
+];
+const PEOPLE_TABLE_W: f32 = 1002.0;
+const PEOPLE_HEADER_H: f32 = 38.0;
+const PEOPLE_ROW_H: f32 = 40.0;
+
+/// "2026-12-17 03:28" → "12-17 03:28"（明细表的落单时间列）。
+fn short_order_time(date: &str) -> String {
+    match date.split_once(' ') {
+        Some((day, time)) if day.len() == 10 => format!("{} {time}", &day[5..]),
+        _ => date.to_owned(),
+    }
+}
+
+/// 规则口径下的单笔订单中奖总金额（与汇总页/兑奖页同一套赔率）。
+fn rules_order_winnings(rules: &Rules, order: &Order) -> f64 {
+    order
+        .tickets
+        .iter()
+        .map(|ticket| match ticket.kind {
+            TicketKind::TwoDigit => chance_prize(rules, ticket.number.trim(), ticket.quantity),
+            TicketKind::FourDigit => {
+                let number = ticket.number.trim();
+                let drawn = [
+                    rules.drawn_first.as_str(),
+                    rules.drawn_second.as_str(),
+                    rules.drawn_third.as_str(),
+                ];
+                let best = drawn
+                    .iter()
+                    .enumerate()
+                    .map(|(place, drawn)| billete_place_prize_for(rules, number, drawn, place))
+                    .fold(0.0_f64, f64::max);
+                ticket.quantity as f64 * best
+            }
+        })
+        .sum()
+}
+
+/// 个人销售明细：按日期 + 销售员筛出订单，最新落单的排在最上面。
+fn people_rows_for(rules: &Rules, orders: &[Order], date: &str, seller: &str) -> Vec<PeopleRow> {
+    if date.is_empty() || seller.is_empty() {
+        return Vec::new();
+    }
+    let mut picked: Vec<&Order> = orders
+        .iter()
+        .filter(|order| order_day(order) == date && order.seller == seller)
+        .collect();
+    picked.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| b.id.cmp(&a.id)));
+    picked
+        .into_iter()
+        .map(|order| PeopleRow {
+            order_no: order_no(order),
+            remark: String::new(),
+            total: plain(order.total),
+            winnings: num(rules_order_winnings(rules, order)),
+            redeemed: if order.redeemed {
+                "已兑奖".to_owned()
+            } else {
+                "未中奖".to_owned()
+            },
+            time: short_order_time(&order.date),
+        })
+        .collect()
+}
+
+/// 个人销售页的圆角下拉框：60 高的描边胶囊 + 左侧文字 + 右侧灰色小三角。
+fn people_select_field(
+    ui: &mut egui::Ui,
+    salt: &str,
+    width: f32,
+    height: f32,
+    value: &mut String,
+    options: &[String],
+    dim: bool,
+) {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let painter = ui.painter().clone();
+    let fill = if response.hovered() {
+        Color32::from_rgb(252, 247, 245)
+    } else {
+        BG
+    };
+    painter.rect_filled(rect, 14.0, fill);
+    painter.rect_stroke(
+        rect,
+        14.0,
+        Stroke::new(1.0_f32, Color32::from_rgb(158, 154, 153)),
+        egui::StrokeKind::Inside,
+    );
+    let text_color = if dim {
+        Color32::from_rgb(128, 128, 128)
+    } else {
+        INK
+    };
+    painter.text(
+        Pos2::new(rect.left() + 36.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        value.as_str(),
+        FontId::proportional(15.0),
+        text_color,
+    );
+    let arrow = Pos2::new(rect.right() - 25.0, rect.center().y);
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(arrow.x - 5.5, arrow.y - 2.6),
+            Pos2::new(arrow.x + 5.5, arrow.y - 2.6),
+            Pos2::new(arrow.x, arrow.y + 3.2),
+        ],
+        Color32::from_rgb(120, 120, 120),
+        Stroke::NONE,
+    ));
+
+    let popup_id = ui.make_persistent_id(("people_select", salt));
+    if response.clicked() {
+        ui.memory_mut(|memory| memory.toggle_popup(popup_id));
+    }
+    egui::popup::popup_below_widget(
+        ui,
+        popup_id,
+        &response,
+        egui::popup::PopupCloseBehavior::CloseOnClick,
+        |ui| {
+            ui.set_min_width((width - 6.0).max(140.0));
+            egui::ScrollArea::vertical()
+                .max_height(260.0)
+                .show(ui, |ui| {
+                    if options.is_empty() {
+                        ui.label(RichText::new("暂无可选项").size(13.0).color(MUTED));
+                    }
+                    for option in options {
+                        if ui
+                            .selectable_label(value == option, RichText::new(option).size(13.0))
+                            .clicked()
+                        {
+                            *value = option.clone();
+                        }
+                    }
+                });
+        },
+    );
+}
+
+/// Fecha | 日期 | Sorteo | 期数 的四等分汇总条。
+fn paint_people_summary_strip(ui: &mut egui::Ui, width: f32, date: &str, sorteo: &str) {
+    let height = 50.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let painter = ui.painter().clone();
+    let line = Color32::from_rgb(184, 180, 181);
+    let cells = ["Fecha", date, "Sorteo", sorteo];
+    let cw = width / 4.0;
+    for (index, text) in cells.iter().enumerate() {
+        let left = rect.left() + cw * index as f32;
+        let cell = Rect::from_min_max(
+            Pos2::new(left, rect.top()),
+            Pos2::new(left + cw, rect.bottom()),
+        );
+        if index > 0 {
+            painter.line_segment(
+                [Pos2::new(left, rect.top()), Pos2::new(left, rect.bottom())],
+                Stroke::new(1.0_f32, line),
+            );
+        }
+        painter.text(
+            cell.center(),
+            Align2::CENTER_CENTER,
+            *text,
+            FontId::proportional(15.0),
+            INK,
+        );
+    }
+    painter.rect_stroke(
+        rect,
+        0.0,
+        Stroke::new(1.0_f32, line),
+        egui::StrokeKind::Inside,
+    );
+}
+
+/// 蓝色表头 + 细灰网格的明细表，宽度固定为 [`PEOPLE_TABLE_W`]，由外层横向滚动。
+fn paint_people_orders_table(ui: &mut egui::Ui, rows: &[PeopleRow], viewport: f32) {
+    let width = PEOPLE_TABLE_W;
+    let body_rows = rows.len().max(1);
+    let height = PEOPLE_HEADER_H + body_rows as f32 * PEOPLE_ROW_H;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let painter = ui.painter().clone();
+    let header_bg = Color32::from_rgb(194, 221, 248);
+    let header_line = Color32::from_rgb(166, 190, 214);
+    let grid = Color32::from_rgb(184, 180, 179);
+    let vline = Color32::from_rgb(165, 162, 160);
+
+    let header_rect = Rect::from_min_size(rect.min, Vec2::new(width, PEOPLE_HEADER_H));
+    painter.rect_filled(header_rect, 0.0, header_bg);
+    let mut x = rect.left();
+    for (index, (title, col_w)) in PEOPLE_COLS.iter().enumerate() {
+        let cell = Rect::from_min_size(
+            Pos2::new(x, rect.top()),
+            Vec2::new(*col_w, PEOPLE_HEADER_H),
+        );
+        painter.text(
+            cell.center(),
+            Align2::CENTER_CENTER,
+            *title,
+            FontId::proportional(15.0),
+            Color32::from_rgb(20, 20, 20),
+        );
+        if index > 0 {
+            painter.line_segment(
+                [
+                    Pos2::new(x, header_rect.top()),
+                    Pos2::new(x, header_rect.bottom()),
+                ],
+                Stroke::new(1.0_f32, header_line),
+            );
+        }
+        x += *col_w;
+    }
+    painter.rect_stroke(
+        header_rect,
+        0.0,
+        Stroke::new(1.0_f32, header_line),
+        egui::StrokeKind::Inside,
+    );
+
+    let body_top = header_rect.bottom();
+    if rows.is_empty() {
+        painter.line_segment(
+            [
+                Pos2::new(rect.left(), body_top),
+                Pos2::new(rect.right(), body_top),
+            ],
+            Stroke::new(1.0_f32, grid),
+        );
+        painter.text(
+            Pos2::new(
+                rect.left() + viewport.min(width) * 0.5,
+                body_top + PEOPLE_ROW_H * 0.5,
+            ),
+            Align2::CENTER_CENTER,
+            "暂无落单记录",
+            FontId::proportional(15.0),
+            MUTED,
+        );
+    } else {
+        for (row_index, row) in rows.iter().enumerate() {
+            let top = body_top + row_index as f32 * PEOPLE_ROW_H;
+            let bottom = top + PEOPLE_ROW_H;
+            painter.line_segment(
+                [
+                    Pos2::new(rect.left(), top),
+                    Pos2::new(rect.right(), top),
+                ],
+                Stroke::new(1.0_f32, grid),
+            );
+            if row_index + 1 == rows.len() {
+                painter.line_segment(
+                    [
+                        Pos2::new(rect.left(), bottom),
+                        Pos2::new(rect.right(), bottom),
+                    ],
+                    Stroke::new(1.0_f32, grid),
+                );
+            }
+            let cells = [
+                row.order_no.as_str(),
+                row.remark.as_str(),
+                row.total.as_str(),
+                row.winnings.as_str(),
+                row.redeemed.as_str(),
+                row.time.as_str(),
+            ];
+            let mut cx = rect.left();
+            for (col_index, (_, col_w)) in PEOPLE_COLS.iter().enumerate() {
+                let cell = Rect::from_min_max(
+                    Pos2::new(cx, top),
+                    Pos2::new(cx + *col_w, bottom),
+                );
+                painter.text(
+                    cell.center(),
+                    Align2::CENTER_CENTER,
+                    cells[col_index],
+                    FontId::proportional(15.0),
+                    INK,
+                );
+                cx += *col_w;
+            }
+        }
+    }
+
+    let body_bottom = rect.bottom();
+    let mut vx = rect.left();
+    for (index, (_, col_w)) in PEOPLE_COLS.iter().enumerate() {
+        if index > 0 {
+            painter.line_segment(
+                [Pos2::new(vx, body_top), Pos2::new(vx, body_bottom)],
+                Stroke::new(1.0_f32, vline),
+            );
+        }
+        vx += *col_w;
+    }
+    painter.line_segment(
+        [
+            Pos2::new(rect.left(), body_top),
+            Pos2::new(rect.left(), body_bottom),
+        ],
+        Stroke::new(1.0_f32, grid),
+    );
+    painter.line_segment(
+        [
+            Pos2::new(rect.right(), body_top),
+            Pos2::new(rect.right(), body_bottom),
+        ],
+        Stroke::new(1.0_f32, grid),
     );
 }
 
@@ -13113,5 +13415,65 @@ mod full_entry_tests {
             parse_ticket_entry("1|2", TicketKind::TwoDigit),
             Err("请输入 2 位号码与节数，例如 12*3".to_owned())
         );
+    }
+}
+
+#[cfg(test)]
+mod people_sales_tests {
+    use super::*;
+
+    fn demo_order(id: &str, date: &str, seller: &str, total: f64, quantity: u32) -> Order {
+        Order {
+            id: id.to_owned(),
+            date: date.to_owned(),
+            seller: seller.to_owned(),
+            customer: "现场客户".to_owned(),
+            tickets: vec![Ticket {
+                kind: TicketKind::TwoDigit,
+                number: "13".to_owned(),
+                quantity,
+            }],
+            total,
+            commission: total * 0.05,
+            redeemed: false,
+        }
+    }
+
+    #[test]
+    fn short_order_time_drops_the_year() {
+        assert_eq!(short_order_time("2026-12-17 03:28"), "12-17 03:28");
+        assert_eq!(short_order_time("bad"), "bad");
+    }
+
+    #[test]
+    fn people_rows_filter_by_date_and_seller_newest_first() {
+        let rules = Rules::default();
+        let orders = vec![
+            demo_order("127-0901", "2026-12-16 01:20", "Yesica", 2.5, 10),
+            demo_order("127-0902", "2026-12-16 03:28", "Yesica", 3.75, 15),
+            demo_order("127-0903", "2026-12-16 02:00", "红姐", 9.0, 36),
+            demo_order("127-0904", "2026-12-15 23:00", "Yesica", 1.0, 4),
+        ];
+        let rows = people_rows_for(&rules, &orders, "2026-12-16", "Yesica");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].time, "12-16 03:28");
+        assert_eq!(rows[1].time, "12-16 01:20");
+        assert_eq!(rows[0].total, "3.75");
+        assert_eq!(rows[0].redeemed, "未中奖");
+        assert!(rows[0].remark.is_empty());
+        assert!(rows[0].order_no.starts_with('g'));
+        assert_eq!(rows[0].order_no.len(), 13);
+        // 没有选日期或销售员时不出行。
+        assert!(people_rows_for(&rules, &orders, "", "Yesica").is_empty());
+        assert!(people_rows_for(&rules, &orders, "2026-12-16", "").is_empty());
+    }
+
+    #[test]
+    fn people_rows_show_zero_winnings_as_plain_zero() {
+        let rules = Rules::default();
+        // 默认开奖号是 1024 / 8308 / 2451，13 不会中奖。
+        let orders = vec![demo_order("127-0905", "2026-12-16 01:20", "Yesica", 2.5, 10)];
+        let rows = people_rows_for(&rules, &orders, "2026-12-16", "Yesica");
+        assert_eq!(rows[0].winnings, "0");
     }
 }
