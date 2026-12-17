@@ -4,8 +4,10 @@
  * 设计原则：本地 SQLite 是权威数据源，云端只做汇聚与分发。
  * 同步模型：按行 last-write-wins（updated_at 毫秒时间戳），软删除（deleted=1）。
  *
- * 认证：所有 /v1/* 需要 `Authorization: Bearer <SYNC_TOKEN>`。
+ * 认证：除 `/v1/auth/login` 外，所有 `/v1/*` 需要 `Authorization: Bearer <SYNC_TOKEN>`。
  *       SYNC_TOKEN 用 `wrangler secret put SYNC_TOKEN` 设置，不落在代码里。
+ *       登录本身直接查 D1 校验账号密码，不需要令牌；校验通过时把令牌随
+ *       响应下发给 App，新设备不用再手工放 sync.json。
  *
  * 接口：
  *   GET  /                      概览页（各表行数）
@@ -36,7 +38,7 @@ const TABLES: Record<string, TableMeta> = {
   licenses: { pk: ['account'], cols: ['account', 'license_start', 'license_end', 'active'] },
   orders: {
     pk: ['id'],
-    cols: ['id', 'date', 'seller', 'customer', 'total', 'commission', 'redeemed'],
+    cols: ['id', 'date', 'seller', 'customer', 'total', 'commission', 'redeemed', 'voided'],
   },
   tickets: { pk: ['order_id', 'kind', 'number'], cols: ['order_id', 'kind', 'number', 'quantity'] },
   sellers: { pk: ['name'], cols: ['name', 'store', 'commission_rate', 'active'] },
@@ -98,8 +100,16 @@ function upsertSql(table: string, meta: TableMeta): string {
 
 function normalizeRow(table: string, meta: TableMeta, raw: any, deviceId: string, now: number) {
   const row: any = {};
+  // voided 是后加的软删除列：旧客户端在途的行可能还没带它，缺省当 0（正常单）。
+  const OPTIONAL_COLS: Record<string, number> = { voided: 0 };
   for (const col of meta.cols) {
-    if (raw[col] === undefined) throw new Error(`${table}.${col} 缺失`);
+    if (raw[col] === undefined) {
+      if (col in OPTIONAL_COLS) {
+        row[col] = OPTIONAL_COLS[col];
+        continue;
+      }
+      throw new Error(`${table}.${col} 缺失`);
+    }
     row[col] = raw[col];
   }
   const updatedAt = Number(raw.updated_at ?? now);
@@ -177,6 +187,9 @@ async function authLogin(req: Request, env: Env): Promise<Response> {
         }
       : null,
     server_time: Date.now(),
+    // 登录是唯一不需要 Bearer 的接口；校验通过后才把同步令牌交给 App。
+    // 这样新装设备不用预先放 sync.json，登录成功即自动具备同步能力。
+    sync_token: env.SYNC_TOKEN ?? '',
   });
 }
 
@@ -382,11 +395,13 @@ export default {
     if (!url.pathname.startsWith('/v1/')) {
       return json({ ok: false, error: 'not found' }, 404);
     }
-    if (!authorized(req, env)) {
-      return json({ ok: false, error: '未授权：缺少或错误的 Bearer token' }, 401);
-    }
+    // 登录接口必须放在全局令牌校验之前：新设备还没有令牌，但账号密码
+    // 可以直接由 D1 裁决；校验通过后响应里会带回同步令牌。
     if (req.method === 'POST' && url.pathname === '/v1/auth/login') {
       return authLogin(req, env);
+    }
+    if (!authorized(req, env)) {
+      return json({ ok: false, error: '未授权：缺少或错误的 Bearer token' }, 401);
     }
     if (req.method === 'POST' && url.pathname === '/v1/push') {
       return push(req, env);

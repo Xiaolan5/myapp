@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS orders (
     total      REAL NOT NULL,
     commission REAL NOT NULL,
     redeemed   INTEGER NOT NULL,
+    voided     INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL,
     deleted    INTEGER NOT NULL DEFAULT 0,
     device_id  TEXT NOT NULL DEFAULT ''

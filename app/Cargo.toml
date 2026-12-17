@@ -1,6 +1,6 @@
 [package]
 name = "sanbiao-lite"
-version = "0.9.3"
+version = "0.9.8"
 edition = "2021"
 
 [lib]

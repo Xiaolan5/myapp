@@ -363,6 +363,35 @@ function updateDaysPreview() {
   if (start && end && end < start) note.textContent = '到期早于起始';
 }
 
+/** 等待本次保存触发的自动推送完成（最多约 6 秒），返回同步结果给提示用。 */
+async function waitCloudSync(timeoutMs = 6000) {
+  if (!syncState || !syncState.configured || !syncState.enabled) return { state: 'off' };
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const data = await api('/api/sync');
+      syncState = data.sync;
+      updateSyncBadge();
+      if (data.sync.pending === 0) {
+        return data.sync.last_error
+          ? { state: 'error', error: data.sync.last_error }
+          : { state: 'ok' };
+      }
+    } catch {
+      /* 网络抖动，继续等 */
+    }
+    await new Promise((resolve) => setTimeout(resolve, 400));
+  }
+  return { state: 'pending', error: syncState?.last_error || '' };
+}
+
+function syncSuffix(res) {
+  if (res.state === 'ok') return ' · 已同步到云端';
+  if (res.state === 'pending') return ' · 云端同步中，稍后自动重试';
+  if (res.state === 'error') return ` · 云端同步失败：${res.error}`;
+  return '';
+}
+
 form.addEventListener('submit', async (event) => {
   event.preventDefault();
   const role = $('#role-pick button.on')?.dataset.role || 'employee';
@@ -384,16 +413,18 @@ form.addEventListener('submit', async (event) => {
   const btn = $('#member-save');
   btn.disabled = true;
   try {
+    let action = '已保存修改';
     if (state.editing) {
       await api(`/api/members/${state.editing.id}`, { method: 'PUT', body: JSON.stringify(payload) });
-      toast('已保存修改');
     } else {
       await api('/api/members', { method: 'POST', body: JSON.stringify(payload) });
-      toast(`已创建${role === 'admin' ? '管理员' : '员工'}账号 ${payload.account}`);
+      action = `已创建${role === 'admin' ? '管理员' : '员工'}账号 ${payload.account}`;
     }
     memberModal.hidden = true;
     await loadMembers();
     refreshSyncBadge();
+    const synced = await waitCloudSync();
+    toast(action + syncSuffix(synced), synced.state === 'error');
   } catch (err) {
     const box = $('#member-error');
     box.hidden = false;
@@ -421,9 +452,10 @@ $('#confirm-ok').addEventListener('click', async () => {
     await api(`/api/members/${member.id}`, { method: 'DELETE' });
     $('#confirm-modal').hidden = true;
     state.pendingDelete = null;
-    toast(`已删除 ${member.name}`);
     await loadMembers();
     refreshSyncBadge();
+    const synced = await waitCloudSync();
+    toast(`已删除 ${member.name}` + syncSuffix(synced), synced.state === 'error');
   } catch (err) {
     toast(err.message, true);
   }

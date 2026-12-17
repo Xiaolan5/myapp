@@ -12,7 +12,10 @@ use eframe::egui::{
 };
 use rusqlite::{params, Connection};
 
+mod i18n;
 mod sync;
+
+use i18n::{td, t, Language};
 
 // Palette lifted from the reference screenshots: a warm near-white page, pure
 // white chrome, flat grey tables with a wide sand-yellow band as the section
@@ -668,7 +671,7 @@ fn run_app(android_app: Option<PlatformApp>) -> eframe::Result<()> {
     let screenshot_path = screenshot_argument();
     let initial_page = page_argument();
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("三标捞多D · 简洁版")
+        .with_title(t("三标捞多D · 简洁版"))
         .with_inner_size([430.0, 860.0])
         .with_min_inner_size([360.0, 640.0])
         .with_resizable(true);
@@ -866,19 +869,19 @@ enum Page {
 impl Page {
     fn title(self) -> &'static str {
         match self {
-            Self::Summary => "汇总",
-            Self::NewOrder => "落单",
-            Self::FullEntry => "输入全单",
-            Self::Orders => "落单记录",
-            Self::Redeem => "兑奖",
-            Self::Winners => "中奖信息录入››",
-            Self::People => "个人销售",
-            Self::Bluetooth => "蓝牙打印",
-            Self::Settings => "规则设置",
+            Self::Summary => t("汇总"),
+            Self::NewOrder => t("落单"),
+            Self::FullEntry => t("输入全单"),
+            Self::Orders => t("落单记录"),
+            Self::Redeem => t("兑奖"),
+            Self::Winners => t("中奖信息录入››"),
+            Self::People => t("个人销售"),
+            Self::Bluetooth => t("蓝牙打印"),
+            Self::Settings => t("规则设置"),
             // The reference screen calls this page "余额" in the top bar.
-            Self::MonthlySummary => "余额",
+            Self::MonthlySummary => t("余额"),
             // The 用户管理 screenshot includes the ">>" chevrons in the title.
-            Self::UserManagement => "用户管理››",
+            Self::UserManagement => t("用户管理››"),
         }
     }
 
@@ -886,27 +889,27 @@ impl Page {
     /// matching the user's request, while the top bar mirrors the screenshot.
     fn menu_label(self) -> &'static str {
         match self {
-            Self::MonthlySummary => "月度总结",
-            Self::UserManagement => "用户管理",
+            Self::MonthlySummary => t("月度总结"),
+            Self::UserManagement => t("用户管理"),
             // 顶部标题保留参考图的 ›› 装饰；导航抽屉里只留干净的文字。
-            Self::Winners => "中奖信息录入",
+            Self::Winners => t("中奖信息录入"),
             _ => self.title(),
         }
     }
 
     fn subtitle(self) -> &'static str {
         match self {
-            Self::Summary => "按日期查看每日经营数据",
-            Self::NewOrder => "录入号码并快速完成一张订单",
-            Self::FullEntry => "按号码表一次录入整单，数量金额一目了然",
-            Self::Orders => "搜索、核对与管理已保存的订单",
-            Self::Redeem => "处理中奖订单的兑奖状态",
-            Self::Winners => "录入开奖号码并查看当前中奖结果",
-            Self::People => "按日期与销售员查看每笔落单明细",
-            Self::Bluetooth => "连接蓝牙打印设备后即可打印小票",
-            Self::Settings => "集中调整价格、限量、赔率与佣金",
-            Self::MonthlySummary => "按月查看销售额、支出与余额",
-            Self::UserManagement => "维护用户账号、佣金与位数限制",
+            Self::Summary => t("按日期查看每日经营数据"),
+            Self::NewOrder => t("录入号码并快速完成一张订单"),
+            Self::FullEntry => t("按号码表一次录入整单，数量金额一目了然"),
+            Self::Orders => t("搜索、核对与管理已保存的订单"),
+            Self::Redeem => t("处理中奖订单的兑奖状态"),
+            Self::Winners => t("录入开奖号码并查看当前中奖结果"),
+            Self::People => t("按日期与销售员查看每笔落单明细"),
+            Self::Bluetooth => t("连接蓝牙打印设备后即可打印小票"),
+            Self::Settings => t("集中调整价格、限量、赔率与佣金"),
+            Self::MonthlySummary => t("按月查看销售额、支出与余额"),
+            Self::UserManagement => t("维护用户账号、佣金与位数限制"),
         }
     }
 
@@ -963,8 +966,8 @@ impl TicketKind {
 
     fn label(self) -> &'static str {
         match self {
-            Self::TwoDigit => "2 位数",
-            Self::FourDigit => "4 位数",
+            Self::TwoDigit => t("2 位数"),
+            Self::FourDigit => t("4 位数"),
         }
     }
 }
@@ -986,6 +989,9 @@ struct Order {
     total: f64,
     commission: f64,
     redeemed: bool,
+    /// 软删除（作废）标记：删掉的单仍留在列表里显示「已删除」，但不计入
+    /// 销售额 / 佣金 / 中奖 / 汇总统计。与同步层的硬删除墓碑 `deleted` 不同。
+    voided: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -1114,7 +1120,7 @@ impl DrawRecord {
     }
 
     fn period_label(&self) -> String {
-        format!("第{}期", self.id)
+        crate::tf!("第{}期", self.id)
     }
 }
 
@@ -1151,8 +1157,8 @@ impl AccountRole {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Admin => "管理员",
-            Self::Employee => "员工",
+            Self::Admin => t("管理员"),
+            Self::Employee => t("员工"),
         }
     }
 
@@ -1422,6 +1428,11 @@ struct App {
     account_baseline: Option<AccountSnapshot>,
     /// 上次看到的同步 revision；拉取改写过本地库就重载状态。
     sync_revision: i64,
+    /// 界面语言（汉语 / 英语 / 西班牙语）。用 sync_ 前缀持久化，
+    /// 避免被 persist() 的 `DELETE ... NOT LIKE 'sync%'` 清掉。
+    language: Language,
+    /// 语言切换弹窗是否打开（导航栏「语言」入口触发）。
+    language_dialog: bool,
 }
 
 /// Touch inertia bookkeeping for the scrollable content.
@@ -1553,7 +1564,7 @@ fn monthly_select(
     painter.text(
         Pos2::new(rect.left() + 18.0 * scale, rect.center().y),
         Align2::LEFT_CENTER,
-        value.as_str(),
+        td(value).as_str(),
         FontId::proportional(15.0 * scale),
         INK,
     );
@@ -1582,7 +1593,7 @@ fn monthly_select(
             egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
                 for option in options {
                     if ui
-                        .selectable_label(value == option, RichText::new(option).size(13.0))
+                        .selectable_label(value == option, RichText::new(td(option)).size(13.0))
                         .clicked()
                     {
                         *value = option.clone();
@@ -1825,6 +1836,11 @@ impl App {
             if cfg!(target_os = "android") { "android" } else { "desktop" },
         );
         let sync_revision = sync_handle.status().revision;
+        let language = db
+            .as_ref()
+            .and_then(|connection| setting_value(connection, "sync_language"))
+            .map(|code| Language::from_code(&code))
+            .unwrap_or_default();
         // 账号表不走 persist 的全量重写，差量基线就是刚加载出来的这份。
         let account_baseline = Some(AccountSnapshot {
             accounts: accounts.clone(),
@@ -1909,7 +1925,11 @@ impl App {
             sync_last_error: String::new(),
             account_baseline,
             sync_revision,
+            language,
+            language_dialog: false,
         };
+        // 把启动读到的语言写入线程局部，首帧绘制前所有 t() 调用就已是正确语言。
+        i18n::set_current(language);
         // 启动时先预热一条到云端的 TLS 连接：用户填账号密码的几秒里
         // 握手已在后台完成，点登录时走同一个 Agent 的连接池直接复用。
         // /v1/health 无需令牌；即使失败也不影响正常登录（大不了重新握手）。
@@ -1976,19 +1996,29 @@ impl App {
                 Some(linked) => sellers = linked,
                 None => load_sellers(connection, &mut sellers),
             }
-            load_stores(connection, &mut stores);
+            // 店铺跟后台会员的门店字段走同一条链路：后台把员工的 store 同步到
+            // `accounts.store`，这里取不重复门店当店铺列表；只有本机还没拿到
+            // 任何账号（新装未同步）时才退回旧的本地 stores 表。
+            match load_linked_stores(connection) {
+                Some(linked) => stores = linked,
+                None => load_stores(connection, &mut stores),
+            }
             load_draws(connection, &mut draws);
         }
 
         (db, rules, sellers, stores, orders, draws)
     }
 
+    /// 计入经营统计的订单：作废单（voided）留在列表里留痕，但不算钱。
+    fn counted_orders(&self) -> impl Iterator<Item = &Order> {
+        self.orders.iter().filter(|order| !order.voided)
+    }
     fn total_sales(&self) -> f64 {
-        self.orders.iter().map(|order| order.total).sum()
+        self.counted_orders().map(|order| order.total).sum()
     }
 
     fn total_commission(&self) -> f64 {
-        self.orders.iter().map(|order| order.commission).sum()
+        self.counted_orders().map(|order| order.commission).sum()
     }
 
     fn order_winnings(&self, order: &Order) -> f64 {
@@ -2033,16 +2063,14 @@ impl App {
     }
 
     fn total_unredeemed(&self) -> f64 {
-        self.orders
-            .iter()
+        self.counted_orders()
             .filter(|order| !order.redeemed)
             .map(|order| self.order_winnings(order))
             .sum()
     }
 
     fn total_redeemed(&self) -> f64 {
-        self.orders
-            .iter()
+        self.counted_orders()
             .filter(|order| order.redeemed)
             .map(|order| self.order_winnings(order))
             .sum()
@@ -2185,9 +2213,9 @@ impl App {
                 NAV,
             );
             ui.add_space(11.0);
-            ui.label(RichText::new("三标捞多D").size(22.0).strong().color(INK));
+            ui.label(RichText::new(t("三标捞多D")).size(22.0).strong().color(INK));
             ui.add_space(1.0);
-            ui.label(RichText::new("简洁经营台").size(11.5).color(MUTED));
+            ui.label(RichText::new(t("简洁经营台")).size(11.5).color(MUTED));
             ui.add_space(22.0);
 
             let card_width = ui.available_width().min(348.0);
@@ -2199,18 +2227,18 @@ impl App {
                 .show(ui, |ui| {
                     ui.set_width((card_width - 40.0).max(240.0));
                     ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                        ui.label(RichText::new("登录").size(17.0).strong().color(INK));
+                        ui.label(RichText::new(t("登录")).size(17.0).strong().color(INK));
                         ui.add_space(2.0);
-                        ui.label(RichText::new("用门店账号进入经营台").size(11.0).color(MUTED));
+                        ui.label(RichText::new(t("用门店账号进入经营台")).size(11.0).color(MUTED));
                         ui.add_space(18.0);
 
-                        auth_field_label(ui, "用户名");
+                        auth_field_label(ui, t("用户名"));
                         ui.add_space(6.0);
                         let user_field = soft_text_field(
                             ui,
                             user_id,
                             &mut self.auth_username,
-                            "请输入用户名",
+                            t("请输入用户名"),
                             false,
                             46.0,
                         );
@@ -2219,13 +2247,13 @@ impl App {
                         }
                         ui.add_space(14.0);
 
-                        auth_field_label(ui, "密码");
+                        auth_field_label(ui, t("密码"));
                         ui.add_space(6.0);
                         let pass_field = soft_text_field(
                             ui,
                             pass_id,
                             &mut self.auth_password,
-                            "请输入密码",
+                            t("请输入密码"),
                             true,
                             46.0,
                         );
@@ -2254,9 +2282,9 @@ impl App {
                             && !self.auth_password.is_empty()
                             && !self.auth_pending;
                         let label = if self.auth_pending {
-                            "登录中"
+                            t("登录中")
                         } else {
-                            "登录"
+                            t("登录")
                         };
                         let button = egui::Button::new(
                             RichText::new(label).size(14.0).strong().color(Color32::WHITE),
@@ -2311,7 +2339,7 @@ impl App {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.login_rx = None;
                 self.auth_pending = false;
-                self.auth_error = Some("校验线程异常退出，请重试".to_owned());
+                self.auth_error = Some(t("校验线程异常退出，请重试").to_owned());
                 return;
             }
         };
@@ -2325,6 +2353,7 @@ impl App {
                 position,
                 license,
                 server_time,
+                sync_token,
             } => {
                 let role = AccountRole::from_str(&role);
                 // 登录成功即按服务器时间校准本机时钟：锁单截止时刻与落单页
@@ -2353,6 +2382,16 @@ impl App {
                 self.current_store = store;
                 self.auth_error = None;
                 self.clear_auth_fields();
+                // 服务器下发的同步令牌落库并立刻启用同步：新装设备不再需要
+                // 手工推送 sync.json，登录成功即具备云同步能力。
+                if !sync_token.trim().is_empty() {
+                    if let Some(db) = self.db.as_ref() {
+                        sync::remember_login_token(db, &sync_token);
+                    }
+                    self.sync_token = sync_token;
+                    self.sync_enabled = true;
+                    self.sync.wake();
+                }
                 // 服务器回带 position：同步本地展示用的 accounts 画像，
                 // 让侧栏角色、销售员归属等和后台保持一致。
                 self.adopt_remote_account(
@@ -2423,7 +2462,7 @@ impl App {
         let mut open = true;
         let mut confirmed = false;
         let mut cancelled = false;
-        dialog_window("退出登录")
+        dialog_window(t("退出登录"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -2431,14 +2470,14 @@ impl App {
             .show(ctx, |ui| {
                 ui.set_width(290.0);
                 ui.label(
-                    RichText::new("确定要退出登录吗？")
+                    RichText::new(t("确定要退出登录吗？"))
                         .size(14.5)
                         .strong()
                         .color(INK),
                 );
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new("退出后需要重新输入账号和密码。")
+                    RichText::new(t("退出后需要重新输入账号和密码。"))
                         .size(11.5)
                         .color(MUTED),
                 );
@@ -2448,7 +2487,7 @@ impl App {
                     if ui
                         .add_sized(
                             [button_width, 34.0],
-                            egui::Button::new(RichText::new("取消").size(12.5).color(INK))
+                            egui::Button::new(RichText::new(t("取消")).size(12.5).color(INK))
                                 .fill(Color32::from_rgb(242, 242, 237))
                                 .corner_radius(7.0),
                         )
@@ -2460,7 +2499,7 @@ impl App {
                         .add_sized(
                             [button_width, 34.0],
                             egui::Button::new(
-                                RichText::new("确认退出")
+                                RichText::new(t("确认退出"))
                                     .size(12.5)
                                     .strong()
                                     .color(Color32::WHITE),
@@ -2482,6 +2521,63 @@ impl App {
         }
     }
 
+    /// 导航栏「语言」入口：三语单选弹窗。选中后立即切换、写回设置并关闭。
+    fn language_window(&mut self, ctx: &egui::Context) {
+        if !self.language_dialog {
+            return;
+        }
+        let mut open = true;
+        let mut picked: Option<Language> = None;
+        dialog_window(t("选择界面语言"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(300.0);
+                ui.label(
+                    RichText::new(t("选择界面语言"))
+                        .size(15.0)
+                        .strong()
+                        .color(INK),
+                );
+                ui.add_space(4.0);
+                ui.label(RichText::new(t("切换语言后界面立即更新。")).size(11.0).color(MUTED));
+                ui.add_space(12.0);
+                for lang in [Language::Chinese, Language::English, Language::Spanish] {
+                    let label = if lang == self.language {
+                        format!("✓  {}", lang.native_name())
+                    } else {
+                        lang.native_name().to_owned()
+                    };
+                    let selected = lang == self.language;
+                    let button = egui::Button::new(
+                        RichText::new(label)
+                            .size(13.0)
+                            .strong()
+                            .color(if selected { Color32::WHITE } else { INK }),
+                    )
+                    .fill(if selected { TEAL } else { Color32::from_rgb(242, 242, 237) })
+                    .corner_radius(8.0);
+                    if ui.add_sized([ui.available_width(), 40.0], button).clicked() {
+                        picked = Some(lang);
+                    }
+                    ui.add_space(6.0);
+                }
+            });
+
+        if let Some(lang) = picked {
+            self.language = lang;
+            i18n::set_current(lang);
+            if let Some(connection) = self.db.as_ref() {
+                save_setting(connection, "sync_language", lang.code());
+            }
+            self.language_dialog = false;
+        } else if !open {
+            self.language_dialog = false;
+        }
+    }
+
     /// 未连接打印设备时点「打印」的引导弹窗：去蓝牙页连接，或取消。
     fn print_connect_window(&mut self, ctx: &egui::Context) {
         if !self.print_connect_confirm {
@@ -2490,7 +2586,7 @@ impl App {
         let mut open = true;
         let mut go_bluetooth = false;
         let mut cancelled = false;
-        dialog_window("未连接打印设备")
+        dialog_window(t("未连接打印设备"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -2498,14 +2594,14 @@ impl App {
             .show(ctx, |ui| {
                 ui.set_width(290.0);
                 ui.label(
-                    RichText::new("尚未连接打印设备")
+                    RichText::new(t("尚未连接打印设备"))
                         .size(14.5)
                         .strong()
                         .color(INK),
                 );
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new("请先连接蓝牙打印设备，再打印查看的订单小票。")
+                    RichText::new(t("请先连接蓝牙打印设备，再打印查看的订单小票。"))
                         .size(11.5)
                         .color(MUTED),
                 );
@@ -2515,7 +2611,7 @@ impl App {
                     if ui
                         .add_sized(
                             [button_width, 34.0],
-                            egui::Button::new(RichText::new("取消").size(12.5).color(INK))
+                            egui::Button::new(RichText::new(t("取消")).size(12.5).color(INK))
                                 .fill(Color32::from_rgb(242, 242, 237))
                                 .corner_radius(7.0),
                         )
@@ -2527,7 +2623,7 @@ impl App {
                         .add_sized(
                             [button_width, 34.0],
                             egui::Button::new(
-                                RichText::new("去连接").size(12.5).strong().color(Color32::WHITE),
+                                RichText::new(t("去连接")).size(12.5).strong().color(Color32::WHITE),
                             )
                             .fill(BLUE)
                             .corner_radius(7.0),
@@ -2557,8 +2653,8 @@ impl App {
         let mut confirmed = false;
         let mut cancelled = false;
         let title = match action {
-            LockAction::Unlock => "解除锁单",
-            _ => "锁单确认",
+            LockAction::Unlock => t("解除锁单"),
+            _ => t("锁单确认"),
         };
         dialog_window(title)
             .open(&mut open)
@@ -2586,7 +2682,7 @@ impl App {
                         .add_sized(
                             [button_width, 36.0],
                             egui::Button::new(
-                                RichText::new("取消").size(12.5).color(INK),
+                                RichText::new(t("取消")).size(12.5).color(INK),
                             )
                             .fill(Color32::from_rgb(242, 242, 237))
                             .corner_radius(7.0),
@@ -2600,7 +2696,7 @@ impl App {
                         .add_sized(
                             [button_width, 36.0],
                             egui::Button::new(
-                                RichText::new("确认").size(12.5).strong().color(Color32::WHITE),
+                                RichText::new(t("确认")).size(12.5).strong().color(Color32::WHITE),
                             )
                             .fill(if danger { CORAL } else { TEAL })
                             .corner_radius(7.0),
@@ -2814,6 +2910,25 @@ impl App {
             y += item_h;
         }
 
+        // 「语言」入口：紧接页面列表下方，点击打开三语切换弹窗。
+        let lang_row = Rect::from_min_size(Pos2::new(whole.left(), y + 4.0), Vec2::new(width, item_h));
+        let lang_resp = ui.interact(lang_row, ui.id().with("language_entry"), Sense::click());
+        if lang_resp.hovered() {
+            painter.rect_filled(lang_row, 0.0, Color32::from_rgb(247, 246, 244));
+        }
+        painter.text(
+            Pos2::new(lang_row.left() + pad, lang_row.center().y),
+            Align2::LEFT_CENTER,
+            format!("{}   {}", t("语言"), self.language.native_name()),
+            FontId::proportional(15.0),
+            NAV_TEXT,
+        );
+        if lang_resp.clicked() {
+            self.drawer_open = false;
+            self.language_dialog = true;
+        }
+        y += item_h + 8.0;
+
         let logout = Rect::from_min_size(
             Pos2::new(whole.left(), whole.bottom() - 50.0),
             Vec2::new(width, 44.0),
@@ -2822,7 +2937,7 @@ impl App {
         painter.text(
             Pos2::new(logout.left() + pad, logout.center().y),
             Align2::LEFT_CENTER,
-            "退出登录",
+            t("退出登录"),
             FontId::proportional(15.0),
             RED_FIG,
         );
@@ -2839,7 +2954,7 @@ impl App {
     /// 「admin（admin）」这种重复。
     fn nav_name(&self) -> String {
         let Some(account) = self.current_user.as_deref() else {
-            return "未登录".to_owned();
+            return t("未登录").to_owned();
         };
         Self::nav_display_name(account, &self.current_seller_name())
     }
@@ -2858,7 +2973,7 @@ impl App {
     /// 姓名；管理员没有员工档案，退回登录账号。
     fn current_seller_name(&self) -> String {
         let Some(account) = self.current_user.as_deref() else {
-            return "现场".to_owned();
+            return t("现场").to_owned();
         };
         self.users
             .iter()
@@ -2896,14 +3011,14 @@ impl App {
             .as_ref()
             .and_then(|db| load_license(db, user).or_else(|| load_manage_license(db, user)));
         let Some(row) = row else {
-            return "有效期未设置".to_owned();
+            return t("有效期未设置").to_owned();
         };
         let start = format_license_date(&row.license_start);
         let end = format_license_date(&row.license_end);
         match (start, end) {
-            (Some(start), Some(end)) if full_range => format!("有效期 {} → {}", start, end),
-            (_, Some(end)) => format!("有效期至 {}", end),
-            _ => "有效期未设置".to_owned(),
+            (Some(start), Some(end)) if full_range => crate::tf!("有效期 {} → {}", start, end),
+            (_, Some(end)) => crate::tf!("有效期至 {}", end),
+            _ => t("有效期未设置").to_owned(),
         }
     }
 
@@ -2941,7 +3056,7 @@ impl App {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         // 退出登录做成淡红胶囊，取代突兀的红字。
                         let logout = egui::Button::new(
-                            RichText::new("退出登录").size(12.0).color(CORAL),
+                            RichText::new(t("退出登录")).size(12.0).color(CORAL),
                         )
                         .fill(CORAL_SOFT)
                         .stroke(Stroke::new(0.0, CORAL_SOFT))
@@ -3021,9 +3136,9 @@ impl App {
                 draw_table(
                     ui,
                     &[TRow::wide(vec![
-                        TCell::label("日期"),
+                        TCell::label(t("日期")),
                         TCell::figure(self.summary_date.clone()),
-                        TCell::label("期数"),
+                        TCell::label(t("期数")),
                         TCell::figure(period_number(&self.rules.event_name)),
                     ])],
                 );
@@ -3031,18 +3146,18 @@ impl App {
 
                 // ── 两位数 ────────────────────────────────────────────────
                 let mut rows = Vec::new();
-                rows.push(TRow::band("两位数中奖情况", 4.0));
-                rows.push(TRow::head(&["落单节数", "落单金额", "佣金", "兑奖前收入"]));
+                rows.push(TRow::band(t("两位数中奖情况"), 4.0));
+                rows.push(TRow::head(&[t("落单节数"), t("落单金额"), t("佣金"), t("兑奖前收入")]));
                 rows.push(TRow::body(vec![
                     TCell::plain(two_qty),
                     TCell::figure(plain(two_sales)),
                     TCell::figure(plain(two_commission)),
                     TCell::figure(plain(two_sales - two_commission)),
                 ]));
-                rows.push(TRow::band("中奖情况", 4.0));
-                rows.push(TRow::head(&["等级", "号码", "节数", "金额"]));
+                rows.push(TRow::band(t("中奖情况"), 4.0));
+                rows.push(TRow::head(&[t("等级"), t("号码"), t("节数"), t("金额")]));
                 let mut two_prize_total = 0.0_f64;
-                for (place, label) in ["一标", "二标", "三标"].iter().enumerate() {
+                for (place, label) in [t("一标"), t("二标"), t("三标")].iter().enumerate() {
                     let drawn = match place {
                         0 => &self.rules.drawn_first,
                         1 => &self.rules.drawn_second,
@@ -3082,10 +3197,10 @@ impl App {
                         TCell::figure(num(amount)),
                     ]));
                 }
-                rows.push(TRow::half("中奖金额合计", num(two_prize_total), None));
+                rows.push(TRow::half(t("中奖金额合计"), num(two_prize_total), None));
                 let two_profit = two_sales - two_commission - two_prize_total;
                 rows.push(TRow::half(
-                    "两位数盈亏",
+                    t("两位数盈亏"),
                     plain(two_profit),
                     Some(if two_profit >= 0.0 { CELL_GREEN } else { CELL_SALMON }),
                 ));
@@ -3096,8 +3211,8 @@ impl App {
                 draw_table(
                     ui,
                     &[
-                        TRow::band("四位数中奖情况", 4.0),
-                        TRow::head(&["落单节数", "落单金额", "佣金", "兑奖前收入"]),
+                        TRow::band(t("四位数中奖情况"), 4.0),
+                        TRow::head(&[t("落单节数"), t("落单金额"), t("佣金"), t("兑奖前收入")]),
                         TRow::body(vec![
                             TCell::plain(four_qty),
                             TCell::figure(plain(four_sales)),
@@ -3109,8 +3224,8 @@ impl App {
                 ui.add_space(10.0);
 
                 let mut rows = Vec::new();
-                rows.push(TRow::band("中奖情况", 5.0));
-                rows.push(TRow::head(&["号码", "中4位", "中3位", "中2位", "中1位"]));
+                rows.push(TRow::band(t("中奖情况"), 5.0));
+                rows.push(TRow::head(&[t("号码"), t("中4位"), t("中3位"), t("中2位"), t("中1位")]));
                 let mut four_prize_total = 0.0_f64;
                 for place in 0..3 {
                     let drawn = match place {
@@ -3144,10 +3259,10 @@ impl App {
                     }
                     rows.push(TRow::body(cells));
                 }
-                rows.push(TRow::half("中奖金额合计", num(four_prize_total), None));
+                rows.push(TRow::half(t("中奖金额合计"), num(four_prize_total), None));
                 let four_profit = four_sales - four_commission - four_prize_total;
                 rows.push(TRow::half(
-                    "四位数盈亏",
+                    t("四位数盈亏"),
                     plain(four_profit),
                     Some(if four_profit >= 0.0 { CELL_GREEN } else { CELL_SALMON }),
                 ));
@@ -3158,22 +3273,22 @@ impl App {
                 let tone = if profit >= 0.0 { CELL_GREEN } else { CELL_SALMON };
                 let mut summary_rows = vec![
                     TRow::pair(
-                        TCell::label("本期合计盈亏").tint(CELL_SALMON),
+                        TCell::label(t("本期合计盈亏")).tint(CELL_SALMON),
                         TCell::figure(money(profit)).tint(tone),
                     ),
                     TRow::pair(
-                        TCell::label("已兑奖金额").tint(CELL_SALMON),
+                        TCell::label(t("已兑奖金额")).tint(CELL_SALMON),
                         TCell::figure(money(redeemed)).tint(CELL_SALMON),
                     ),
                     TRow::pair(
-                        TCell::label("未兑奖金额").tint(CELL_SALMON),
+                        TCell::label(t("未兑奖金额")).tint(CELL_SALMON),
                         TCell::figure(money(unredeemed)).tint(CELL_SALMON),
                     ),
                 ];
                 // This link opens the draw-number page; employees must not see
                 // an entry that their role would refuse to navigate to.
                 if self.is_admin() {
-                    summary_rows.push(TRow::wide(vec![TCell::link("点击查看中奖信息").tint(CELL_SALMON)]));
+                    summary_rows.push(TRow::wide(vec![TCell::link(t("点击查看中奖信息")).tint(CELL_SALMON)]));
                 }
                 let rects = draw_table(ui, &summary_rows);
                 if self.is_admin() {
@@ -3192,15 +3307,15 @@ impl App {
                 draw_table(
                     ui,
                     &[
-                        TRow::pair_blue("日期:", self.summary_date.clone()),
-                        TRow::pair_blue("销售员:", self.summary_seller.clone()),
+                        TRow::pair_blue(t("日期:"), self.summary_date.clone()),
+                        TRow::pair_blue(t("销售员:"), self.summary_seller.clone()),
                         TRow::new(
                             vec![
-                                TCell::label("总销量").tint(CARD_BLUE),
-                                TCell::label(format!("佣金 {}%", (rate * 100.0).round() as i64))
+                                TCell::label(t("总销量")).tint(CARD_BLUE),
+                                TCell::label(crate::tf!("佣金 {}%", (rate * 100.0).round() as i64))
                                     .tint(CARD_BLUE),
-                                TCell::label("中奖金额合计").tint(CARD_BLUE),
-                                TCell::label("收入").tint(CARD_BLUE),
+                                TCell::label(t("中奖金额合计")).tint(CARD_BLUE),
+                                TCell::label(t("收入")).tint(CARD_BLUE),
                             ],
                             40.0,
                         ),
@@ -3220,9 +3335,9 @@ impl App {
                 // ── 号码排序 / 打印 ───────────────────────────────────────
                 ui.horizontal(|ui| {
                     let label = if self.summary_sort_by_number {
-                        "按号码排序›"
+                        t("按号码排序›")
                     } else {
-                        "按销量排序›"
+                        t("按销量排序›")
                     };
                     if ui
                         .add(
@@ -3270,7 +3385,7 @@ impl App {
                 }
                 if chips.is_empty() {
                     ui.label(
-                        RichText::new("当日没有落单号码")
+                        RichText::new(t("当日没有落单号码"))
                             .size(12.0)
                             .color(MUTED),
                     );
@@ -3326,15 +3441,15 @@ impl App {
             draw_table(
                 ui,
                 &[
-                    TRow::pair_blue("日期:", self.summary_date.clone()),
-                    TRow::pair_blue("销售员:", name.clone()),
+                    TRow::pair_blue(t("日期:"), self.summary_date.clone()),
+                    TRow::pair_blue(t("销售员:"), name.clone()),
                     TRow::new(
                         vec![
-                            TCell::label("总销量").tint(CARD_BLUE),
-                            TCell::label(format!("佣金 {}%", (rate * 100.0).round() as i64))
+                            TCell::label(t("总销量")).tint(CARD_BLUE),
+                            TCell::label(crate::tf!("佣金 {}%", (rate * 100.0).round() as i64))
                                 .tint(CARD_BLUE),
-                            TCell::label("中奖金额合计").tint(CARD_BLUE),
-                            TCell::label("收入").tint(CARD_BLUE),
+                            TCell::label(t("中奖金额合计")).tint(CARD_BLUE),
+                            TCell::label(t("收入")).tint(CARD_BLUE),
                         ],
                         40.0,
                     ),
@@ -3397,7 +3512,7 @@ impl App {
                 false,
             );
             if round_query_button(ui).clicked() {
-                self.toast = Some("数据已刷新".to_owned());
+                self.toast = Some(t("数据已刷新").to_owned());
             }
         });
         ui.add_space(8.0);
@@ -3440,6 +3555,7 @@ impl App {
     fn summary_orders(&self) -> Vec<&Order> {
         self.orders
             .iter()
+            .filter(|order| !order.voided)
             .filter(|order| order_day(order) == self.summary_date)
             .filter(|order| {
                 self.summary_store == "所有店铺"
@@ -3512,7 +3628,7 @@ impl App {
     fn monthly_totals(&self, year: &str, month: usize, scope: &str) -> MonthlyTotals {
         let prefix = month_prefix(year, month);
         let mut totals = MonthlyTotals::default();
-        for order in &self.orders {
+        for order in self.counted_orders() {
             if !order.date.starts_with(&prefix) || !self.monthly_scope_matches(order, scope) {
                 continue;
             }
@@ -3570,7 +3686,7 @@ impl App {
         painter.text(
             at(250.5, 96.0),
             Align2::CENTER_CENTER,
-            "月度总结",
+            t("月度总结"),
             font(17.0),
             INK,
         );
@@ -3628,19 +3744,19 @@ impl App {
             ENTRY_ORDER_RED,
         );
 
-        line(242.0, "月销售额总结", 15.0, INK, false);
+        line(242.0, t("月销售额总结"), 15.0, INK, false);
         line(242.0, &balboa(stats.sales), 15.0, MONTH_GREEN, true);
-        line(290.0, "总支出", 15.0, INK, false);
+        line(290.0, t("总支出"), 15.0, INK, false);
         line(290.0, &balboa(stats.expense()), 15.0, ENTRY_ORDER_RED, true);
-        line(313.0, "- 客户赢", 12.5, MUTED, false);
+        line(313.0, t("- 客户赢"), 12.5, MUTED, false);
         line(313.0, &balboa(stats.winnings), 13.0, INK, true);
-        line(337.0, "- 销售员佣金", 12.5, MUTED, false);
+        line(337.0, t("- 销售员佣金"), 12.5, MUTED, false);
         line(337.0, &balboa(stats.commission), 13.0, INK, true);
         painter.line_segment(
             [at(193.0, 379.0), at(444.0, 379.0)],
             Stroke::new(1.0_f32 * s, Color32::from_rgb(214, 214, 214)),
         );
-        line(420.0, "余额", 15.0, INK, false);
+        line(420.0, t("余额"), 15.0, INK, false);
         paint_month_bold(
             &painter,
             at(444.0, 420.0),
@@ -3662,7 +3778,7 @@ impl App {
             } else {
                 MUTED
             };
-            painter.text(at(45.0, y), Align2::LEFT_CENTER, *name, font(14.0), INK);
+            painter.text(at(45.0, y), Align2::LEFT_CENTER, t(*name), font(14.0), INK);
             painter.text(
                 at(183.0, y),
                 Align2::RIGHT_CENTER,
@@ -3675,8 +3791,8 @@ impl App {
         // ── yearly P/L block ──────────────────────────────────────────────
         painter.rect_filled(rect_at(213.0, 486.0, 248.0, 348.0), px(16.0), CARD_GREY);
         let title_font = font(16.0);
-        let g1 = ui.fonts(|f| f.layout_no_wrap("总金额".to_owned(), title_font.clone(), INK));
-        let g2 = ui.fonts(|f| f.layout_no_wrap(" 输赢".to_owned(), title_font, MUTED));
+        let g1 = ui.fonts(|f| f.layout_no_wrap(t("总金额").to_owned(), title_font.clone(), INK));
+        let g2 = ui.fonts(|f| f.layout_no_wrap(t(" 输赢").to_owned(), title_font, MUTED));
         let w1 = g1.size().x;
         let h1 = g1.size().y;
         let start_x = x0 + px(337.0) - (w1 + g2.size().x) * 0.5;
@@ -3692,7 +3808,7 @@ impl App {
             INK,
         );
         paint_month_arrow(&painter, at(245.5, 650.5), px(24.5), true, MONTH_GREEN);
-        painter.text(at(293.0, 638.0), Align2::LEFT_CENTER, "月销售额总结", font(14.0), INK);
+        painter.text(at(293.0, 638.0), Align2::LEFT_CENTER, t("月销售额总结"), font(14.0), INK);
         painter.text(
             at(293.0, 663.0),
             Align2::LEFT_CENTER,
@@ -3701,7 +3817,7 @@ impl App {
             MONTH_GREEN,
         );
         paint_month_arrow(&painter, at(245.5, 710.5), px(24.5), false, ENTRY_ORDER_RED);
-        painter.text(at(293.0, 698.0), Align2::LEFT_CENTER, "总支出", font(14.0), INK);
+        painter.text(at(293.0, 698.0), Align2::LEFT_CENTER, t("总支出"), font(14.0), INK);
         painter.text(
             at(293.0, 723.0),
             Align2::LEFT_CENTER,
@@ -3764,7 +3880,7 @@ impl App {
             45.0,
             34.0,
             &[
-                ("2 位数限制: ", 15.0, INK, false),
+                (t("2 位数限制: "), 15.0, INK, false),
                 (two.as_str(), 18.0, INK, true),
                 (" / ", 18.0, INK, true),
                 (cap_two.as_str(), 18.0, INK, true),
@@ -3774,7 +3890,7 @@ impl App {
             45.0,
             66.0,
             &[
-                ("4 位数限制: ", 15.0, INK, false),
+                (t("4 位数限制: "), 15.0, INK, false),
                 (four.as_str(), 18.0, INK, true),
                 (" / ", 18.0, INK, true),
                 (cap_four.as_str(), 18.0, INK, true),
@@ -3821,7 +3937,7 @@ impl App {
         painter.text(
             at(45.0, add_y + 17.0),
             Align2::LEFT_CENTER,
-            "+ 新增账号",
+            t("+ 新增账号"),
             font(14.0),
             USER_BLUE,
         );
@@ -3932,17 +4048,17 @@ impl App {
                     painter.text(at(x, y), Align2::LEFT_CENTER, value, font(size), color);
                 };
 
-                label(20.0, 60.0, "用户名", 13.0, MUTED);
+                label(20.0, 60.0, t("用户名"), 13.0, MUTED);
                 field(ui, rect_at(20.0, 72.0, 360.0, 43.0), "name", &mut edit.name, 19.0, false);
-                label(20.0, 160.0, "账号", 13.0, MUTED);
+                label(20.0, 160.0, t("账号"), 13.0, MUTED);
                 field(ui, rect_at(20.0, 172.0, 360.0, 43.0), "account", &mut edit.account, 19.0, false);
-                label(20.0, 265.0, "密码", 13.0, MUTED);
+                label(20.0, 265.0, t("密码"), 13.0, MUTED);
                 field(ui, rect_at(20.0, 277.0, 360.0, 43.0), "password", &mut edit.password, 19.0, false);
-                label(20.0, 350.0, "佣金", 13.0, MUTED);
+                label(20.0, 350.0, t("佣金"), 13.0, MUTED);
                 field(ui, rect_at(20.0, 362.0, 360.0, 45.0), "commission", &mut edit.commission, 19.0, true);
 
-                label(20.0, 450.0, "2 位数限制", 13.0, MUTED);
-                label(208.0, 450.0, "4 位数限制", 13.0, MUTED);
+                label(20.0, 450.0, t("2 位数限制"), 13.0, MUTED);
+                label(208.0, 450.0, t("4 位数限制"), 13.0, MUTED);
                 field(ui, rect_at(20.0, 461.0, 168.0, 44.0), "limit_two", &mut edit.limit_two, 19.0, true);
                 field(ui, rect_at(208.0, 461.0, 172.0, 44.0), "limit_four", &mut edit.limit_four, 19.0, true);
                 // Extra digit quotas (anything other than 2/4) are listed here;
@@ -3954,7 +4070,7 @@ impl App {
                         u.limits
                             .iter()
                             .filter(|l| l.digits != 2 && l.digits != 4)
-                            .map(|l| format!("{} 位数限制 {}", l.digits, l.limit))
+                            .map(|l| crate::tf!("{} 位数限制 {}", l.digits, l.limit))
                             .collect()
                     })
                     .unwrap_or_default();
@@ -3973,7 +4089,7 @@ impl App {
                 painter.text(
                     update_btn.center(),
                     Align2::CENTER_CENTER,
-                    if edit.is_new { "新增" } else { "更新" },
+                    if edit.is_new { t("新增") } else { t("更新") },
                     font(16.0),
                     Color32::WHITE,
                 );
@@ -3984,8 +4100,8 @@ impl App {
                     updated = true;
                 }
 
-                label(20.0, 650.0, "位数", 17.0, INK);
-                label(208.0, 650.0, "限制", 17.0, INK);
+                label(20.0, 650.0, t("位数"), 17.0, INK);
+                label(208.0, 650.0, t("限制"), 17.0, INK);
                 field(ui, rect_at(20.0, 662.0, 158.0, 24.0), "new_digits", &mut edit.new_digits, 15.0, true);
                 field(ui, rect_at(208.0, 662.0, 72.0, 24.0), "new_limit", &mut edit.new_limit, 15.0, true);
                 let plus_btn = rect_at(298.0, 635.0, 82.0, 42.0);
@@ -4009,10 +4125,10 @@ impl App {
             let account_name = edit.account.trim().to_owned();
             let name = edit.name.trim().to_owned();
             if account_name.is_empty() || name.is_empty() {
-                self.toast = Some("请填写用户名和账号".to_owned());
+                self.toast = Some(t("请填写用户名和账号").to_owned());
             } else if edit.is_new {
                 if self.accounts.iter().any(|a| a.username == account_name) {
-                    self.toast = Some("账号已存在".to_owned());
+                    self.toast = Some(t("账号已存在").to_owned());
                 } else {
                     let default_password = edit.password.is_empty();
                     self.accounts.push(Account {
@@ -4043,9 +4159,9 @@ impl App {
                     self.users.push(user);
                     self.save_account_hierarchy();
                     self.toast = Some(if default_password {
-                        format!("员工账号 {account_name} 已创建（默认密码 123456）")
+                        crate::tf!("员工账号 {account_name} 已创建（默认密码 123456）", account_name)
                     } else {
-                        format!("员工账号 {account_name} 已创建")
+                        crate::tf!("员工账号 {account_name} 已创建", account_name)
                     });
                     close = true;
                 }
@@ -4087,7 +4203,7 @@ impl App {
                     });
                 }
                 self.save_account_hierarchy();
-                self.toast = Some("用户资料已更新".to_owned());
+                self.toast = Some(t("用户资料已更新").to_owned());
                 close = true;
             }
         }
@@ -4112,9 +4228,9 @@ impl App {
                 if !edit.is_new {
                     self.save_account_hierarchy();
                 }
-                self.toast = Some(format!("已设置 {digits} 位数限制 {limit}"));
+                self.toast = Some(crate::tf!("已设置 {digits} 位数限制 {limit}", digits, limit));
             } else {
-                self.toast = Some("请填写位数和限制".to_owned());
+                self.toast = Some(t("请填写位数和限制").to_owned());
             }
         }
         if close {
@@ -4176,7 +4292,7 @@ impl App {
             );
         }
         if let Some(badge) = countdown_badge(&self.rules, now_secs) {
-            let urgent = badge == "已锁单";
+            let urgent = badge == t("已锁单");
             painter.text(
                 Pos2::new(count_rect.right() - 4.0, cy),
                 Align2::RIGHT_CENTER,
@@ -4199,7 +4315,7 @@ impl App {
         let weekday = spanish_weekday();
         let g1 = ui.fonts(|f| f.layout_no_wrap(weekday.to_owned(), title_font.clone(), ENTRY_RED));
         let g2 = ui.fonts(|f| {
-            f.layout_no_wrap(" (Nacional)".to_owned(), title_font.clone(), ENTRY_GREEN)
+            f.layout_no_wrap(t(" (全国)").to_owned(), title_font.clone(), ENTRY_GREEN)
         });
         let g1w = g1.size().x;
         let line1_w = g1w + g2.size().x;
@@ -4307,7 +4423,7 @@ impl App {
             r_note,
             23.0,
             Stroke::new(1.0_f32, Color32::from_rgb(150, 150, 150)),
-            "备注",
+            t("备注"),
             16.0,
             Color32::from_rgb(90, 90, 90),
         );
@@ -4318,7 +4434,7 @@ impl App {
             r_slip,
             23.0,
             Stroke::new(1.6_f32, Color32::BLACK),
-            "电子单",
+            t("电子单"),
             16.0,
             Color32::BLACK,
         );
@@ -4348,9 +4464,9 @@ impl App {
                     ticket.number, ticket.quantity
                 ));
             }
-            text.push_str(&format!("合计 {}", money(self.draft_total())));
+            text.push_str(&crate::tf!("合计 {}", money(self.draft_total())));
             ui.ctx().copy_text(text);
-            self.toast = Some("本单已复制到剪贴板".to_owned());
+            self.toast = Some(t("本单已复制到剪贴板").to_owned());
         }
         if ui
             .interact(r_slip, ui.id().with("slip_btn"), Sense::click())
@@ -4383,7 +4499,7 @@ impl App {
         painter.text(
             Pos2::new(left + 20.0, r_kind.center().y),
             Align2::LEFT_CENTER,
-            format!("{}>", self.entry_kind.label().replace(' ', "")),
+            crate::tf!("{}位数>", self.entry_kind.digits()),
             FontId::proportional(16.0),
             CHIP_BLUE,
         );
@@ -4409,7 +4525,7 @@ impl App {
         painter.text(
             r_order.center(),
             Align2::CENTER_CENTER,
-            "落单",
+            t("落单"),
             FontId::proportional(15.0),
             Color32::WHITE,
         );
@@ -4417,7 +4533,7 @@ impl App {
         painter.text(
             r_delete.center(),
             Align2::CENTER_CENTER,
-            "删除",
+            t("删除"),
             FontId::proportional(15.0),
             Color32::BLACK,
         );
@@ -4429,10 +4545,10 @@ impl App {
                 self.toast = Some(
                     lock_reason
                         .clone()
-                        .unwrap_or_else(|| "尚未开设新期，不能继续落单".to_owned()),
+                        .unwrap_or_else(|| t("尚未开设新期，不能继续落单").to_owned()),
                 );
             } else if self.draft_tickets.is_empty() {
-                self.toast = Some("请先添加号码".to_owned());
+                self.toast = Some(t("请先添加号码").to_owned());
             } else {
                 self.save_order();
             }
@@ -4443,7 +4559,7 @@ impl App {
             && !self.draft_tickets.is_empty()
         {
             self.draft_tickets.clear();
-            self.toast = Some("已清空本单号码".to_owned());
+            self.toast = Some(t("已清空本单号码").to_owned());
         }
 
         let r_confirm = Rect::from_min_size(
@@ -4458,7 +4574,7 @@ impl App {
         painter.text(
             r_confirm.center(),
             Align2::CENTER_CENTER,
-            "确定",
+            t("确定"),
             FontId::proportional(15.0),
             Color32::WHITE,
         );
@@ -4470,7 +4586,7 @@ impl App {
                 self.toast = Some(
                     lock_reason
                         .clone()
-                        .unwrap_or_else(|| "尚未开设新期，不能继续落单".to_owned()),
+                        .unwrap_or_else(|| t("尚未开设新期，不能继续落单").to_owned()),
                 );
             } else if !self.entry_number.trim().is_empty() {
                 self.add_draft_ticket();
@@ -4528,7 +4644,7 @@ impl App {
                 self.toast = Some(
                     lock_reason
                         .clone()
-                        .unwrap_or_else(|| "尚未开设新期，不能继续落单".to_owned()),
+                        .unwrap_or_else(|| t("尚未开设新期，不能继续落单").to_owned()),
                 );
             } else if !self.entry_number.trim().is_empty() {
                 self.add_draft_ticket();
@@ -4541,7 +4657,7 @@ impl App {
         if self.remark_open {
             let mut visible = self.remark_open;
             let mut remark = self.order_remark.clone();
-            dialog_window("备注")
+            dialog_window(t("备注"))
                 .open(&mut visible)
                 .collapsible(false)
                 .resizable(false)
@@ -4556,7 +4672,7 @@ impl App {
                         ui,
                         remark_id,
                         &mut remark,
-                        "输入本单备注",
+                        t("输入本单备注"),
                         false,
                         FieldStyle::new(),
                     );
@@ -4577,7 +4693,7 @@ impl App {
             let mut visible = self.draft_slip_open;
             let tickets = self.draft_tickets.clone();
             let total = self.draft_total();
-            dialog_window("电子单")
+            dialog_window(t("电子单"))
                 .open(&mut visible)
                 .collapsible(false)
                 .resizable(false)
@@ -4591,7 +4707,7 @@ impl App {
                     );
                     ui.separator();
                     if tickets.is_empty() {
-                        ui.label(RichText::new("本单还没有号码").size(12.5).color(MUTED));
+                        ui.label(RichText::new(t("本单还没有号码")).size(12.5).color(MUTED));
                     } else {
                         for ticket in &tickets {
                             ui.horizontal(|ui| {
@@ -4615,7 +4731,7 @@ impl App {
                     }
                     ui.separator();
                     ui.label(
-                        RichText::new(format!("合计 {}", money(total)))
+                        RichText::new(crate::tf!("合计 {}", money(total)))
                             .size(16.0)
                             .color(ENTRY_AMOUNT_RED),
                     );
@@ -4691,11 +4807,11 @@ impl App {
             self.toast = Some(toast);
         };
         if let Some(reason) = ordering_block_reason(&self.rules, now_secs) {
-            reject(format!("{reason}，不能再购买号码"));
+            reject(crate::tf!("{reason}，不能再购买号码", reason));
             return;
         }
         if number_is_locked(&self.rules, TicketKind::TwoDigit, number) {
-            reject(format!("号码 {number} 已锁定，不能购买"));
+            reject(crate::tf!("号码 {number} 已锁定，不能购买", number));
             return;
         }
         let others: u32 = self
@@ -4706,7 +4822,7 @@ impl App {
             .sum();
         let limit = self.rules.limit_two;
         if others.saturating_add(quantity) > limit {
-            reject(format!("超过本店限购数量：{limit}"));
+            reject(crate::tf!("超过本店限购数量：{limit}", limit));
             return;
         }
         self.set_two_digit_quantity(number, quantity);
@@ -4722,11 +4838,11 @@ impl App {
             }
         };
         if let Some(reason) = ordering_block_reason(&self.rules, self.now_seconds()) {
-            self.toast = Some(format!("{reason}，不能再购买号码"));
+            self.toast = Some(crate::tf!("{reason}，不能再购买号码", reason));
             return;
         }
         if number_is_locked(&self.rules, self.entry_kind, &number) {
-            self.toast = Some(format!("号码 {number} 已锁定，不能购买"));
+            self.toast = Some(crate::tf!("号码 {number} 已锁定，不能购买", number));
             return;
         }
         let limit = match self.entry_kind {
@@ -4755,9 +4871,9 @@ impl App {
                     .map(|ticket| ticket.quantity)
                     .sum();
                 if total_by_kind > limit {
-                    self.toast = Some(format!("超过本店限购数量：{limit}"));
+                    self.toast = Some(crate::tf!("超过本店限购数量：{limit}", limit));
                 } else {
-                    self.toast = Some("号码已加入订单".to_owned());
+                    self.toast = Some(t("号码已加入订单").to_owned());
                 }
             }
             TicketKind::FourDigit => {
@@ -4781,9 +4897,9 @@ impl App {
                     .map(|ticket| ticket.quantity)
                     .sum();
                 if total_by_kind > limit {
-                    self.toast = Some(format!("超过本店限购数量：{limit}"));
+                    self.toast = Some(crate::tf!("超过本店限购数量：{limit}", limit));
                 } else {
-                    self.toast = Some("号码已加入订单".to_owned());
+                    self.toast = Some(t("号码已加入订单").to_owned());
                 }
             }
         }
@@ -5103,7 +5219,7 @@ impl App {
         painter.text(
             confirm_rect.center(),
             Align2::CENTER_CENTER,
-            "确定",
+            t("确定"),
             FontId::proportional(15.0),
             Color32::WHITE,
         );
@@ -5115,7 +5231,7 @@ impl App {
                 self.toast = Some(
                     lock_reason
                         .clone()
-                        .unwrap_or_else(|| "尚未开设新期，不能继续落单".to_owned()),
+                        .unwrap_or_else(|| t("尚未开设新期，不能继续落单").to_owned()),
                 );
             } else if !self.entry_number.trim().is_empty() {
                 self.add_full_entry_ticket();
@@ -5140,7 +5256,7 @@ impl App {
                 self.toast = Some(
                     lock_reason
                         .clone()
-                        .unwrap_or_else(|| "尚未开设新期，不能继续落单".to_owned()),
+                        .unwrap_or_else(|| t("尚未开设新期，不能继续落单").to_owned()),
                 );
             } else if !self.entry_number.trim().is_empty() {
                 self.add_full_entry_ticket();
@@ -5181,7 +5297,7 @@ impl App {
         painter.text(
             submit_rect.center(),
             Align2::CENTER_CENTER,
-            "落单",
+            t("落单"),
             FontId::proportional(15.0),
             Color32::WHITE,
         );
@@ -5193,10 +5309,10 @@ impl App {
                 self.toast = Some(
                     lock_reason
                         .clone()
-                        .unwrap_or_else(|| "尚未开设新期，不能继续落单".to_owned()),
+                        .unwrap_or_else(|| t("尚未开设新期，不能继续落单").to_owned()),
                 );
             } else if self.draft_tickets.is_empty() {
-                self.toast = Some("请先添加号码".to_owned());
+                self.toast = Some(t("请先添加号码").to_owned());
             } else {
                 self.save_order();
             }
@@ -5259,7 +5375,7 @@ impl App {
         if self.remark_open {
             let mut visible = self.remark_open;
             let mut remark = self.order_remark.clone();
-            dialog_window("备注")
+            dialog_window(t("备注"))
                 .open(&mut visible)
                 .collapsible(false)
                 .resizable(false)
@@ -5274,7 +5390,7 @@ impl App {
                         ui,
                         remark_id,
                         &mut remark,
-                        "输入本单备注",
+                        t("输入本单备注"),
                         false,
                         FieldStyle::new(),
                     );
@@ -5303,11 +5419,11 @@ impl App {
             }
         };
         if let Some(reason) = ordering_block_reason(&self.rules, self.now_seconds()) {
-            self.toast = Some(format!("{reason}，不能再购买号码"));
+            self.toast = Some(crate::tf!("{reason}，不能再购买号码", reason));
             return;
         }
         if number_is_locked(&self.rules, self.entry_kind, &number) {
-            self.toast = Some(format!("号码 {number} 已锁定，不能购买"));
+            self.toast = Some(crate::tf!("号码 {number} 已锁定，不能购买", number));
             return;
         }
         if let Some(existing) = self
@@ -5334,9 +5450,9 @@ impl App {
             TicketKind::FourDigit => self.rules.limit_four,
         };
         if total_by_kind > limit {
-            self.toast = Some(format!("超过本店限购数量：{limit}"));
+            self.toast = Some(crate::tf!("超过本店限购数量：{limit}", limit));
         } else {
-            self.toast = Some("号码已加入订单".to_owned());
+            self.toast = Some(t("号码已加入订单").to_owned());
         }
         self.entry_number.clear();
         // The hidden EditText is the IME's source of truth. Leaving the old
@@ -5348,18 +5464,18 @@ impl App {
     fn save_order(&mut self) {
         // 管理员到期只读：即使某个 UI 入口漏过了禁用，也不能真的落单。
         if self.readonly_reason.is_some() {
-            self.toast = Some("账号已到期，当前为只读模式，不能落单".to_owned());
+            self.toast = Some(t("账号已到期，当前为只读模式，不能落单").to_owned());
             return;
         }
         // 管理员设置的锁单时刻是唯一权威：仅在开设的窗口内可落单。
         if let Some(reason) = ordering_block_reason(&self.rules, self.now_seconds()) {
-            self.toast = Some(format!("{reason}，不能落单"));
+            self.toast = Some(crate::tf!("{reason}，不能落单", reason));
             return;
         }
         // 号码可能在锁单前已加入草稿，保存前再拦一道。
         if let Some(number) = first_locked_ticket(&self.rules, &self.draft_tickets) {
             let number = number.to_owned();
-            self.toast = Some(format!("号码 {number} 已锁定，不能落单"));
+            self.toast = Some(crate::tf!("号码 {number} 已锁定，不能落单", number));
             return;
         }
         let total_by_kind = |kind: TicketKind| -> u32 {
@@ -5372,7 +5488,7 @@ impl App {
         if total_by_kind(TicketKind::TwoDigit) > self.rules.limit_two
             || total_by_kind(TicketKind::FourDigit) > self.rules.limit_four
         {
-            self.toast = Some("订单数量超过设置中的限购数量".to_owned());
+            self.toast = Some(t("订单数量超过设置中的限购数量").to_owned());
             return;
         }
         let total = self.draft_total();
@@ -5387,12 +5503,13 @@ impl App {
             total,
             commission: total * self.rules.seller_commission,
             redeemed: false,
+            voided: false,
         };
         self.orders.insert(0, order);
         for cell in &mut self.full_grid {
             cell.clear();
         }
-        self.toast = Some("落单已保存".to_owned());
+        self.toast = Some(t("落单已保存").to_owned());
     }
 
     fn orders_page(&mut self, ui: &mut egui::Ui) {
@@ -5407,17 +5524,17 @@ impl App {
                         ui,
                         egui::Id::new("order_search"),
                         &mut self.order_search,
-                        "搜索单号、销售人员或号码",
+                        t("搜索单号、销售人员或号码"),
                         false,
                         FieldStyle::new(),
                     );
                     ui.horizontal(|ui| {
-                        filter_button(ui, &mut self.order_filter, OrderFilter::All, "全部");
-                        filter_button(ui, &mut self.order_filter, OrderFilter::Open, "未兑奖");
-                        filter_button(ui, &mut self.order_filter, OrderFilter::Redeemed, "已兑奖");
+                        filter_button(ui, &mut self.order_filter, OrderFilter::All, t("全部"));
+                        filter_button(ui, &mut self.order_filter, OrderFilter::Open, t("未兑奖"));
+                        filter_button(ui, &mut self.order_filter, OrderFilter::Redeemed, t("已兑奖"));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
-                                RichText::new(format!("共 {} 笔", self.filtered_orders().len()))
+                                RichText::new(crate::tf!("共 {} 笔", self.filtered_orders().len()))
                                     .size(11.5)
                                     .color(MUTED),
                             );
@@ -5429,17 +5546,17 @@ impl App {
                             ui,
                             egui::Id::new("order_search"),
                             &mut self.order_search,
-                            "搜索单号、销售人员或号码",
+                            t("搜索单号、销售人员或号码"),
                             false,
                             FieldStyle::new().width(320.0),
                         );
                         ui.add_space(4.0);
-                        filter_button(ui, &mut self.order_filter, OrderFilter::All, "全部");
-                        filter_button(ui, &mut self.order_filter, OrderFilter::Open, "未兑奖");
-                        filter_button(ui, &mut self.order_filter, OrderFilter::Redeemed, "已兑奖");
+                        filter_button(ui, &mut self.order_filter, OrderFilter::All, t("全部"));
+                        filter_button(ui, &mut self.order_filter, OrderFilter::Open, t("未兑奖"));
+                        filter_button(ui, &mut self.order_filter, OrderFilter::Redeemed, t("已兑奖"));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
-                                RichText::new(format!("共 {} 笔", self.filtered_orders().len()))
+                                RichText::new(crate::tf!("共 {} 笔", self.filtered_orders().len()))
                                     .size(11.5)
                                     .color(MUTED),
                             );
@@ -5471,7 +5588,7 @@ impl App {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new(if all_ticked { "取消全选" } else { "全选" })
+                                    RichText::new(if all_ticked { t("取消全选") } else { t("全选") })
                                         .size(11.5)
                                         .strong()
                                         .color(INK),
@@ -5484,7 +5601,7 @@ impl App {
                         }
                         ui.add_space(6.0);
                         ui.label(
-                            RichText::new(format!("已选 {ticked_any} 笔"))
+                            RichText::new(crate::tf!("已选 {ticked_any} 笔", ticked_any))
                                 .size(11.0)
                                 .color(MUTED),
                         );
@@ -5492,7 +5609,7 @@ impl App {
                             let ready = ticked_any > 0;
                             let delete_button = ui.add(
                                 egui::Button::new(
-                                    RichText::new(format!("删除 {ticked_any} 笔"))
+                                    RichText::new(crate::tf!("删除 {ticked_any} 笔", ticked_any))
                                         .size(11.5)
                                         .strong()
                                         .color(if ready { Color32::WHITE } else { MUTED }),
@@ -5510,7 +5627,7 @@ impl App {
                             }
                             if ui
                                 .add(
-                                    egui::Button::new(RichText::new("取消").size(11.5).color(INK))
+                                    egui::Button::new(RichText::new(t("取消")).size(11.5).color(INK))
                                         .fill(Color32::from_rgb(240, 239, 233))
                                         .corner_radius(7.0)
                                         .min_size(Vec2::new(58.0, 30.0)),
@@ -5527,7 +5644,7 @@ impl App {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("删除订单").size(11.0).color(CORAL),
+                                        RichText::new(t("删除订单")).size(11.0).color(CORAL),
                                     )
                                     .fill(SURFACE)
                                     .stroke(Stroke::new(1.0_f32, CORAL.gamma_multiply(0.45)))
@@ -5583,59 +5700,66 @@ impl App {
                             .corner_radius(7.0)
                             .inner_margin(Margin::symmetric(12, 10))
                             .show(ui, |ui| {
+                                // 第一行：单号（左）+ 金额（右）。分开摆放，避免和状态、
+                                // 操作按钮挤在一行把销售员/日期压住、时间被截断。
                                 ui.horizontal(|ui| {
-                                    if batch_mode {
-                                        if batch_check(ui, batch_selected.contains(&index)) {
-                                            tick = true;
-                                        }
+                                    if batch_mode && batch_check(ui, batch_selected.contains(&index)) {
+                                        tick = true;
                                     }
-                                    ui.vertical(|ui| {
-                                        ui.label(
-                                            RichText::new(&order.id).size(12.5).strong().color(INK),
-                                        );
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{} · {}",
-                                                order.seller, order.date
-                                            ))
-                                            .size(10.5)
-                                            .color(MUTED),
-                                        );
-                                    });
+                                    ui.label(
+                                        RichText::new(&order.id).size(12.5).strong().color(INK),
+                                    );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if !batch_mode {
-                                            if row_action(ui, "查看", BLUE) {
-                                                self.selected_order = Some(index);
-                                            }
-                                            if row_action(ui, "修改", TEAL) {
-                                                edit_index = Some(index);
-                                            }
-                                            if row_action(ui, "打印", GOLD) {
-                                                print_index = Some(index);
-                                            }
-                                        }
-                                        status_pill(ui, order.redeemed);
                                         ui.label(
                                             RichText::new(money(order.total))
                                                 .size(12.0)
                                                 .strong()
-                                                .color(INK),
+                                                .color(if order.voided { MUTED } else { INK }),
                                         );
                                     });
                                 });
+                                // 第二行：销售员 · 落单时间，独占整行完整显示。
                                 ui.label(
-                                    RichText::new(
-                                        order
-                                            .tickets
-                                            .iter()
-                                            .map(|ticket| ticket.number.as_str())
-                                            .collect::<Vec<_>>()
-                                            .join(" · "),
-                                    )
-                                    .size(11.0)
-                                    .monospace()
-                                    .color(MUTED),
+                                    RichText::new(format!("{} · {}", order.seller, order.date))
+                                        .size(10.5)
+                                        .color(MUTED),
                                 );
+                                // 第三行：号码（左）+ 状态与操作（右）。
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(
+                                            order
+                                                .tickets
+                                                .iter()
+                                                .map(|ticket| ticket.number.as_str())
+                                                .collect::<Vec<_>>()
+                                                .join(" · "),
+                                        )
+                                        .size(11.0)
+                                        .monospace()
+                                        .color(MUTED),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if !batch_mode {
+                                            if row_action(ui, t("查看"), BLUE) {
+                                                self.selected_order = Some(index);
+                                            }
+                                            if !order.voided {
+                                                if row_action(ui, t("修改"), TEAL) {
+                                                    edit_index = Some(index);
+                                                }
+                                                if row_action(ui, t("打印"), GOLD) {
+                                                    print_index = Some(index);
+                                                }
+                                            }
+                                        }
+                                        if order.voided {
+                                            voided_pill(ui);
+                                        } else {
+                                            status_pill(ui, order.redeemed);
+                                        }
+                                    });
+                                });
                             });
                         if tick {
                             if batch_selected.contains(&index) {
@@ -5661,12 +5785,12 @@ impl App {
                             if batch_mode {
                                 table_header(ui, "");
                             }
-                            table_header(ui, "单号");
-                            table_header(ui, "销售人员");
-                            table_header(ui, "号码");
-                            table_header(ui, "金额");
-                            table_header(ui, "状态");
-                            table_header(ui, "操作");
+                            table_header(ui, t("单号"));
+                            table_header(ui, t("销售人员"));
+                            table_header(ui, t("号码"));
+                            table_header(ui, t("金额"));
+                            table_header(ui, t("状态"));
+                            table_header(ui, t("操作"));
                             ui.end_row();
                             for index in indices {
                                 let order = &self.orders[index];
@@ -5696,12 +5820,20 @@ impl App {
                                     .size(11.0)
                                     .monospace(),
                                 );
-                                ui.label(RichText::new(money(order.total)).size(11.5).color(INK));
-                                status_pill(ui, order.redeemed);
+                                ui.label(
+                                    RichText::new(money(order.total))
+                                        .size(11.5)
+                                        .color(if order.voided { MUTED } else { INK }),
+                                );
+                                if order.voided {
+                                    voided_pill(ui);
+                                } else {
+                                    status_pill(ui, order.redeemed);
+                                }
                                 if batch_mode {
                                     if batch_selected.contains(&index) {
                                         ui.label(
-                                            RichText::new("已选中")
+                                            RichText::new(t("已选中"))
                                                 .size(10.0)
                                                 .strong()
                                                 .color(CORAL),
@@ -5711,14 +5843,16 @@ impl App {
                                         ui.label(RichText::new(" ").size(10.0));
                                     }
                                 } else {
-                                    if row_action(ui, "查看", BLUE) {
+                                    if row_action(ui, t("查看"), BLUE) {
                                         self.selected_order = Some(index);
                                     }
-                                    if row_action(ui, "修改", TEAL) {
-                                        edit_index = Some(index);
-                                    }
-                                    if row_action(ui, "打印", GOLD) {
-                                        print_index = Some(index);
+                                    if !order.voided {
+                                        if row_action(ui, t("修改"), TEAL) {
+                                            edit_index = Some(index);
+                                        }
+                                        if row_action(ui, t("打印"), GOLD) {
+                                            print_index = Some(index);
+                                        }
                                     }
                                 }
                                 ui.end_row();
@@ -5737,7 +5871,7 @@ impl App {
                 if self.filtered_orders().is_empty() {
                     ui.add_space(30.0);
                     ui.vertical_centered(|ui| {
-                        ui.label(RichText::new("没有找到符合条件的订单").color(MUTED));
+                        ui.label(RichText::new(t("没有找到符合条件的订单")).color(MUTED));
                     });
                 }
             });
@@ -5755,7 +5889,7 @@ impl App {
         let mut picked: Vec<usize> = self
             .filtered_order_indices()
             .into_iter()
-            .filter(|index| self.batch_selected.contains(index))
+            .filter(|index| self.batch_selected.contains(index) && !self.orders[*index].voided)
             .collect();
         if picked.is_empty() {
             self.batch_confirm = false;
@@ -5769,7 +5903,7 @@ impl App {
             .take(3)
             .map(|index| {
                 let order = &self.orders[*index];
-                format!(
+                crate::tf!(
                     "{} · {} 项 · {}",
                     order.id,
                     order.tickets.len(),
@@ -5782,7 +5916,7 @@ impl App {
         let mut open = true;
         let mut confirmed = false;
         let mut cancelled = false;
-        dialog_window("删除落单")
+        dialog_window(t("删除落单"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -5790,10 +5924,16 @@ impl App {
             .show(ctx, |ui| {
                 ui.set_width(300.0);
                 ui.label(
-                    RichText::new(format!("确定删除选中的 {count} 笔落单？"))
+                    RichText::new(crate::tf!("确定删除选中的 {count} 笔落单？", count))
                         .size(14.5)
                         .strong()
                         .color(INK),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(t("删除后订单仍留在列表里显示「已删除」，但不计入销售额、佣金与汇总。"))
+                        .size(10.5)
+                        .color(MUTED),
                 );
                 ui.add_space(8.0);
                 Frame::new()
@@ -5806,14 +5946,14 @@ impl App {
                         }
                         if rest > 0 {
                             ui.label(
-                                RichText::new(format!("… 等共 {count} 笔"))
+                                RichText::new(crate::tf!("… 等共 {count} 笔", count))
                                     .size(11.0)
                                     .color(MUTED),
                             );
                         }
                         ui.add_space(4.0);
                         ui.label(
-                            RichText::new(format!("合计金额 {}", money(amount)))
+                            RichText::new(crate::tf!("合计金额 {}", money(amount)))
                                 .size(11.5)
                                 .strong()
                                 .color(INK),
@@ -5821,7 +5961,7 @@ impl App {
                     });
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new("删除后无法恢复，请确认不是误触。")
+                    RichText::new(t("已删除的订单会留在列表留痕，不计入统计且不能恢复。"))
                         .size(11.0)
                         .color(CORAL),
                 );
@@ -5831,7 +5971,7 @@ impl App {
                     if ui
                         .add_sized(
                             [button_width, 34.0],
-                            egui::Button::new(RichText::new("取消").size(12.5).color(INK))
+                            egui::Button::new(RichText::new(t("取消")).size(12.5).color(INK))
                                 .fill(Color32::from_rgb(242, 242, 237))
                                 .corner_radius(7.0),
                         )
@@ -5843,7 +5983,7 @@ impl App {
                         .add_sized(
                             [button_width, 34.0],
                             egui::Button::new(
-                                RichText::new(format!("确认删除 {count} 笔"))
+                                RichText::new(crate::tf!("确认删除 {count} 笔", count))
                                     .size(12.5)
                                     .strong()
                                     .color(Color32::WHITE),
@@ -5859,13 +5999,13 @@ impl App {
             });
 
         if confirmed {
-            // Remove from the back so the earlier indices stay valid.
-            for index in picked.iter().rev() {
-                if *index < self.orders.len() {
-                    self.orders.remove(*index);
+            // 软删除：订单留在列表里留痕，标 voided，不计入统计且不推硬删除墓碑。
+            for index in &picked {
+                if let Some(order) = self.orders.get_mut(*index) {
+                    order.voided = true;
                 }
             }
-            self.toast = Some(format!("已删除 {count} 笔落单"));
+            self.toast = Some(crate::tf!("已删除 {count} 笔落单（可在列表中查看）", count));
             self.selected_order = None;
             self.editing_order = None;
             self.batch_selected.clear();
@@ -5928,7 +6068,7 @@ impl App {
                         .inner_margin(Margin::symmetric(14, 10))
                         .show(ui, |ui| {
                             ui.vertical(|ui| {
-                                ui.label(RichText::new("待兑奖").size(10.5).color(TEAL));
+                                ui.label(RichText::new(t("待兑奖")).size(10.5).color(TEAL));
                                 ui.label(
                                     RichText::new(money(self.total_unredeemed()))
                                         .size(18.0)
@@ -5943,7 +6083,7 @@ impl App {
                         .inner_margin(Margin::symmetric(14, 10))
                         .show(ui, |ui| {
                             ui.vertical(|ui| {
-                                ui.label(RichText::new("已完成兑奖").size(10.5).color(GOLD));
+                                ui.label(RichText::new(t("已完成兑奖")).size(10.5).color(GOLD));
                                 ui.label(
                                     RichText::new(money(self.total_redeemed()))
                                         .size(18.0)
@@ -5957,7 +6097,7 @@ impl App {
                     ui,
                     egui::Id::new("redeem_search"),
                     &mut self.redeem_search,
-                    "输入单号搜索",
+                    t("输入单号搜索"),
                     false,
                     FieldStyle::new(),
                 );
@@ -5970,7 +6110,7 @@ impl App {
                     .inner_margin(Margin::symmetric(14, 10))
                     .show(ui, |ui| {
                         ui.vertical(|ui| {
-                            ui.label(RichText::new("待兑奖").size(10.5).color(TEAL));
+                            ui.label(RichText::new(t("待兑奖")).size(10.5).color(TEAL));
                             ui.label(
                                 RichText::new(money(self.total_unredeemed()))
                                     .size(18.0)
@@ -5985,7 +6125,7 @@ impl App {
                     .inner_margin(Margin::symmetric(14, 10))
                     .show(ui, |ui| {
                         ui.vertical(|ui| {
-                            ui.label(RichText::new("已完成兑奖").size(10.5).color(GOLD));
+                            ui.label(RichText::new(t("已完成兑奖")).size(10.5).color(GOLD));
                             ui.label(
                                 RichText::new(money(self.total_redeemed()))
                                     .size(18.0)
@@ -5999,7 +6139,7 @@ impl App {
                         ui,
                         egui::Id::new("redeem_search"),
                         &mut self.redeem_search,
-                        "输入单号搜索",
+                        t("输入单号搜索"),
                         false,
                         FieldStyle::new().width(220.0),
                     );
@@ -6013,13 +6153,14 @@ impl App {
             .corner_radius(8.0)
             .inner_margin(Margin::same(16))
             .show(ui, |ui| {
-                section_heading(ui, "中奖订单", &self.rules.event_name);
+                section_heading(ui, t("中奖订单"), &self.rules.event_name);
                 ui.add_space(10.0);
                 let mut redeem_index = None;
                 let mut winners = 0usize;
                 for (index, order) in self.orders.iter().enumerate() {
                     let winnings = self.order_winnings(order);
-                    if winnings <= 0.0
+                    if order.voided
+                        || winnings <= 0.0
                         || (!self.redeem_search.is_empty()
                             && !order
                                 .id
@@ -6068,12 +6209,12 @@ impl App {
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if order.redeemed {
                                             ui.label(
-                                                RichText::new("已兑奖").size(11.0).color(TEAL),
+                                                RichText::new(t("已兑奖")).size(11.0).color(TEAL),
                                             );
                                         } else if ui
                                             .add(
                                                 egui::Button::new(
-                                                    RichText::new("确认兑奖")
+                                                    RichText::new(t("确认兑奖"))
                                                         .size(11.0)
                                                         .strong()
                                                         .color(Color32::WHITE),
@@ -6144,14 +6285,14 @@ impl App {
                                         |ui| {
                                             if order.redeemed {
                                                 ui.label(
-                                                    RichText::new("已兑奖")
+                                                    RichText::new(t("已兑奖"))
                                                         .size(11.0)
                                                         .color(TEAL),
                                                 );
                                             } else if ui
                                                 .add(
                                                     egui::Button::new(
-                                                        RichText::new("确认兑奖")
+                                                        RichText::new(t("确认兑奖"))
                                                             .size(11.0)
                                                             .strong()
                                                             .color(Color32::WHITE),
@@ -6179,14 +6320,14 @@ impl App {
                 if winners == 0 {
                     ui.add_space(36.0);
                     ui.vertical_centered(|ui| {
-                        ui.label(RichText::new("当前没有待处理的中奖订单").color(MUTED));
+                        ui.label(RichText::new(t("当前没有待处理的中奖订单")).color(MUTED));
                     });
                     ui.add_space(36.0);
                 }
                 if let Some(index) = redeem_index {
                     if let Some(order) = self.orders.get_mut(index) {
                         order.redeemed = true;
-                        self.toast = Some(format!("订单 {} 已完成兑奖", order.id));
+                        self.toast = Some(crate::tf!("订单 {} 已完成兑奖", order.id));
                     }
                 }
             });
@@ -6223,14 +6364,14 @@ impl App {
                     .corner_radius(8.0)
                     .inner_margin(Margin::same(18))
                     .show(ui, |ui| {
-                        section_heading(ui, "当前开奖号码", &event_name);
+                        section_heading(ui, t("当前开奖号码"), &event_name);
                         ui.add_space(12.0);
                         ui.columns(3, |columns| {
                             for (column, (label, value, color, soft)) in
                                 columns.iter_mut().zip([
-                                    ("一标", &display_first, GOLD, GOLD_SOFT),
-                                    ("二标", &display_second, TEAL, TEAL_SOFT),
-                                    ("三标", &display_third, BLUE, BLUE_SOFT),
+                                    (t("一标"), &display_first, GOLD, GOLD_SOFT),
+                                    (t("二标"), &display_second, TEAL, TEAL_SOFT),
+                                    (t("三标"), &display_third, BLUE, BLUE_SOFT),
                                 ])
                             {
                                 Frame::new()
@@ -6261,15 +6402,15 @@ impl App {
                     .corner_radius(8.0)
                     .inner_margin(Margin::same(18))
                     .show(ui, |ui| {
-                        section_heading(ui, "更新开奖号码", "保存后自动重算");
+                        section_heading(ui, t("更新开奖号码"), t("保存后自动重算"));
                         ui.add_space(14.0);
                         ui.columns(3, |columns| {
                             for (index, (column, (label, id))) in columns
                                 .iter_mut()
                                 .zip([
-                                    ("一标", "drawn_first"),
-                                    ("二标", "drawn_second"),
-                                    ("三标", "drawn_third"),
+                                    (t("一标"), "drawn_first"),
+                                    (t("二标"), "drawn_second"),
+                                    (t("三标"), "drawn_third"),
                                 ])
                                 .enumerate()
                             {
@@ -6295,7 +6436,7 @@ impl App {
                             .add_sized(
                                 [ui.available_width(), 38.0],
                                 egui::Button::new(
-                                    RichText::new("保存并重新计算")
+                                    RichText::new(t("保存并重新计算"))
                                         .size(13.0)
                                         .strong()
                                         .color(Color32::WHITE),
@@ -6311,9 +6452,9 @@ impl App {
                                 .all(|value| value.chars().all(|char| char.is_ascii_digit()));
                             save_valid = valid_len && all_digits;
                             save_result = Some(if save_valid {
-                                "开奖号码已更新，兑奖金额同步重算".to_owned()
+                                t("开奖号码已更新，兑奖金额同步重算").to_owned()
                             } else {
-                                "三组开奖号码需各为 4 位数字".to_owned()
+                                t("三组开奖号码需各为 4 位数字").to_owned()
                             });
                         }
                     });
@@ -6366,14 +6507,14 @@ impl App {
             .corner_radius(8.0)
             .inner_margin(Margin::same(18))
             .show(ui, |ui| {
-                section_heading(ui, "购买限制", "单笔订单的张数上限");
+                section_heading(ui, t("购买限制"), t("单笔订单的张数上限"));
                 ui.add_space(12.0);
                 ui.columns(2, |columns| {
                     for (index, column) in columns.iter_mut().enumerate() {
                         let (label, id, text) = if index == 0 {
-                            ("2 位数限购（张）", limit_two_id, &mut limit_two_text)
+                            (t("2 位数限购（张）"), limit_two_id, &mut limit_two_text)
                         } else {
-                            ("4 位数限购（张）", limit_four_id, &mut limit_four_text)
+                            (t("4 位数限购（张）"), limit_four_id, &mut limit_four_text)
                         };
                         field_label(column, label);
                         column.add_space(4.0);
@@ -6397,7 +6538,7 @@ impl App {
                     .add_sized(
                         [ui.available_width(), 38.0],
                         egui::Button::new(
-                            RichText::new("保存购买限制")
+                            RichText::new(t("保存购买限制"))
                                 .size(13.0)
                                 .strong()
                                 .color(Color32::WHITE),
@@ -6414,12 +6555,14 @@ impl App {
                         (Some(two), Some(four)) if two > 0 && four > 0 && two <= 1_000_000 && four <= 1_000_000 => {
                             self.rules.limit_two = two;
                             self.rules.limit_four = four;
-                            limit_message = Some(format!(
-                                "购买限制已保存：2 位数 {two} 张 / 4 位数 {four} 张"
+                            limit_message = Some(crate::tf!(
+                                "购买限制已保存：2 位数 {two} 张 / 4 位数 {four} 张",
+                                two,
+                                four
                             ));
                             sync_ime_host("");
                         }
-                        _ => limit_message = Some("两项都需为大于 0 的整数".to_owned()),
+                        _ => limit_message = Some(t("两项都需为大于 0 的整数").to_owned()),
                     }
                 }
             });
@@ -6481,21 +6624,21 @@ impl App {
             .corner_radius(8.0)
             .inner_margin(Margin::same(16))
             .show(ui, |ui| {
-                section_heading(ui, "锁单设置", if locked_now { "已锁单" } else { "可落单" });
+                section_heading(ui, t("锁单设置"), if locked_now { t("已锁单") } else { t("可落单") });
                 ui.add_space(10.0);
                 let status = if let Some(reason) = order_lock_reason(&self.rules, now) {
-                    format!("● {reason}，不能落单")
+                    crate::tf!("● {reason}，不能落单", reason)
                 } else if let Some(deadline) = parse_lock_datetime(&self.rules.order_lock_at) {
                     let remain = (deadline - now).max(0);
-                    format!(
-                        "○ 将于 {} 锁单（剩余 {:02}:{:02}:{:02}）",
+                    crate::tf!(
+                        "○ 将于 {} 锁单（剩余 {}:{}:{}）",
                         self.rules.order_lock_at,
-                        remain / 3_600,
-                        (remain % 3_600) / 60,
-                        remain % 60
+                        format!("{:02}", remain / 3_600),
+                        format!("{:02}", (remain % 3_600) / 60),
+                        format!("{:02}", remain % 60)
                     )
                 } else {
-                    "○ 未设置锁单时间".to_owned()
+                    t("○ 未设置锁单时间").to_owned()
                 };
                 ui.label(
                     RichText::new(status)
@@ -6503,11 +6646,11 @@ impl App {
                         .color(if locked_now { CORAL } else { MUTED }),
                 );
                 ui.add_space(10.0);
-                field_label(ui, "锁单时间（本地时间）");
+                field_label(ui, t("锁单时间（本地时间）"));
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let half = ((ui.available_width() - 10.0) * 0.5).max(1.0);
-                    if lock_picker_field(ui, &lock_date, "选择日期", half, 38.0) {
+                    if lock_picker_field(ui, &lock_date, t("选择日期"), half, 38.0) {
                         let fallback = local_date_string();
                         let source = if parse_lock_datetime(&format!("{fallback} 00:00")).is_some() {
                             if lock_date.is_empty() { fallback.as_str() } else { lock_date.as_str() }
@@ -6524,7 +6667,7 @@ impl App {
                         picker.sel_day = day;
                         picker.open = 1;
                     }
-                    if lock_picker_field(ui, &lock_time, "选择时间", half, 38.0) {
+                    if lock_picker_field(ui, &lock_time, t("选择时间"), half, 38.0) {
                         let (hour, minute, second) =
                             if parse_lock_datetime(&format!("2000-01-01 {lock_time}")).is_some() {
                                 let secs = parse_lock_datetime(&format!("2000-01-01 {lock_time}"))
@@ -6546,25 +6689,25 @@ impl App {
                 });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button("保存锁单时间").clicked() {
+                    if ui.button(t("保存锁单时间")).clicked() {
                         let candidate = format!("{lock_date} {lock_time}");
                         if parse_lock_datetime(&candidate).is_some() {
                             lock_action_clicked = Some(LockAction::Save(candidate));
                         } else {
-                            lock_message = Some("请先选择锁单日期和时间".to_owned());
+                            lock_message = Some(t("请先选择锁单日期和时间").to_owned());
                         }
                     }
-                    if ui.button("立即锁单").clicked() {
+                    if ui.button(t("立即锁单")).clicked() {
                         lock_action_clicked = Some(LockAction::LockNow);
                     }
-                    if ui.button("解除锁单").clicked() {
+                    if ui.button(t("解除锁单")).clicked() {
                         lock_action_clicked = Some(LockAction::Unlock);
                     }
                 });
                 ui.add_space(12.0);
                 ui.separator();
                 ui.add_space(10.0);
-                field_label(ui, "锁定特别号码（2 位 / 4 位，逗号分隔）");
+                field_label(ui, t("锁定特别号码（2 位 / 4 位，逗号分隔）"));
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let field_width = (ui.available_width() - 66.0).max(1.0);
@@ -6572,7 +6715,7 @@ impl App {
                         ui,
                         locked_input_id,
                         &mut locked_input,
-                        "如 12,88,3456",
+                        t("如 12,88,3456"),
                         false,
                         FieldStyle::new()
                             .width(field_width)
@@ -6580,10 +6723,10 @@ impl App {
                             .mono_size(14.0)
                             .numeric(),
                     );
-                    if ui.button("锁定").clicked() {
+                    if ui.button(t("锁定")).clicked() {
                         let parsed = parse_locked_numbers(&locked_input);
                         if parsed.is_empty() {
-                            lock_message = Some("请输入 2 位或 4 位数字号码".to_owned());
+                            lock_message = Some(t("请输入 2 位或 4 位数字号码").to_owned());
                         } else {
                             let mut added = 0;
                             for number in parsed {
@@ -6596,7 +6739,7 @@ impl App {
                             // 手机输入法的隐藏 EditText 仍是旧号码：不同步清空，
                             // 下次输入时它会把「旧号码 + 新号码」整串快照送回来。
                             sync_ime_host("");
-                            lock_message = Some(format!("已锁定 {added} 个号码"));
+                            lock_message = Some(crate::tf!("已锁定 {added} 个号码", added));
                         }
                     }
                 });
@@ -6624,16 +6767,16 @@ impl App {
                                 });
                         }
                     });
-                    ui.label(RichText::new("锁定的号码不能加入订单").size(10.5).color(MUTED));
+                    ui.label(RichText::new(t("锁定的号码不能加入订单")).size(10.5).color(MUTED));
                 }
             });
         if let Some((kind, value)) = draw_lock_picker(ui.ctx(), &mut picker) {
             if kind == 1 {
                 lock_date = value.clone();
-                lock_message = Some(format!("锁单日期已选为 {value}"));
+                lock_message = Some(crate::tf!("锁单日期已选为 {value}", value));
             } else {
                 lock_time = value.clone();
-                lock_message = Some(format!("锁单时间已选为 {value}"));
+                lock_message = Some(crate::tf!("锁单时间已选为 {value}", value));
             }
         }
         ui.data_mut(|data| {
@@ -6658,10 +6801,10 @@ impl App {
             .corner_radius(8.0)
             .inner_margin(Margin::same(16))
             .show(ui, |ui| {
-                section_heading(ui, "中奖明细", "按当前订单实时计算");
+                section_heading(ui, t("中奖明细"), t("按当前订单实时计算"));
                 ui.add_space(10.0);
                 let mut found = false;
-                for order in &self.orders {
+                for order in self.counted_orders() {
                     for ticket in &order.tickets {
                         let winnings = self.ticket_winnings(ticket);
                         if winnings <= 0.0 {
@@ -6697,7 +6840,7 @@ impl App {
                 if !found {
                     ui.add_space(28.0);
                     ui.vertical_centered(|ui| {
-                        ui.label(RichText::new("当前号码没有产生中奖").color(MUTED));
+                        ui.label(RichText::new(t("当前号码没有产生中奖")).color(MUTED));
                     });
                     ui.add_space(28.0);
                 }
@@ -6783,10 +6926,10 @@ impl App {
         if self.draws.is_empty() {
             ui.add_space(60.0);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new("暂无往期开奖记录").size(14.0).color(MUTED));
+                ui.label(RichText::new(t("暂无往期开奖记录")).size(14.0).color(MUTED));
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new("在左侧铅笔页保存开奖号码后会自动归档")
+                    RichText::new(t("在左侧铅笔页保存开奖号码后会自动归档"))
                         .size(11.0)
                         .color(MUTED),
                 );
@@ -6826,7 +6969,7 @@ impl App {
                     painter.text(
                         Pos2::new(left, rect.top() + 62.0),
                         Align2::LEFT_CENTER,
-                        format!("开奖时间：{}", draw.draw_date),
+                        crate::tf!("开奖时间：{}", draw.draw_date),
                         FontId::proportional(14.0),
                         INK,
                     );
@@ -6839,7 +6982,7 @@ impl App {
                     painter.text(
                         btn.center(),
                         Align2::CENTER_CENTER,
-                        "查看",
+                        t("查看"),
                         FontId::proportional(15.0),
                         Color32::WHITE,
                     );
@@ -6911,7 +7054,9 @@ impl App {
         let mut people_store = std::mem::take(&mut self.people_store);
         let mut people_seller = std::mem::take(&mut self.people_seller);
         let sorteo = period_number(&self.rules.event_name);
-        let rows = people_rows_for(&self.rules, &self.orders, &people_date, &people_seller);
+        // 作废单不进个人销售的明细与汇总。
+        let counted: Vec<Order> = self.counted_orders().cloned().collect();
+        let rows = people_rows_for(&self.rules, &counted, &people_date, &people_seller);
 
         let total_width = ui.available_width().min(560.0);
         egui::Frame::new()
@@ -7021,16 +7166,16 @@ impl App {
                     .corner_radius(8.0)
                     .inner_margin(Margin::same(18))
                     .show(ui, |ui| {
-                        section_heading(ui, "价格与限购", "用于当前会话");
+                        section_heading(ui, t("价格与限购"), t("用于当前会话"));
                         ui.add_space(12.0);
-                        settings_number_row(ui, "2 位数单价", &mut price_two, "$", 0.5);
-                        settings_number_row(ui, "4 位数单价", &mut price_four, "$", 0.5);
-                        settings_u32_row(ui, "2 位数限购", &mut limit_two, "张");
-                        settings_u32_row(ui, "4 位数限购", &mut limit_four, "张");
-                        settings_percent_row(ui, "门店佣金", &mut seller_commission);
+                        settings_number_row(ui, t("2 位数单价"), &mut price_two, "$", 0.5);
+                        settings_number_row(ui, t("4 位数单价"), &mut price_four, "$", 0.5);
+                        settings_u32_row(ui, t("2 位数限购"), &mut limit_two, t("张"));
+                        settings_u32_row(ui, t("4 位数限购"), &mut limit_four, t("张"));
+                        settings_percent_row(ui, t("门店佣金"), &mut seller_commission);
                         ui.add_space(12.0);
                         ui.label(
-                            RichText::new(format!("当前事件：{}", event_name))
+                            RichText::new(crate::tf!("当前事件：{}", event_name))
                                 .size(11.0)
                                 .color(MUTED),
                         );
@@ -7043,66 +7188,66 @@ impl App {
                     .corner_radius(8.0)
                     .inner_margin(Margin::same(18))
                     .show(ui, |ui| {
-                        section_heading(ui, "奖项奖金", "普通场基础规则");
+                        section_heading(ui, t("奖项奖金"), t("普通场基础规则"));
                         ui.add_space(12.0);
                         ui.label(
-                            RichText::new("Chance · 2 位数")
+                            RichText::new(t("Chance · 2 位数"))
                                 .size(11.5)
                                 .strong()
                                 .color(TEAL),
                         );
-                        settings_number_row(ui, "一标后两位", &mut chance_first, "$", 1.0);
-                        settings_number_row(ui, "二标后两位", &mut chance_second, "$", 1.0);
-                        settings_number_row(ui, "三标后两位", &mut chance_third, "$", 1.0);
+                        settings_number_row(ui, t("一标后两位"), &mut chance_first, "$", 1.0);
+                        settings_number_row(ui, t("二标后两位"), &mut chance_second, "$", 1.0);
+                        settings_number_row(ui, t("三标后两位"), &mut chance_third, "$", 1.0);
                         ui.add_space(8.0);
                         ui.label(
-                            RichText::new("Billete · 4 位数一标")
+                            RichText::new(t("Billete · 4 位数一标"))
                                 .size(11.5)
                                 .strong()
                                 .color(GOLD),
                         );
-                        settings_number_row(ui, "4 位全中", &mut four_first_full, "$", 5.0);
+                        settings_number_row(ui, t("4 位全中"), &mut four_first_full, "$", 5.0);
                         settings_number_row(
                             ui,
-                            "前 3 位",
+                            t("前 3 位"),
                             &mut four_first_three,
                             "$",
                             1.0,
                         );
-                        settings_number_row(ui, "前 2 位", &mut four_first_two, "$", 1.0);
-                        settings_number_row(ui, "前 1 位", &mut four_first_last, "$", 1.0);
+                        settings_number_row(ui, t("前 2 位"), &mut four_first_two, "$", 1.0);
+                        settings_number_row(ui, t("前 1 位"), &mut four_first_last, "$", 1.0);
                         ui.add_space(8.0);
                         ui.label(
-                            RichText::new("Billete · 4 位数二标")
+                            RichText::new(t("Billete · 4 位数二标"))
                                 .size(11.5)
                                 .strong()
                                 .color(TEAL),
                         );
-                        settings_number_row(ui, "4 位全中", &mut four_second_full, "$", 5.0);
+                        settings_number_row(ui, t("4 位全中"), &mut four_second_full, "$", 5.0);
                         settings_number_row(
                             ui,
-                            "前 3 位",
+                            t("前 3 位"),
                             &mut four_second_three,
                             "$",
                             1.0,
                         );
-                        settings_number_row(ui, "前 2 位", &mut four_second_two, "$", 1.0);
+                        settings_number_row(ui, t("前 2 位"), &mut four_second_two, "$", 1.0);
                         ui.add_space(8.0);
                         ui.label(
-                            RichText::new("Billete · 4 位数三标")
+                            RichText::new(t("Billete · 4 位数三标"))
                                 .size(11.5)
                                 .strong()
                                 .color(BLUE),
                         );
-                        settings_number_row(ui, "4 位全中", &mut four_third_full, "$", 5.0);
+                        settings_number_row(ui, t("4 位全中"), &mut four_third_full, "$", 5.0);
                         settings_number_row(
                             ui,
-                            "前 3 位",
+                            t("前 3 位"),
                             &mut four_third_three,
                             "$",
                             1.0,
                         );
-                        settings_number_row(ui, "前 2 位", &mut four_third_two, "$", 1.0);
+                        settings_number_row(ui, t("前 2 位"), &mut four_third_two, "$", 1.0);
                     });
             },
         );
@@ -7141,7 +7286,7 @@ impl App {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
-                            ui.label(RichText::new("云同步").size(14.0).strong().color(INK));
+                            ui.label(RichText::new(t("云同步")).size(14.0).strong().color(INK));
                             ui.label(
                                 RichText::new(status.summary()).size(11.0).color(MUTED),
                             );
@@ -7155,15 +7300,15 @@ impl App {
                                 TEAL
                             };
                             let label = if enabled && status.configured {
-                                "● 已启用"
+                                t("● 已启用")
                             } else {
-                                "○ 未启用"
+                                t("○ 未启用")
                             };
                             ui.label(RichText::new(label).size(11.0).color(color));
                         });
                     });
                     ui.add_space(10.0);
-                    field_label(ui, "服务器地址");
+                    field_label(ui, t("服务器地址"));
                     soft_text_field_styled(
                         ui,
                         egui::Id::new("sync_url"),
@@ -7173,18 +7318,18 @@ impl App {
                         FieldStyle::new().height(38.0).text_size(12.0),
                     );
                     ui.add_space(8.0);
-                    field_label(ui, "同步令牌");
+                    field_label(ui, t("同步令牌"));
                     soft_text_field_styled(
                         ui,
                         egui::Id::new("sync_token"),
                         &mut token,
-                        "在 cloudflare/.dev.vars 的 SYNC_TOKEN",
+                        t("在 cloudflare/.dev.vars 的 SYNC_TOKEN"),
                         true,
                         FieldStyle::new().height(38.0).text_size(12.0),
                     );
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
-                        let toggle = if enabled { "关闭同步" } else { "启用同步" };
+                        let toggle = if enabled { t("关闭同步") } else { t("启用同步") };
                         if ui
                             .add(
                                 egui::Button::new(
@@ -7201,7 +7346,7 @@ impl App {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("立即同步").size(12.0).color(TEAL),
+                                    RichText::new(t("立即同步")).size(12.0).color(TEAL),
                                 )
                                 .fill(SURFACE)
                                 .stroke(Stroke::new(1.0_f32, TEAL))
@@ -7217,14 +7362,14 @@ impl App {
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(format!("{} 行被云端反复拒收", status.dead))
+                                RichText::new(crate::tf!("{} 行被云端反复拒收", status.dead))
                                     .size(11.0)
                                     .color(CORAL),
                             );
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("重试死信").size(11.0).color(CORAL),
+                                        RichText::new(t("重试死信")).size(11.0).color(CORAL),
                                     )
                                     .fill(SURFACE)
                                     .stroke(Stroke::new(1.0_f32, CORAL))
@@ -7256,22 +7401,22 @@ impl App {
                     );
                 }
                 self.toast = Some(if self.sync_token.trim().is_empty() {
-                    "云同步已保存，但还缺令牌".to_owned()
+                    t("云同步已保存，但还缺令牌").to_owned()
                 } else if self.sync_enabled {
-                    "云同步已开启，正在后台推送".to_owned()
+                    t("云同步已开启，正在后台推送").to_owned()
                 } else {
-                    "云同步已关闭".to_owned()
+                    t("云同步已关闭").to_owned()
                 });
                 self.sync.wake();
             }
             if push_now {
                 self.sync.sync_now();
-                self.toast = Some("正在推送并拉取…".to_owned());
+                self.toast = Some(t("正在推送并拉取…").to_owned());
             }
             if retry_dead {
                 let moved = sync::retry_dead_letters(&database_path());
                 self.sync.wake();
-                self.toast = Some(format!("已把 {moved} 行死信放回队列"));
+                self.toast = Some(crate::tf!("已把 {moved} 行死信放回队列", moved));
             }
         }
         ui.add_space(20.0);
@@ -7448,7 +7593,7 @@ impl App {
                             );
                             hairline(225.0);
                             text(20.0, 256.0, "Numero", 20.0, INK, Align2::LEFT_CENTER);
-                            text(120.0, 256.0, "Cantidad", 20.0, INK, Align2::LEFT_CENTER);
+                            text(120.0, 256.0, t("数量"), 20.0, INK, Align2::LEFT_CENTER);
                             text(316.0, 256.0, "Subtotal", 20.0, INK, Align2::RIGHT_CENTER);
 
                             let mut total_qty = 0u32;
@@ -7490,7 +7635,7 @@ impl App {
                             }
                             let tail = |v: f32| v + extra;
                             hairline(tail(387.0));
-                            text(20.0, tail(410.0), "Total", 20.0, INK, Align2::LEFT_CENTER);
+                            text(20.0, tail(410.0), t("合计"), 20.0, INK, Align2::LEFT_CENTER);
                             text(
                                 137.0,
                                 tail(410.0),
@@ -7557,7 +7702,7 @@ impl App {
         let order = self.orders[index].clone();
         let mut open = true;
         let mut print_clicked = false;
-        dialog_window("打印小票")
+        dialog_window(t("打印小票"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -7575,7 +7720,7 @@ impl App {
                     .add_sized(
                         [ui.available_width(), 36.0],
                         egui::Button::new(
-                            RichText::new("打印")
+                            RichText::new(t("打印"))
                                 .size(13.0)
                                 .strong()
                                 .color(Color32::WHITE),
@@ -7609,7 +7754,7 @@ impl App {
         let mut open = true;
         let mut save = false;
         let mut tickets = self.edit_tickets.clone();
-        dialog_window(format!("修改落单 {order_id}"))
+        dialog_window(crate::tf!("修改落单 {order_id}", order_id))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -7617,7 +7762,7 @@ impl App {
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.label(
-                    RichText::new("修改号码和数量")
+                    RichText::new(t("修改号码和数量"))
                         .size(15.0)
                         .strong()
                         .color(INK),
@@ -7640,7 +7785,7 @@ impl App {
                                     false,
                                     FieldStyle::new().width(120.0).height(30.0).mono_size(14.0).numeric(),
                                 );
-                                ui.label(RichText::new("数量").size(10.5).color(MUTED));
+                                ui.label(RichText::new(t("数量")).size(10.5).color(MUTED));
                                 ui.add(
                                     egui::DragValue::new(&mut ticket.quantity)
                                         .range(1..=999)
@@ -7654,7 +7799,7 @@ impl App {
                     .add_sized(
                         [ui.available_width(), 36.0],
                         egui::Button::new(
-                            RichText::new("保存修改")
+                            RichText::new(t("保存修改"))
                                 .size(13.0)
                                 .strong()
                                 .color(Color32::WHITE),
@@ -7687,7 +7832,7 @@ impl App {
                     .sum();
                 order.commission = order.total * self.rules.seller_commission;
             }
-            self.toast = Some("落单已修改".to_owned());
+            self.toast = Some(t("落单已修改").to_owned());
             self.editing_order = None;
         }
         if !open {
@@ -7711,7 +7856,7 @@ impl App {
             .inner_margin(Margin::same(16))
             .show(ui, |ui| {
                 ui.set_width(width - 32.0);
-                ui.label(RichText::new("打印设备").size(15.0).strong().color(INK));
+                ui.label(RichText::new(t("打印设备")).size(15.0).strong().color(INK));
                 ui.add_space(10.0);
 
                 // ── 当前连接状态 ──────────────────────────────────────────
@@ -7722,27 +7867,27 @@ impl App {
                     .show(ui, |ui| {
                         if connected.is_empty() {
                             ui.label(
-                                RichText::new("尚未连接打印设备")
+                                RichText::new(t("尚未连接打印设备"))
                                     .size(14.0)
                                     .strong()
                                     .color(INK),
                             );
                             ui.add_space(4.0);
                             ui.label(
-                                RichText::new("连接后才能打印落单记录里的小票")
+                                RichText::new(t("连接后才能打印落单记录里的小票"))
                                     .size(11.5)
                                     .color(MUTED),
                             );
                         } else {
                             ui.label(
-                                RichText::new(format!("已连接：{connected}"))
+                                RichText::new(crate::tf!("已连接：{connected}", td(&connected)))
                                     .size(14.0)
                                     .strong()
                                     .color(INK),
                             );
                             ui.add_space(4.0);
                             ui.label(
-                                RichText::new("可以打印落单记录里的小票了")
+                                RichText::new(t("可以打印落单记录里的小票了"))
                                     .size(11.5)
                                     .color(MUTED),
                             );
@@ -7751,7 +7896,7 @@ impl App {
                                 .add_sized(
                                     [ui.available_width(), 32.0],
                                     egui::Button::new(
-                                        RichText::new("断开连接").size(12.5).color(CORAL),
+                                        RichText::new(t("断开连接")).size(12.5).color(CORAL),
                                     )
                                     .fill(SURFACE)
                                     .corner_radius(7.0),
@@ -7764,10 +7909,10 @@ impl App {
                     });
 
                 ui.add_space(16.0);
-                ui.label(RichText::new("可选设备").size(13.0).strong().color(INK));
+                ui.label(RichText::new(t("可选设备")).size(13.0).strong().color(INK));
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new("请先在系统蓝牙中完成配对，再在此连接。")
+                    RichText::new(t("请先在系统蓝牙中完成配对，再在此连接。"))
                         .size(11.0)
                         .color(MUTED),
                 );
@@ -7781,14 +7926,14 @@ impl App {
                         .inner_margin(Margin::symmetric(12, 9))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(*name).size(12.5).color(INK));
+                                ui.label(RichText::new(td(name)).size(12.5).color(INK));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if is_current {
-                                        ui.label(RichText::new("使用中").size(11.0).color(TEAL));
+                                        ui.label(RichText::new(t("使用中")).size(11.0).color(TEAL));
                                     } else if ui
                                         .add(
                                             egui::Button::new(
-                                                RichText::new("连接").size(11.5).color(Color32::WHITE),
+                                                RichText::new(t("连接")).size(11.5).color(Color32::WHITE),
                                             )
                                             .fill(BLUE)
                                             .corner_radius(6.0),
@@ -7808,7 +7953,7 @@ impl App {
                     .add_sized(
                         [ui.available_width(), 34.0],
                         egui::Button::new(
-                            RichText::new("打开系统蓝牙设置").size(12.0).strong(),
+                            RichText::new(t("打开系统蓝牙设置")).size(12.0).strong(),
                         )
                         .corner_radius(7.0),
                     )
@@ -7820,11 +7965,11 @@ impl App {
 
         if let Some(name) = connect_to {
             self.rules.printer_device = name.clone();
-            self.toast = Some(format!("已连接打印设备：{name}"));
+            self.toast = Some(crate::tf!("已连接打印设备：{name}", td(&name)));
         }
         if disconnect {
             self.rules.printer_device.clear();
-            self.toast = Some("已断开打印设备".to_owned());
+            self.toast = Some(t("已断开打印设备").to_owned());
         }
         if open_settings {
             self.open_bluetooth_settings();
@@ -7836,7 +7981,7 @@ impl App {
         {
             // Android 端提示用户到系统设置里配对（真实跳转需 JNI intent，
             // 当前仅做界面流程演示，不改动底层蓝牙栈）。
-            self.toast = Some("请在系统设置 → 蓝牙中完成打印机配对".to_owned());
+            self.toast = Some(t("请在系统设置 → 蓝牙中完成打印机配对").to_owned());
         }
         #[cfg(not(target_os = "android"))]
         {
@@ -8091,9 +8236,9 @@ impl App {
                 .arg("/p")
                 .arg(&path)
                 .spawn();
-            self.toast = Some("小票已发送到系统默认打印机".to_owned());
+            self.toast = Some(t("小票已发送到系统默认打印机").to_owned());
         } else {
-            self.toast = Some("打印内容生成失败".to_owned());
+            self.toast = Some(t("打印内容生成失败").to_owned());
         }
     }
 
@@ -8258,6 +8403,7 @@ fn record_sync_changes(
                 "total": order.total,
                 "commission": order.commission,
                 "redeemed": order.redeemed as i64,
+                "voided": order.voided as i64,
                 "updated_at": now,
             }),
         );
@@ -8317,6 +8463,7 @@ fn record_sync_changes(
                 "total": old.total,
                 "commission": old.commission,
                 "redeemed": old.redeemed as i64,
+                "voided": old.voided as i64,
                 "updated_at": now,
                 "deleted": 1,
             }),
@@ -8620,7 +8767,7 @@ fn rules_json(rules: &Rules) -> String {
 /// 1: 最初的结构（orders / tickets / sellers / stores / settings / outbox）
 /// 2: 同步重试与死信（outbox.attempts / last_error、sync_dead_letter）、
 ///    拉取游标与行版本（sync_state / sync_row_version）
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 fn init_schema(connection: &Connection) {
     // WAL keeps the (now rare) rewrite off the render thread's critical path:
@@ -8638,7 +8785,8 @@ fn init_schema(connection: &Connection) {
             customer TEXT NOT NULL,
             total REAL NOT NULL,
             commission REAL NOT NULL,
-            redeemed INTEGER NOT NULL
+            redeemed INTEGER NOT NULL,
+            voided INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS tickets(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -8764,6 +8912,10 @@ fn migrate(connection: &Connection) {
             );
             CREATE INDEX IF NOT EXISTS idx_row_version_pk ON sync_row_version(tbl, pk);",
         );
+    }
+    if from < 3 {
+        // 软删除：作废的单仍留在 orders 里，用 voided 标记，区别于同步墓碑 deleted。
+        ensure_column(connection, "orders", "voided", "INTEGER NOT NULL DEFAULT 0");
     }
     let _ = connection.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"));
     let _ = connection.execute_batch("COMMIT");
@@ -8942,7 +9094,7 @@ fn license_reason(row: Option<&LicenseRow>, today_text: &str) -> Option<LicenseR
     // 「停用」优先于日期：后台按下停用就立刻挡人，不用等到期。
     if !row.active {
         return Some(LicenseReason {
-            text: "账号已停用，请联系管理员".to_string(),
+            text: t("账号已停用，请联系管理员").to_string(),
             hard_stop: true,
         });
     }
@@ -8950,10 +9102,7 @@ fn license_reason(row: Option<&LicenseRow>, today_text: &str) -> Option<LicenseR
     if let Some(end) = parse_license_date(&row.license_end) {
         if today > days_from_civil(end) {
             return Some(LicenseReason {
-                text: format!(
-                    "账号已于 {} 到期，请联系管理员续期",
-                    row.license_end.trim()
-                ),
+                text: crate::tf!("账号已于 {} 到期，请联系管理员续期", row.license_end.trim()),
                 hard_stop: false,
             });
         }
@@ -8961,7 +9110,7 @@ fn license_reason(row: Option<&LicenseRow>, today_text: &str) -> Option<LicenseR
     if let Some(start) = parse_license_date(&row.license_start) {
         if today < days_from_civil(start) {
             return Some(LicenseReason {
-                text: format!("账号未生效（{} 起可用）", row.license_start.trim()),
+                text: crate::tf!("账号未生效（{} 起可用）", row.license_start.trim()),
                 hard_stop: false,
             });
         }
@@ -9279,12 +9428,15 @@ fn load_rules(connection: &Connection, rules: &mut Rules) {
 }
 
 fn load_orders(connection: &Connection, orders: &mut Vec<Order>) {
-    let mut statement = connection
-        .prepare(
-            "SELECT id, date, seller, customer, total, commission, redeemed
-             FROM orders ORDER BY rowid DESC",
-        )
-        .ok();
+    let has_voided = table_has_column(connection, "orders", "voided");
+    let select = if has_voided {
+        "SELECT id, date, seller, customer, total, commission, redeemed, voided
+         FROM orders ORDER BY rowid DESC"
+    } else {
+        "SELECT id, date, seller, customer, total, commission, redeemed, 0 AS voided
+         FROM orders ORDER BY rowid DESC"
+    };
+    let mut statement = connection.prepare(select).ok();
     let Some(statement) = statement.as_mut() else {
         return;
     };
@@ -9298,13 +9450,14 @@ fn load_orders(connection: &Connection, orders: &mut Vec<Order>) {
                 row.get::<_, f64>(4)?,
                 row.get::<_, f64>(5)?,
                 row.get::<_, i64>(6)? != 0,
+                row.get::<_, i64>(7)? != 0,
             ))
         })
         .ok();
     let Some(rows) = rows else { return };
     let mut loaded = Vec::new();
     for row in rows.flatten() {
-        let (id, date, seller, customer, total, commission, redeemed) = row;
+        let (id, date, seller, customer, total, commission, redeemed, voided) = row;
         let tickets = load_tickets(connection, &id);
         loaded.push(Order {
             id,
@@ -9315,6 +9468,7 @@ fn load_orders(connection: &Connection, orders: &mut Vec<Order>) {
             total,
             commission,
             redeemed,
+            voided,
         });
     }
     if !loaded.is_empty() {
@@ -9411,6 +9565,63 @@ fn load_linked_sellers(connection: &Connection, fallback_rate: f64) -> Option<Ve
         });
     }
     Some(sellers)
+}
+
+/// 后台把会员同步成 `accounts`（含 store 门店字段）。汇总页/月度页/个人销售页
+/// 的店铺下拉直接读这里的不重复门店，跟后台会员的门店保持一致；只有本机还没
+/// 拿到任何账号数据（新装未同步）时才退回旧的本地 stores 表。
+/// 本地 stores 表仅用于补齐「店长 / 到期 / 月销售」这些后台会员没有的展示字段。
+fn load_linked_stores(connection: &Connection) -> Option<Vec<Store>> {
+    let account_rows: i64 = connection
+        .query_row("SELECT COUNT(*) FROM accounts", [], |row| row.get(0))
+        .ok()?;
+    if account_rows == 0 {
+        return None;
+    }
+    let mut local: Vec<Store> = Vec::new();
+    if let Ok(mut statement) =
+        connection.prepare("SELECT name, manager, license_end, monthly_sales FROM stores")
+    {
+        if let Ok(rows) = statement.query_map([], |row| {
+            Ok(Store {
+                name: row.get(0)?,
+                manager: row.get(1)?,
+                license_end: row.get(2)?,
+                monthly_sales: row.get(3)?,
+            })
+        }) {
+            local.extend(rows.flatten());
+        }
+    }
+    let mut names: Vec<String> = Vec::new();
+    let mut statement = connection
+        .prepare("SELECT DISTINCT TRIM(store) FROM accounts WHERE TRIM(store) <> '' ORDER BY 1")
+        .ok()?;
+    if let Ok(rows) = statement.query_map([], |row| row.get::<_, String>(0)) {
+        for name in rows.flatten() {
+            let name = name.trim().to_owned();
+            if !name.is_empty() && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    Some(
+        names
+            .into_iter()
+            .map(|name| {
+                local
+                    .iter()
+                    .find(|store| store.name == name)
+                    .cloned()
+                    .unwrap_or(Store {
+                        name,
+                        manager: String::new(),
+                        license_end: String::new(),
+                        monthly_sales: 0.0,
+                    })
+            })
+            .collect(),
+    )
 }
 
 fn load_sellers(connection: &Connection, sellers: &mut Vec<Seller>) {
@@ -9667,6 +9878,8 @@ fn dialog_window(title: impl Into<egui::WidgetText>) -> egui::Window<'static> {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 每帧先用当前语言刷新线程局部；切换语言后下一帧所有文案立即跟随。
+        i18n::set_current(self.language);
         // 服务器登录校验结果：通过才放行，断网/账号被删都停在登录页。
         if self.auth_pending || self.login_rx.is_some() {
             self.poll_login();
@@ -9679,18 +9892,18 @@ impl eframe::App for App {
                 sync::Event::Failed(err) => {
                     if err != self.sync_last_error {
                         self.sync_last_error = err.clone();
-                        self.toast = Some(format!("云同步失败：{err}"));
+                        self.toast = Some(crate::tf!("云同步失败：{err}", err));
                     }
                 }
                 sync::Event::Pushed => self.sync_last_error.clear(),
                 sync::Event::Pulled(rows) => {
                     self.sync_last_error.clear();
-                    self.toast = Some(format!("已从云端拉取 {rows} 行"));
+                    self.toast = Some(crate::tf!("已从云端拉取 {rows} 行", rows));
                     // 事件本身就说明本地库被改过：直接重载，别等 revision 比对。
                     self.reload_from_db();
                 }
                 sync::Event::DeadLettered(count) => {
-                    self.toast = Some(format!("{count} 行同步失败已转入死信，可在设置页重试"));
+                    self.toast = Some(crate::tf!("{count} 行同步失败已转入死信，可在设置页重试", count));
                 }
             }
         }
@@ -9793,9 +10006,7 @@ impl eframe::App for App {
                             .corner_radius(8.0)
                             .show(ui, |ui| {
                                 ui.label(
-                                    RichText::new(format!(
-                                        "只读模式 · {reason}\n可查看数据、切换页面，但不能落单、开奖或修改资料"
-                                    ))
+                                    RichText::new(crate::tf!("只读模式 · {reason}\n可查看数据、切换页面，但不能落单、开奖或修改资料", reason))
                                     .color(Color32::from_rgb(120, 72, 12)),
                                 );
                             });
@@ -9873,6 +10084,7 @@ impl eframe::App for App {
         self.logout_window(ctx);
         self.print_connect_window(ctx);
         self.lock_confirm_window(ctx);
+        self.language_window(ctx);
         self.handle_screenshot(ctx);
 
         #[cfg(target_os = "android")]
@@ -9991,6 +10203,7 @@ fn seed_orders(rules: &Rules) -> Vec<Order> {
             total,
             commission: total * rules.seller_commission,
             redeemed,
+            voided: false,
         });
     }
     orders
@@ -10165,16 +10378,16 @@ fn seller_summary_panel(ui: &mut egui::Ui, rows: &[SellerRow]) {
         .corner_radius(8.0)
         .inner_margin(Margin::same(16))
         .show(ui, |ui| {
-            section_heading(ui, "今日销售汇总", "按销售人员");
+            section_heading(ui, t("今日销售汇总"), t("按销售人员"));
             ui.add_space(10.0);
             Grid::new("seller_summary")
                 .num_columns(3)
                 .spacing([16.0, 9.0])
                 .striped(true)
                 .show(ui, |ui| {
-                    table_header(ui, "销售人员");
-                    table_header(ui, "落单");
-                    table_header(ui, "佣金");
+                    table_header(ui, t("销售人员"));
+                    table_header(ui, t("落单"));
+                    table_header(ui, t("佣金"));
                     ui.end_row();
                     for row in rows {
                         ui.allocate_ui_with_layout(
@@ -10190,7 +10403,7 @@ fn seller_summary_panel(ui: &mut egui::Ui, rows: &[SellerRow]) {
                         );
                         ui.vertical(|ui| {
                             ui.label(
-                                RichText::new(format!("{} 单", row.count))
+                                RichText::new(crate::tf!("{} 单", row.count))
                                     .size(11.5)
                                     .color(INK),
                             );
@@ -10211,7 +10424,7 @@ fn recent_orders_panel(ui: &mut egui::Ui, orders: &[Order]) -> Option<String> {
         .corner_radius(8.0)
         .inner_margin(Margin::same(16))
         .show(ui, |ui| {
-            section_heading(ui, "最近落单", "最新 5 笔");
+            section_heading(ui, t("最近落单"), t("最新 5 笔"));
             ui.add_space(8.0);
             for (index, order) in orders.iter().take(5).enumerate() {
                 let response = ui
@@ -10219,7 +10432,7 @@ fn recent_orders_panel(ui: &mut egui::Ui, orders: &[Order]) -> Option<String> {
                         ui.vertical(|ui| {
                             ui.label(RichText::new(&order.id).size(12.0).strong().color(INK));
                             ui.label(
-                                RichText::new(format!(
+                                RichText::new(crate::tf!(
                                     "{} · {} 项",
                                     order.seller,
                                     order.tickets.len()
@@ -10297,7 +10510,7 @@ fn sales_chart(ui: &mut egui::Ui, orders: &[Order]) {
         .corner_radius(8.0)
         .inner_margin(Margin::same(16))
         .show(ui, |ui| {
-            section_heading(ui, "近 7 天走势", "每日销售额");
+            section_heading(ui, t("近 7 天走势"), t("每日销售额"));
             ui.add_space(10.0);
             let values = [
                 58.0,
@@ -10308,7 +10521,7 @@ fn sales_chart(ui: &mut egui::Ui, orders: &[Order]) {
                 76.0,
                 orders.iter().map(|o| o.total).sum::<f64>(),
             ];
-            let labels = ["四", "五", "六", "日", "一", "二", "今"];
+            let labels = [t("四"), t("五"), t("六"), t("日"), t("一"), t("二"), t("今")];
             let height = 160.0;
             let (rect, _) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
@@ -10426,9 +10639,9 @@ fn batch_check(ui: &mut egui::Ui, checked: bool) -> bool {
 
 fn status_pill(ui: &mut egui::Ui, redeemed: bool) {
     let (text, color, background) = if redeemed {
-        ("已兑奖", TEAL, TEAL_SOFT)
+        (t("已兑奖"), TEAL, TEAL_SOFT)
     } else {
-        ("未兑奖", CORAL, CORAL_SOFT)
+        (t("未兑奖"), CORAL, CORAL_SOFT)
     };
     Frame::new()
         .fill(background)
@@ -10436,6 +10649,17 @@ fn status_pill(ui: &mut egui::Ui, redeemed: bool) {
         .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.label(RichText::new(text).size(9.5).strong().color(color));
+        });
+}
+
+/// 作废单的「已删除」状态：留在列表留痕，灰底红字，和兑奖状态并列显示。
+fn voided_pill(ui: &mut egui::Ui) {
+    Frame::new()
+        .fill(Color32::from_rgb(232, 232, 232))
+        .corner_radius(10.0)
+        .inner_margin(Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.label(RichText::new(t("已删除")).size(9.5).strong().color(Color32::from_rgb(120, 120, 120)));
         });
 }
 
@@ -11189,7 +11413,7 @@ fn select_field(
     painter.text(
         Pos2::new(rect.left() + 14.0, rect.center().y),
         Align2::LEFT_CENTER,
-        value.as_str(),
+        td(value).as_str(),
         FontId::proportional(13.5),
         if dim { MUTED } else { INK },
     );
@@ -11221,7 +11445,7 @@ fn select_field(
                 .show(ui, |ui| {
                     for option in options {
                         if ui
-                            .selectable_label(value == option, RichText::new(option).size(13.0))
+                            .selectable_label(value == option, RichText::new(td(option)).size(13.0))
                             .clicked()
                         {
                             *value = option.clone();
@@ -11308,9 +11532,9 @@ fn people_rows_for(rules: &Rules, orders: &[Order], date: &str, seller: &str) ->
             total: plain(order.total),
             winnings: num(rules_order_winnings(rules, order)),
             redeemed: if order.redeemed {
-                "已兑奖".to_owned()
+                t("已兑奖").to_owned()
             } else {
-                "未中奖".to_owned()
+                t("未中奖").to_owned()
             },
             time: short_order_time(&order.date),
         })
@@ -11349,7 +11573,7 @@ fn people_select_field(
     painter.text(
         Pos2::new(rect.left() + 36.0, rect.center().y),
         Align2::LEFT_CENTER,
-        value.as_str(),
+        td(value).as_str(),
         FontId::proportional(15.0),
         text_color,
     );
@@ -11379,11 +11603,11 @@ fn people_select_field(
                 .max_height(260.0)
                 .show(ui, |ui| {
                     if options.is_empty() {
-                        ui.label(RichText::new("暂无可选项").size(13.0).color(MUTED));
+                        ui.label(RichText::new(t("暂无可选项")).size(13.0).color(MUTED));
                     }
                     for option in options {
                         if ui
-                            .selectable_label(value == option, RichText::new(option).size(13.0))
+                            .selectable_label(value == option, RichText::new(td(option)).size(13.0))
                             .clicked()
                         {
                             *value = option.clone();
@@ -11400,7 +11624,7 @@ fn paint_people_summary_strip(ui: &mut egui::Ui, width: f32, date: &str, sorteo:
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let painter = ui.painter().clone();
     let line = Color32::from_rgb(184, 180, 181);
-    let cells = ["Fecha", date, "Sorteo", sorteo];
+    let cells = [t("日期"), date, t("期数"), sorteo];
     let cw = width / 4.0;
     for (index, text) in cells.iter().enumerate() {
         let left = rect.left() + cw * index as f32;
@@ -11453,7 +11677,7 @@ fn paint_people_orders_table(ui: &mut egui::Ui, rows: &[PeopleRow], viewport: f3
         painter.text(
             cell.center(),
             Align2::CENTER_CENTER,
-            *title,
+            t(*title),
             FontId::proportional(15.0),
             Color32::from_rgb(20, 20, 20),
         );
@@ -11558,7 +11782,7 @@ fn paint_people_orders_table(ui: &mut egui::Ui, rows: &[PeopleRow], viewport: f3
                 text_rect.center().y,
             ),
             Align2::CENTER_CENTER,
-            "暂无落单记录",
+            t("暂无落单记录"),
             FontId::proportional(15.0),
             MUTED,
         );
@@ -12311,7 +12535,7 @@ mod field_tests {
                         ui,
                         egui::Id::new("user"),
                         user,
-                        "用户名",
+                        t("用户名"),
                         false,
                         FieldStyle::new().height(40.0),
                     );
@@ -12320,7 +12544,7 @@ mod field_tests {
                         ui,
                         egui::Id::new("pass"),
                         pass,
-                        "密码",
+                        t("密码"),
                         true,
                         FieldStyle::new().width(200.0).height(34.0),
                     );
@@ -12429,12 +12653,12 @@ mod field_tests {
 /// 截止时间完全以管理员设置的锁单时刻为准，不再有固定的 15:00 开奖。
 fn countdown_badge(rules: &Rules, now_secs: i64) -> Option<String> {
     if order_lock_reason(rules, now_secs).is_some() {
-        return Some("已锁单".to_owned());
+        return Some(t("已锁单").to_owned());
     }
     if let Some(badge) = lock_time_badge(rules) {
         return Some(badge);
     }
-    Some("未开设新期".to_owned())
+    Some(t("未开设新期").to_owned())
 }
 
 /// 唯一的下单窗口判定：管理员设置的锁单时刻是唯一权威截止时间。
@@ -12446,7 +12670,7 @@ fn ordering_block_reason(rules: &Rules, now_secs: i64) -> Option<String> {
         return Some(reason);
     }
     if parse_lock_datetime(&rules.order_lock_at).is_none() {
-        return Some("尚未开设新期（未设置锁单时间）".to_owned());
+        return Some(t("尚未开设新期（未设置锁单时间）").to_owned());
     }
     None
 }
@@ -12659,8 +12883,8 @@ fn draw_winners_detail(ctx: &egui::Context, draw: &DrawRecord) -> bool {
 
             // 2 位数 / 4 位数限制
             let label_y = 78.0_f32;
-            painter.text(at(24.0, label_y), Align2::LEFT_TOP, "2位数限制", font(13.0), MUTED);
-            painter.text(at(214.0, label_y), Align2::LEFT_TOP, "4 位数限制", font(13.0), MUTED);
+            painter.text(at(24.0, label_y), Align2::LEFT_TOP, t("2位数限制"), font(13.0), MUTED);
+            painter.text(at(214.0, label_y), Align2::LEFT_TOP, t("4 位数限制"), font(13.0), MUTED);
             painter.text(
                 at(24.0, label_y + 22.0),
                 Align2::LEFT_TOP,
@@ -12684,7 +12908,7 @@ fn draw_winners_detail(ctx: &egui::Context, draw: &DrawRecord) -> bool {
 
             // 锁单时间
             let lock_y = 158.0_f32;
-            painter.text(at(24.0, lock_y), Align2::LEFT_TOP, "锁单时间:", font(16.0), INK);
+            painter.text(at(24.0, lock_y), Align2::LEFT_TOP, t("锁单时间:"), font(16.0), INK);
             let field_y = lock_y + 28.0;
             let (date_text, time_text) = match draw.lock_at.split_once(' ') {
                 Some((d, t)) => (d.to_owned(), t.to_owned()),
@@ -12700,14 +12924,14 @@ fn draw_winners_detail(ctx: &egui::Context, draw: &DrawRecord) -> bool {
             draw_field(200.0, 92.0, &time_text);
             let confirm_rect = Rect::from_min_size(at(300.0, field_y), Vec2::new(px(78.0), px(44.0)));
             painter.rect_filled(confirm_rect, px(5.0), BLUE);
-            painter.text(confirm_rect.center(), Align2::CENTER_CENTER, "确认", font(14.0), Color32::WHITE);
+            painter.text(confirm_rect.center(), Align2::CENTER_CENTER, t("确认"), font(14.0), Color32::WHITE);
 
             // 中奖号码 (nacional)
             let prize_y = 250.0_f32;
             painter.text(
                 at(24.0, prize_y),
                 Align2::LEFT_TOP,
-                "中奖号码: (nacional)",
+                t("中奖号码: (nacional)"),
                 font(17.0),
                 CORAL,
             );
@@ -12715,7 +12939,7 @@ fn draw_winners_detail(ctx: &egui::Context, draw: &DrawRecord) -> bool {
             let col_w = 118.0_f32;
             let row_h = 44.0_f32;
             let table_left = 24.0_f32;
-            for (col, label) in ["一标", "二标", "三标"].iter().enumerate() {
+            for (col, label) in [t("一标"), t("二标"), t("三标")].iter().enumerate() {
                 let cell = Rect::from_min_size(
                     at(table_left + col as f32 * col_w, table_top),
                     Vec2::new(px(col_w), px(row_h)),
@@ -12739,11 +12963,11 @@ fn draw_winners_detail(ctx: &egui::Context, draw: &DrawRecord) -> bool {
                 Vec2::new(px(78.0), px(44.0)),
             );
             painter.rect_filled(prize_confirm, px(5.0), BLUE);
-            painter.text(prize_confirm.center(), Align2::CENTER_CENTER, "确认", font(14.0), Color32::WHITE);
+            painter.text(prize_confirm.center(), Align2::CENTER_CENTER, t("确认"), font(14.0), Color32::WHITE);
 
             // 锁特别号码
             let locked_y = table_top + row_h * 2.0 + 84.0;
-            painter.text(at(24.0, locked_y), Align2::LEFT_TOP, "锁特别号码:", font(16.0), INK);
+            painter.text(at(24.0, locked_y), Align2::LEFT_TOP, t("锁特别号码:"), font(16.0), INK);
             let plus_rect = Rect::from_min_size(at(300.0, locked_y - 4.0), Vec2::new(px(78.0), px(44.0)));
             painter.rect_filled(plus_rect, px(5.0), BLUE);
             painter.text(plus_rect.center(), Align2::CENTER_CENTER, "+", font(24.0), Color32::WHITE);
@@ -12825,13 +13049,13 @@ fn draw_lock_picker(ctx: &egui::Context, state: &mut LockPickerState) -> Option<
                 painter.text(
                     at(18.0, 20.0),
                     Align2::LEFT_CENTER,
-                    "选择日期",
+                    t("选择日期"),
                     font(12.0),
                     Color32::from_white_alpha(235),
                 );
-                let weekday = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
-                    [weekday_sunday0(state.sel_year, state.sel_month, state.sel_day) as usize];
-                let title = format!("{}月{}日{}", state.sel_month, state.sel_day, weekday);
+                let weekday = t(["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+                    [weekday_sunday0(state.sel_year, state.sel_month, state.sel_day) as usize]);
+                let title = crate::tf!("{}月{}日{}", state.sel_month, state.sel_day, td(weekday));
                 painter.text(
                     at(18.0, 60.0),
                     Align2::LEFT_CENTER,
@@ -12841,7 +13065,7 @@ fn draw_lock_picker(ctx: &egui::Context, state: &mut LockPickerState) -> Option<
                 );
 
                 // 年月标题 + 下拉小三角 + 上下月箭头。
-                let month_label = format!("{}年{}月", state.view_year, state.view_month);
+                let month_label = crate::tf!("{}年{}月", state.view_year, state.view_month);
                 painter.text(
                     at(20.0, 136.0),
                     Align2::LEFT_CENTER,
@@ -12936,11 +13160,11 @@ fn draw_lock_picker(ctx: &egui::Context, state: &mut LockPickerState) -> Option<
 
                 let grid_x = 16.0;
                 let col_w = (base_w - grid_x * 2.0) / 7.0;
-                for (col, name) in ["日", "一", "二", "三", "四", "五", "六"].iter().enumerate() {
+                for (col, name) in [t("日"), t("一"), t("二"), t("三"), t("四"), t("五"), t("六")].iter().enumerate() {
                     painter.text(
                         at(grid_x + (col as f32 + 0.5) * col_w, 172.0),
                         Align2::CENTER_CENTER,
-                        *name,
+                        t(*name),
                         font(12.0),
                         MUTED,
                     );
@@ -12992,7 +13216,7 @@ fn draw_lock_picker(ctx: &egui::Context, state: &mut LockPickerState) -> Option<
                 painter.text(
                     at(18.0, 20.0),
                     Align2::LEFT_CENTER,
-                    "选择时间",
+                    t("选择时间"),
                     font(12.0),
                     MUTED,
                 );
@@ -13000,8 +13224,8 @@ fn draw_lock_picker(ctx: &egui::Context, state: &mut LockPickerState) -> Option<
                 let pm_rect = rect_at(14.0, 62.0, 38.0, 28.0);
                 let pm = state.hour >= 12;
                 for (rect, label, active) in [
-                    (am_rect, "上午", !pm),
-                    (pm_rect, "下午", pm),
+                    (am_rect, t("上午"), !pm),
+                    (pm_rect, t("下午"), pm),
                 ] {
                     if active {
                         painter.rect_filled(rect, px(2.0), BLUE_SOFT);
@@ -13168,11 +13392,11 @@ fn draw_lock_picker(ctx: &egui::Context, state: &mut LockPickerState) -> Option<
             painter.text(
                 cancel_rect.center(),
                 Align2::CENTER_CENTER,
-                "取消",
+                t("取消"),
                 font(14.0),
                 BLUE,
             );
-            painter.text(ok_rect.center(), Align2::CENTER_CENTER, "确定", font(14.0), BLUE);
+            painter.text(ok_rect.center(), Align2::CENTER_CENTER, t("确定"), font(14.0), BLUE);
             if ui
                 .interact(cancel_rect, ui.id().with("lp_cancel"), Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -13228,10 +13452,10 @@ impl LockAction {
     fn confirm_text(&self) -> String {
         match self {
             LockAction::Save(value) => {
-                format!("确定把锁单时间设为 {value} 吗？\n到点后所有销售员都不能再落单。")
+                crate::tf!("确定把锁单时间设为 {value} 吗？\n到点后所有销售员都不能再落单。", value)
             }
-            LockAction::LockNow => "确定立即锁单吗？\n确认后所有销售员都不能再落单。".to_owned(),
-            LockAction::Unlock => "确定解除锁单吗？\n确认后恢复落单。".to_owned(),
+            LockAction::LockNow => t("确定立即锁单吗？\n确认后所有销售员都不能再落单。").to_owned(),
+            LockAction::Unlock => t("确定解除锁单吗？\n确认后恢复落单。").to_owned(),
         }
     }
 
@@ -13251,9 +13475,9 @@ impl LockAction {
     /// 确认后的提示文案。
     fn done_message(&self, value: &str) -> String {
         match self {
-            LockAction::Save(_) => format!("锁单时间已设为 {value}"),
-            LockAction::LockNow => "已立即锁单，不能再落单".to_owned(),
-            LockAction::Unlock => "已解除锁单".to_owned(),
+            LockAction::Save(_) => crate::tf!("锁单时间已设为 {value}", value),
+            LockAction::LockNow => t("已立即锁单，不能再落单").to_owned(),
+            LockAction::Unlock => t("已解除锁单").to_owned(),
         }
     }
 }
@@ -13265,7 +13489,7 @@ fn order_lock_reason(rules: &Rules, now_secs: i64) -> Option<String> {
     }
     let deadline = parse_lock_datetime(&rules.order_lock_at)?;
     if now_secs >= deadline {
-        Some(format!("已于 {} 锁单", rules.order_lock_at))
+        Some(crate::tf!("已于 {} 锁单", rules.order_lock_at))
     } else {
         None
     }
@@ -13309,8 +13533,9 @@ fn parse_ticket_entry(input: &str, kind: TicketKind) -> Result<(String, u32), St
         .collect();
     let parts: Vec<&str> = normalized.split('|').collect();
     let bad = || {
-        format!(
+        crate::tf!(
             "请输入 {expected} 位号码与节数，例如 {}",
+            expected,
             if expected == 2 { "12*3" } else { "5464*1" }
         )
     };
@@ -13323,7 +13548,7 @@ fn parse_ticket_entry(input: &str, kind: TicketKind) -> Result<(String, u32), St
         {
             match count.parse::<u32>() {
                 Ok(quantity) if quantity > 0 => Ok((number.to_string(), quantity)),
-                _ => Err("号码后的节数无效".to_owned()),
+                _ => Err(t("号码后的节数无效").to_owned()),
             }
         }
         [text] if text.len() >= expected && text.chars().all(|c| c.is_ascii_digit()) => {
@@ -13333,7 +13558,7 @@ fn parse_ticket_entry(input: &str, kind: TicketKind) -> Result<(String, u32), St
                 let (number, count) = text.split_at(expected);
                 match count.parse::<u32>() {
                     Ok(quantity) if quantity > 0 => Ok((number.to_owned(), quantity)),
-                    _ => Err("号码后的节数无效".to_owned()),
+                    _ => Err(t("号码后的节数无效").to_owned()),
                 }
             }
         }
@@ -13360,7 +13585,7 @@ fn order_countdown_seconds(rules: &Rules, now_secs: i64) -> i64 {
 /// 不再用 00:00:00 误导为「已锁单/已开奖」；已设置则照常显示剩余 HH:MM:SS。
 fn order_countdown_text(rules: &Rules, now_secs: i64) -> String {
     if parse_lock_datetime(&rules.order_lock_at).is_none() {
-        "未设".to_owned()
+        t("未设").to_owned()
     } else {
         seconds_clock_text(order_countdown_seconds(rules, now_secs))
     }
@@ -13374,7 +13599,7 @@ fn lock_time_badge(rules: &Rules) -> Option<String> {
     rules
         .order_lock_at
         .split_once(' ')
-        .map(|(_, time)| format!("{time} 锁单"))
+        .map(|(_, time)| crate::tf!("{time} 锁单", time))
 }
 
 /// `--draft 12*3,33*3,5464*1` seeds the order canvas for screenshot checks.
@@ -13413,19 +13638,19 @@ fn draft_argument() -> Vec<Ticket> {
         .collect()
 }
 
-/// Spanish weekday name for the current local date (1970-01-01 was a Thursday).
+/// 当前日期的星期名，按界面语言返回中 / 英 / 西三种写法。
+/// 1970-01-01 是周四，所以索引需要 +4。
 fn spanish_weekday() -> &'static str {
-    const DAYS: [&str; 7] = [
-        "domingo",
-        "lunes",
-        "martes",
-        "miércoles",
-        "jueves",
-        "viernes",
-        "sábado",
-    ];
+    const ZH: [&str; 7] = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
+    const EN: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const ES: [&str; 7] = ["domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado"];
     let days = now_local_seconds().div_euclid(86_400);
-    DAYS[(days + 4).rem_euclid(7) as usize]
+    let index = (days + 4).rem_euclid(7) as usize;
+    match i18n::current() {
+        Language::Chinese => ZH[index],
+        Language::English => EN[index],
+        Language::Spanish => ES[index],
+    }
 }
 
 /// `$ 0` for a whole amount, `$ 2.25` otherwise (matches the reference pad).
@@ -13699,6 +13924,7 @@ mod persist_tests {
             total: 0.25 * quantity as f64,
             commission: 0.0,
             redeemed: false,
+            voided: false,
         }
     }
 
@@ -13755,6 +13981,25 @@ mod persist_tests {
         assert!(orders[0].contains("\"deleted\":1"));
         assert_eq!(tickets.len(), 1);
         assert!(tickets[0].contains("\"deleted\":1"));
+    }
+
+    #[test]
+    fn voiding_an_order_emits_voided_upsert_not_tombstone() {
+        let connection = outbox_db();
+        let rules = Rules::default();
+        let mut order = sample_order("127-9004", 1);
+        let prev = PersistedState {
+            rules: rules.clone(),
+            orders: vec![order.clone()],
+            sellers: Vec::new(),
+            stores: Vec::new(),
+        };
+        order.voided = true;
+        record_sync_changes(&connection, Some(&prev), &rules, &[order], &[], &[], 1_700_000_000_700);
+        let orders = outbox_rows(&connection, "orders");
+        assert_eq!(orders.len(), 1);
+        assert!(orders[0].contains("\"voided\":1"), "作废单走普通 upsert");
+        assert!(!orders[0].contains("\"deleted\":1"), "不能推硬删除墓碑");
     }
 
     #[test]
@@ -14179,6 +14424,7 @@ mod receipt_tests {
             total: 0.75,
             commission: 0.375,
             redeemed: false,
+            voided: false,
         }
     }
 
@@ -14545,6 +14791,87 @@ mod linked_seller_tests {
         assert!((parse_commission_rate("-1", 0.5) - 0.5).abs() < 1e-9);
         assert!((parse_commission_rate("NaN", 0.5) - 0.5).abs() < 1e-9);
     }
+
+    #[test]
+    fn linked_stores_follow_backend_member_stores() {
+        let connection = memory_db();
+        add_account(&connection, "admin", "老板", "中心店", "admin", "0.5", 1, 0);
+        add_account(&connection, "c003", "红姐", "中心店", "employee", "0.2", 1, 1);
+        add_account(&connection, "c005", "小妹", "小街店", "employee", "0.2", 1, 2);
+        add_account(&connection, "c006", "阿杰", "老街店", "employee", "0.2", 1, 3);
+
+        // 本地还留着旧的种子店铺，联动后不能被它们带偏。
+        connection
+            .execute(
+                "INSERT INTO stores(name, manager, license_end, monthly_sales)
+                 VALUES ('东区店', '林海', '2027-01-01', 100)",
+                [],
+            )
+            .unwrap();
+
+        let stores = load_linked_stores(&connection).expect("有 accounts 行就以后台门店为准");
+        let names: Vec<&str> = stores.iter().map(|store| store.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["中心店", "小街店", "老街店"],
+            "门店来自后台会员去重，本地种子店不再出现"
+        );
+    }
+
+    #[test]
+    fn linked_stores_track_backend_edits_and_ignore_empty() {
+        let connection = memory_db();
+        add_account(&connection, "c003", "红姐", "中心店", "employee", "0.2", 1, 0);
+        add_account(&connection, "c005", "小妹", "  ", "employee", "0.2", 1, 1);
+
+        // 空门店被忽略，只剩中心店。
+        let stores = load_linked_stores(&connection).unwrap();
+        assert_eq!(stores.len(), 1);
+        assert_eq!(stores[0].name, "中心店");
+
+        // 后台改门店：老门店消失，新门店出现。
+        connection
+            .execute("UPDATE accounts SET store = '老街店' WHERE username = 'c003'", [])
+            .unwrap();
+        let stores = load_linked_stores(&connection).unwrap();
+        assert_eq!(stores.len(), 1);
+        assert_eq!(stores[0].name, "老街店");
+    }
+
+    #[test]
+    fn linked_stores_inherit_local_display_fields() {
+        let connection = memory_db();
+        add_account(&connection, "c003", "红姐", "中心店", "employee", "0.2", 1, 0);
+        connection
+            .execute(
+                "INSERT INTO stores(name, manager, license_end, monthly_sales)
+                 VALUES ('中心店', '陈晨', '2028-08-08', 888)",
+                [],
+            )
+            .unwrap();
+
+        let stores = load_linked_stores(&connection).unwrap();
+        assert_eq!(stores[0].manager, "陈晨", "同名门店沿用本地店长展示字段");
+        assert_eq!(stores[0].license_end, "2028-08-08");
+        assert!((stores[0].monthly_sales - 888.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn linked_stores_fall_back_when_no_accounts_synced() {
+        let connection = memory_db();
+        assert!(load_linked_stores(&connection).is_none());
+        connection
+            .execute(
+                "INSERT INTO stores(name, manager, license_end, monthly_sales)
+                 VALUES ('东区店', '林海', '2027-01-01', 100)",
+                [],
+            )
+            .unwrap();
+        assert!(
+            load_linked_stores(&connection).is_none(),
+            "新装未同步仍用本机旧店铺表"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -14892,6 +15219,7 @@ mod people_sales_tests {
             total,
             commission: total * 0.05,
             redeemed: false,
+            voided: false,
         }
     }
 
@@ -14979,5 +15307,86 @@ mod people_sales_tests {
         assert!(!printer_ready(""));
         assert!(!printer_ready("   "));
         assert!(printer_ready("POS-58 蓝牙打印机"));
+    }
+}
+
+#[cfg(test)]
+mod voided_order_tests {
+    use super::*;
+
+    fn mem_db() -> Connection {
+        let connection = Connection::open_in_memory().expect("内存库");
+        init_schema(&connection);
+        connection
+    }
+
+    fn order(id: &str, total: f64, voided: bool) -> Order {
+        Order {
+            id: id.to_owned(),
+            date: "2026-12-18 01:04:12".to_owned(),
+            seller: "tommy".to_owned(),
+            customer: "现场客户".to_owned(),
+            tickets: vec![Ticket {
+                kind: TicketKind::TwoDigit,
+                number: "21".to_owned(),
+                quantity: 2,
+            }],
+            total,
+            commission: total * 0.1,
+            redeemed: false,
+            voided,
+        }
+    }
+
+    #[test]
+    fn voided_orders_are_excluded_from_counted_totals() {
+        let orders = vec![
+            order("127-0193", 2.5, false),
+            order("127-0192", 3.75, true),
+        ];
+        // 与 counted_orders() 同一套口径：作废单不算钱，但仍留在完整列表里。
+        let counted: Vec<&Order> = orders.iter().filter(|order| !order.voided).collect();
+        assert_eq!(counted.len(), 1);
+        let sales: f64 = counted.iter().map(|order| order.total).sum();
+        let commission: f64 = counted.iter().map(|order| order.commission).sum();
+        assert!((sales - 2.5).abs() < 1e-9);
+        assert!((commission - 0.25).abs() < 1e-9);
+        assert_eq!(orders.len(), 2, "作废单仍留在完整订单列表里");
+    }
+
+    #[test]
+    fn voided_flag_round_trips_through_sqlite() {
+        let connection = mem_db();
+        connection
+            .execute(
+                "INSERT INTO orders(id, date, seller, customer, total, commission, redeemed, voided)
+                 VALUES ('127-1','2026-12-18 01:04:12','tommy','现场客户',2.5,0.25,0,1)",
+                [],
+            )
+            .unwrap();
+        let mut loaded = Vec::new();
+        load_orders(&connection, &mut loaded);
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded[0].voided, "作废标记要能从本地库读回来");
+    }
+
+    #[test]
+    fn voided_defaults_to_zero_on_legacy_column() {
+        // 老库没有 voided 列时 load_orders 仍能读，且一律当正常单。
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE orders(id TEXT PRIMARY KEY, date TEXT NOT NULL, seller TEXT NOT NULL,
+                    customer TEXT NOT NULL, total REAL NOT NULL, commission REAL NOT NULL,
+                    redeemed INTEGER NOT NULL);
+                 CREATE TABLE tickets(id INTEGER PRIMARY KEY AUTOINCREMENT, order_id TEXT NOT NULL,
+                    kind TEXT NOT NULL, number TEXT NOT NULL, quantity INTEGER NOT NULL);
+                 INSERT INTO orders VALUES ('127-1','2026-12-18 01:04:12','tommy','现场客户',2.5,0.25,0);",
+            )
+            .unwrap();
+        let mut loaded = Vec::new();
+        load_orders(&connection, &mut loaded);
+        assert_eq!(loaded.len(), 1);
+        assert!(!loaded[0].voided);
     }
 }

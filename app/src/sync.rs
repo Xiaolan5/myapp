@@ -716,13 +716,13 @@ fn upsert_row(connection: &Connection, table: &str, row: &Value) -> rusqlite::Re
     };
     match table {
         "orders" => connection.execute(
-            "INSERT INTO orders(id, date, seller, customer, total, commission, redeemed)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO orders(id, date, seller, customer, total, commission, redeemed, voided)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(id) DO UPDATE SET
                 date = excluded.date, seller = excluded.seller, customer = excluded.customer,
                 total = excluded.total, commission = excluded.commission,
-                redeemed = excluded.redeemed",
-            params![s("id"), s("date"), s("seller"), s("customer"), f("total"), f("commission"), i("redeemed")],
+                redeemed = excluded.redeemed, voided = excluded.voided",
+            params![s("id"), s("date"), s("seller"), s("customer"), f("total"), f("commission"), i("redeemed"), i("voided")],
         ),
         "tickets" => {
             // 本地 tickets 的自增 id 没有业务含义，先删同号再插，避免重复行。
@@ -1159,6 +1159,27 @@ fn http_post(url: &str, token: &str, body: &str) -> Result<String, String> {
         .map_err(|e| format!("读取响应失败：{e}"))
 }
 
+/// 登录专用 POST：保留非 2xx 的响应体。ureq 默认把 4xx/5xx 直接变成 Err，
+/// 会把服务器返回的「账号或密码错误」吞掉，只在界面上留下 HTTP 401。
+/// 这里只对当前请求关掉状态码转错误，不影响同步通道原有的失败口径。
+fn http_post_login(url: &str, token: &str, body: &str) -> Result<(u16, String), String> {
+    let mut response = agent()
+        .post(url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .header("Content-Type", "application/json")
+        .config()
+        .http_status_as_error(false)
+        .build()
+        .send(body)
+        .map_err(|e| describe(&e))?;
+    let status = response.status().as_u16();
+    let text = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("读取响应失败：{e}"))?;
+    Ok((status, text))
+}
+
 fn http_get(url: &str, token: &str) -> Result<String, String> {
     let mut response = agent()
         .get(url)
@@ -1201,6 +1222,8 @@ pub enum LoginOutcome {
         license: Option<AuthLicense>,
         /// 服务器下发的 UTC 毫秒时间，用于校准各设备的锁单倒计时基准。
         server_time: i64,
+        /// 登录成功后服务器下发的同步令牌；新设备无需预置 sync.json。
+        sync_token: String,
     },
     /// 服务器明确拒绝：账号不存在、密码不符或账号已删除（带服务器文案）。
     BadCredentials(String),
@@ -1236,19 +1259,53 @@ pub fn login_async(
     rx
 }
 
-fn login_once(url: &str, token: &str, username: &str, password: &str) -> LoginOutcome {
-    if token.trim().is_empty() {
-        return LoginOutcome::Error("未配置同步令牌，无法校验账号".to_owned());
-    }
+fn login_once(url: &str, _token: &str, username: &str, password: &str) -> LoginOutcome {
+    // 登录接口本身不需要本地令牌：服务器直接查 D1 校验账号密码，
+    // 通过后会把同步令牌随响应下发。缺令牌不再挡在登录门口。
     let body = json!({ "username": username, "password": password }).to_string();
-    let text = match http_post(url, token, &body) {
-        Ok(text) => text,
+    let (status, text) = match http_post_login(url, _token, &body) {
+        Ok(response) => response,
         Err(err) => {
             // 断网 / 服务器不可达一律拦住，绝不使用本地缓存放行。
             return LoginOutcome::Error(format!("无法连接服务器校验账号：{err}"));
         }
     };
-    parse_login_response(&text)
+    parse_login_response_with_status(status, &text)
+}
+
+/// 服务器响应里的 error 文案；非 JSON 时留空，由调用方兜底展示 HTTP 状态。
+fn response_error_reason(text: &str) -> String {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("error")
+                .and_then(|error| error.as_str())
+                .map(|reason| reason.to_owned())
+        })
+        .unwrap_or_default()
+}
+
+/// 结合 HTTP 状态判断失败类型：401 是账号密码被拒（令牌自身错误也是 401，
+/// 要通过文案区分），其他非 2xx 是服务器/网络异常，绝不当成凭据错误。
+fn parse_login_response_with_status(status: u16, text: &str) -> LoginOutcome {
+    if status == 401 {
+        let reason = response_error_reason(text);
+        let lower = reason.to_ascii_lowercase();
+        if lower.contains("bearer") || lower.contains("token") || reason.contains("未授权") {
+            return LoginOutcome::Error("服务器令牌校验失败，请联系管理员".to_owned());
+        }
+        return LoginOutcome::BadCredentials("账号或密码错误".to_owned());
+    }
+    if !(200..300).contains(&status) {
+        let reason = response_error_reason(text);
+        return LoginOutcome::Error(if reason.is_empty() {
+            format!("服务器校验失败（HTTP {status}）")
+        } else {
+            reason
+        });
+    }
+    parse_login_response(text)
 }
 
 /// 纯解析：服务器响应 → 登录结果。抽出来单独测试「拒绝 / 成功 / 坏响应」三条路。
@@ -1295,6 +1352,12 @@ fn parse_login_response(text: &str) -> LoginOutcome {
         license,
         // 服务器 UTC 毫秒；响应缺失时为 0，调用方据此决定是否校准。
         server_time: value.get("server_time").and_then(|v| v.as_i64()).unwrap_or(0),
+        // 新版本 Worker 在登录成功时下发；老版本缺失时保持空，由 sync.json 兜底。
+        sync_token: value
+            .get("sync_token")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned(),
     }
 }
 
@@ -1444,6 +1507,17 @@ fn write_setting(connection: &Connection, key: &str, value: &str) {
     );
 }
 
+/// 登录成功后把服务器下发的令牌写进 settings 并开启同步。
+/// 服务器是令牌的权威来源，所以这里会覆盖 sync.json 导入的旧值。
+pub fn remember_login_token(connection: &Connection, token: &str) {
+    let token = token.trim();
+    if token.is_empty() {
+        return;
+    }
+    write_setting(connection, "sync_token", token);
+    write_setting(connection, "sync_enabled", "1");
+}
+
 /// 启动时尝试从外部配置文件导入云同步配置，返回给日志/提示用的一句话。
 pub fn import_provision_file(db_path: &PathBuf) -> Option<String> {
     let (path, text) = PROVISION_PATHS
@@ -1487,14 +1561,15 @@ mod tests {
 
     #[test]
     fn login_response_success_carries_account_and_license() {
-        let text = r#"{"ok":true,"account":{"username":"admin","store":"中心店","role":"admin","position":3},"license":{"license_start":"1/1/2026","license_end":"12/1/2026","active":true},"server_time":1}"#;
+        let text = r#"{"ok":true,"account":{"username":"admin","store":"中心店","role":"admin","position":3},"license":{"license_start":"1/1/2026","license_end":"12/1/2026","active":true},"server_time":1,"sync_token":"server-token"}"#;
         match parse_login_response(text) {
-            LoginOutcome::Authenticated { username, store, role, position, license, server_time } => {
+            LoginOutcome::Authenticated { username, store, role, position, license, server_time, sync_token } => {
                 assert_eq!(username, "admin");
                 assert_eq!(store, "中心店");
                 assert_eq!(role, "admin");
                 assert_eq!(position, 3);
                 assert_eq!(server_time, 1);
+                assert_eq!(sync_token, "server-token");
                 let lic = license.expect("许可行");
                 assert_eq!(lic.license_end, "12/1/2026");
                 assert!(lic.active);
@@ -1522,6 +1597,37 @@ mod tests {
     }
 
     #[test]
+    fn login_401_shows_friendly_bad_credentials() {
+        let text = r#"{"ok":false,"error":"账号或密码不正确，或账号不存在"}"#;
+        match parse_login_response_with_status(401, text) {
+            LoginOutcome::BadCredentials(reason) => assert_eq!(reason, "账号或密码错误"),
+            other => panic!("期望友好的凭据错误，实得 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn login_401_token_failure_is_server_error() {
+        let text = r#"{"ok":false,"error":"未授权：缺少或错误的 Bearer token"}"#;
+        match parse_login_response_with_status(401, text) {
+            LoginOutcome::Error(reason) => assert!(reason.contains("令牌")),
+            other => panic!("期望令牌错误，实得 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn login_other_status_is_error_not_bad_credentials() {
+        let text = r#"{"ok":false,"error":"服务暂时不可用"}"#;
+        match parse_login_response_with_status(503, text) {
+            LoginOutcome::Error(reason) => assert_eq!(reason, "服务暂时不可用"),
+            other => panic!("期望服务器错误，实得 {other:?}"),
+        }
+        assert!(matches!(
+            parse_login_response_with_status(500, "not json"),
+            LoginOutcome::Error(_)
+        ));
+    }
+
+    #[test]
     fn login_response_garbage_is_error_not_authenticated() {
         // 坏响应绝不能被当成放行（否则断网/中间人返回垃圾就能进系统）。
         assert!(matches!(parse_login_response("not json"), LoginOutcome::Error(_)));
@@ -1534,6 +1640,18 @@ mod tests {
             .execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);")
             .expect("schema");
         connection
+    }
+
+    #[test]
+    fn login_token_is_remembered_and_enabled() {
+        let connection = settings_db();
+        remember_login_token(&connection, "  server-token  ");
+        assert_eq!(value(&connection, "sync_token"), "server-token");
+        assert_eq!(value(&connection, "sync_enabled"), "1");
+        // 空令牌不能把已有配置关掉或清空。
+        remember_login_token(&connection, "   ");
+        assert_eq!(value(&connection, "sync_token"), "server-token");
+        assert_eq!(value(&connection, "sync_enabled"), "1");
     }
 
     fn value(connection: &Connection, key: &str) -> String {
@@ -1583,7 +1701,7 @@ mod tests {
             .execute_batch(
                 "CREATE TABLE orders(id TEXT PRIMARY KEY, date TEXT NOT NULL, seller TEXT NOT NULL,
                     customer TEXT NOT NULL, total REAL NOT NULL, commission REAL NOT NULL,
-                    redeemed INTEGER NOT NULL);
+                    redeemed INTEGER NOT NULL, voided INTEGER NOT NULL DEFAULT 0);
                  CREATE TABLE tickets(id INTEGER PRIMARY KEY AUTOINCREMENT, order_id TEXT NOT NULL,
                     kind TEXT NOT NULL, number TEXT NOT NULL, quantity INTEGER NOT NULL);
                  CREATE TABLE sellers(name TEXT PRIMARY KEY, store TEXT NOT NULL,
@@ -1636,11 +1754,25 @@ mod tests {
     }
 
     #[test]
+    fn pull_applies_voided_soft_delete_flag() {
+        let connection = sync_db();
+        let row = json!({
+            "id": "127-9", "date": "2026-12-18 01:04:12", "seller": "tommy", "customer": "散客",
+            "total": 3.75, "commission": 0.375, "redeemed": 0, "voided": 1, "updated_at": 1_000,
+        });
+        apply_changes(&connection, &changes(json!([row]))).expect("apply");
+        let voided: i64 = connection
+            .query_row("SELECT voided FROM orders WHERE id='127-9'", [], |r| r.get(0))
+            .expect("row");
+        assert_eq!(voided, 1, "作废标记要随云同步落到本地");
+    }
+
+    #[test]
     fn pull_keeps_newer_local_row() {
         let connection = sync_db();
         connection
             .execute(
-                "INSERT INTO orders VALUES ('127-1','2026-12-14 10:00','陈晨','散客',2.5,0.25,0)",
+                "INSERT INTO orders VALUES ('127-1','2026-12-14 10:00','陈晨','散客',2.5,0.25,0,0)",
                 [],
             )
             .expect("seed");
@@ -1674,7 +1806,7 @@ mod tests {
         let connection = sync_db();
         connection
             .execute(
-                "INSERT INTO orders VALUES ('127-1','2026-12-14 10:00','陈晨','散客',2.5,0.25,0)",
+                "INSERT INTO orders VALUES ('127-1','2026-12-14 10:00','陈晨','散客',2.5,0.25,0,0)",
                 [],
             )
             .expect("seed");

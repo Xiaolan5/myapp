@@ -58,7 +58,9 @@ printf '%s' "$NEW" | wrangler secret put SYNC_TOKEN
 
 ## 接口
 
-除 `/` 和 `/v1/health` 外均需 `Authorization: Bearer <SYNC_TOKEN>`。
+除 `/`、`/v1/health` 和 `POST /v1/auth/login` 外均需 `Authorization: Bearer <SYNC_TOKEN>`。
+登录接口直接查 D1 校验账号密码，不需要令牌；校验通过时响应里带回 `sync_token`，
+App 自动保存到本地并开启同步，新设备不用再手工放 `sync.json`。
 
 ```
 GET  /                       概览页（各表行数）
@@ -122,6 +124,7 @@ wrangler tail                                     # 看实时日志
 wrangler d1 execute sanbiao-lite --remote --command "SELECT COUNT(*) FROM orders"
 wrangler d1 execute sanbiao-lite --remote --file schema.sql   # 首次建表
 wrangler d1 execute sanbiao-lite --remote --file migrations/002-licenses.sql  # 0.6.2 的登录许可表（已有库补建）
+wrangler d1 execute sanbiao-lite --remote --file migrations/003-orders-voided.sql  # 0.9.7 的订单作废列（已有库补建）
 wrangler dev --port 8787                          # 本地跑（本地 D1 + .dev.vars）
 ```
 
@@ -168,11 +171,14 @@ wrangler d1 execute sanbiao-lite --local --file schema.sql
 
 ## App 端配置
 
-两条路，效果一样（都写进本地 `settings` 表）：
+新设备**什么都不用配**：直接输入账号密码登录，Worker 校验通过后下发 `sync_token`，
+App 自动写入 settings 并启动同步。
 
-1. **设置页 → 规则设置 → 云同步**：填「服务器地址」（留空自动用 `DEFAULT_BASE_URL`）
-   和「同步令牌」，点「启用同步」。
-2. **配置文件导入**（推荐，手机键盘敲 48 位令牌很容易被中文输入法搞乱）：
+手动入口只用于自定义服务器或覆盖令牌：
+
+1. App「规则设置 → 云同步」里填「服务器地址」（留空自动用 `DEFAULT_BASE_URL`）和「同步令牌」，点「启用同步」。
+2. **配置文件导入**（自定义地址/离线兜底）：手机键盘敲 48 位令牌容易被中文输入法搞乱，
+   可以把 `sync.json` 推到应用外部目录，下次启动自动导入并改名为 `sync.json.imported`：
 
 ```bash
 cat > sync.json <<'EOF'

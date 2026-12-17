@@ -34,6 +34,8 @@ export function createSync(db, dataDir, log = () => {}) {
 
   let timer = null;
   let running = false;
+  let retryTimer = null;
+  let retryDelay = 2000;
 
   /* ------------------------------------------------------------- 状态存取 */
 
@@ -496,16 +498,39 @@ export function createSync(db, dataDir, log = () => {}) {
     }
   }
 
+  /** 真正执行一次自动推送；失败按指数退避重试，直到待推队列清空或被手动暂停。 */
+  function autoPush() {
+    if (!cfg.enabled || !cfg.url || !cfg.token) return;
+    if (!pendingCount()) return;
+    run('push')
+      .then((out) => {
+        retryDelay = 2000;
+        log(`[sync] auto push ${out.push?.written || 0} rows`);
+      })
+      .catch((err) => {
+        log(`[sync] auto push failed: ${err.message}`);
+        if (cfg.enabled && cfg.url && cfg.token && pendingCount()) {
+          clearTimeout(retryTimer);
+          retryTimer = setTimeout(autoPush, retryDelay);
+          retryDelay = Math.min(retryDelay * 2, 60_000);
+        }
+      });
+  }
+
   /** 保存会员后自动推：防抖合并连续操作，失败只记状态不打断界面。 */
-  function schedulePush() {
+  function schedulePush(delay = PUSH_DEBOUNCE_MS) {
     if (!cfg.enabled || !cfg.url || !cfg.token) return;
     clearTimeout(timer);
-    timer = setTimeout(() => {
-      run('push')
-        .then((out) => log(`[sync] auto push ${out.push?.written || 0} rows`))
-        .catch((err) => log(`[sync] auto push failed: ${err.message}`));
-    }, PUSH_DEBOUNCE_MS);
+    timer = setTimeout(autoPush, delay);
   }
+
+  // 兜底：重启前遗留、远程长时间抖动或上次被「正在同步」挡掉的行，每 30 秒补推一次。
+  const sweeper = setInterval(() => {
+    if (cfg.enabled && cfg.url && cfg.token && !running && pendingCount()) {
+      schedulePush(0);
+    }
+  }, 30_000);
+  if (typeof sweeper.unref === 'function') sweeper.unref();
 
   /** 把所有活着的会员重新排一遍队。上线新的下行表（比如 licenses）之后用它
    *  补一次，否则老会员要等到下次被编辑才会有那行。 */

@@ -521,6 +521,8 @@ async function apiSyncConfig(req, res, session) {
   const body = await readBody(req);
   const saved = sync.saveConfig(body || {});
   audit(session.u, 'sync_config', saved.url || '-', saved.enabled ? '启用' : '停用');
+  // 重新启用自动推送时，把之前积压的行立刻补推。
+  if (saved.enabled && saved.pending) sync.schedulePush(0);
   return json(res, 200, { ok: true, sync: saved });
 }
 
