@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection};
@@ -1090,18 +1090,48 @@ pub fn seed_accounts_once(connection: &Connection) {
 
 fn install_crypto() {
     // ureq 用的是 rustls-no-provider，必须显式装一次 ring 后端。
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // OnceLock 保证进程内只装一次：重复 install_default 会返回 Err，
+    // 但每次登录都跑一遍纯属浪费，也避免多线程同时抢初始化。
+    CRYPTO_READY.get_or_init(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
 }
 
-fn agent() -> ureq::Agent {
-    let tls = ureq::tls::TlsConfig::builder()
-        .root_certs(ureq::tls::RootCerts::WebPki)
-        .build();
-    let config = ureq::Agent::config_builder()
-        .tls_config(tls)
-        .timeout_global(Some(Duration::from_secs(20)))
-        .build();
-    config.into()
+/// 全局唯一 Agent：ureq 的 Agent 克隆共享连接池，登录和同步复用同一个
+/// 实例才能把 TLS 握手摊薄到一次。每次请求新建 Agent = 每次重新握手，
+/// 从大陆访问 Cloudflare 这一下就是 0.4–0.6 秒。
+static CRYPTO_READY: OnceLock<()> = OnceLock::new();
+static SHARED_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+
+fn agent() -> &'static ureq::Agent {
+    install_crypto();
+    SHARED_AGENT.get_or_init(|| {
+        let tls = ureq::tls::TlsConfig::builder()
+            .root_certs(ureq::tls::RootCerts::WebPki)
+            .build();
+        let config = ureq::Agent::config_builder()
+            .tls_config(tls)
+            .timeout_global(Some(Duration::from_secs(20)))
+            .build();
+        config.into()
+    })
+}
+
+/// 启动时后台预热连接：/v1/health 不需要令牌，比登录请求轻。
+/// 用户填账号密码的几秒里 TCP+TLS 已经建好，点登录时直接复用，
+/// 省掉最慢的那段握手。结果不重要，失败由真正的登录请求自己报错。
+pub fn warmup_async(base_url: &str) {
+    let url = format!("{}/v1/health", base_url.trim_end_matches('/'));
+    let spawned = std::thread::Builder::new()
+        .name("sanbiao-warmup".to_owned())
+        .spawn(move || {
+            if let Ok(mut response) = agent().get(&url).call() {
+                let _ = response.body_mut().read_to_string();
+            }
+        });
+    if let Err(err) = spawned {
+        log_line(&format!("[warmup] 无法启动预热线程: {err}"));
+    }
 }
 
 fn http_post(url: &str, token: &str, body: &str) -> Result<String, String> {
@@ -1180,7 +1210,6 @@ pub fn login_async(
     let spawned = std::thread::Builder::new()
         .name("sanbiao-login".to_owned())
         .spawn(move || {
-            install_crypto();
             let outcome = login_once(&url, &token, &username, &password);
             let _ = tx.send(outcome);
         });

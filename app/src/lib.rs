@@ -846,6 +846,8 @@ impl Page {
         match self {
             Self::MonthlySummary => "月度总结",
             Self::UserManagement => "用户管理",
+            // 顶部标题保留参考图的 ›› 装饰；导航抽屉里只留干净的文字。
+            Self::Winners => "中奖信息录入",
             _ => self.title(),
         }
     }
@@ -1267,7 +1269,7 @@ struct App {
     stores: Vec<Store>,
     /// 往期中奖记录，独立增量同步；按开奖日期从新到旧在列表展示。
     draws: Vec<DrawRecord>,
-    /// 中奖信息录入页的 tab：true=往期列表（默认），false=当前录入。
+    /// 中奖信息录入页的 tab：false=当前录入（默认），true=往期列表。
     winners_history_tab: bool,
     /// 只读抽屉里正在查看的往期记录（期号），None 表示抽屉关闭。
     winners_detail: Option<String>,
@@ -1794,7 +1796,7 @@ impl App {
             sellers,
             stores,
             draws,
-            winners_history_tab: true,
+            winners_history_tab: false,
             winners_detail: win_detail_argument(),
             draft_tickets: draft_argument(),
             entry_kind: if page == Page::FullEntry {
@@ -1866,6 +1868,10 @@ impl App {
             account_baseline,
             sync_revision,
         };
+        // 启动时先预热一条到云端的 TLS 连接：用户填账号密码的几秒里
+        // 握手已在后台完成，点登录时走同一个 Agent 的连接池直接复用。
+        // /v1/health 无需令牌；即使失败也不影响正常登录（大不了重新握手）。
+        sync::warmup_async(&sync_url);
         // 截图 harness：--login 预填了账号密码，启动时就走一次服务器校验，
         // 和真人点登录完全同一条路径（拿不到服务器结果就停在登录页）。
         if let Some((user, pass)) = harness_login {
@@ -2181,7 +2187,7 @@ impl App {
                             && !self.auth_password.is_empty()
                             && !self.auth_pending;
                         let label = if self.auth_pending {
-                            "正在校验…"
+                            "登录中"
                         } else {
                             "登录"
                         };
@@ -2342,7 +2348,7 @@ impl App {
         let mut open = true;
         let mut confirmed = false;
         let mut cancelled = false;
-        egui::Window::new("退出登录")
+        dialog_window("退出登录")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -2409,7 +2415,7 @@ impl App {
         let mut open = true;
         let mut go_bluetooth = false;
         let mut cancelled = false;
-        egui::Window::new("未连接打印设备")
+        dialog_window("未连接打印设备")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -2479,7 +2485,7 @@ impl App {
             LockAction::Unlock => "解除锁单",
             _ => "锁单确认",
         };
-        egui::Window::new(title)
+        dialog_window(title)
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -2744,6 +2750,8 @@ impl App {
             RED_FIG,
         );
         if response.clicked() {
+            // 抽屉是 Tooltip 层；先收起它，确认窗才不会从导航下面冒出来。
+            self.drawer_open = false;
             self.logout_confirm = true;
         }
     }
@@ -4435,7 +4443,7 @@ impl App {
         if self.remark_open {
             let mut visible = self.remark_open;
             let mut remark = self.order_remark.clone();
-            egui::Window::new("备注")
+            dialog_window("备注")
                 .open(&mut visible)
                 .collapsible(false)
                 .resizable(false)
@@ -4471,7 +4479,7 @@ impl App {
             let mut visible = self.draft_slip_open;
             let tickets = self.draft_tickets.clone();
             let total = self.draft_total();
-            egui::Window::new("电子单")
+            dialog_window("电子单")
                 .open(&mut visible)
                 .collapsible(false)
                 .resizable(false)
@@ -5159,7 +5167,7 @@ impl App {
         if self.remark_open {
             let mut visible = self.remark_open;
             let mut remark = self.order_remark.clone();
-            egui::Window::new("备注")
+            dialog_window("备注")
                 .open(&mut visible)
                 .collapsible(false)
                 .resizable(false)
@@ -5687,7 +5695,7 @@ impl App {
         let mut open = true;
         let mut confirmed = false;
         let mut cancelled = false;
-        egui::Window::new("删除落单")
+        dialog_window("删除落单")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -6611,7 +6619,7 @@ impl App {
     }
 
     /// 中奖信息录入页容器：顶部两个 tab（铅笔=当前录入、列表=往期记录），
-    /// 默认落在往期列表，与参考图一致。
+    /// 默认落在当前录入页，直接输入中奖号码；保存后才切到往期列表。
     fn winners_page(&mut self, ui: &mut egui::Ui) {
         // ── tab 切换（居中两个图标，选中项下方蓝色下划线）────────────────
         let tab_w = 120.0_f32;
@@ -7462,7 +7470,7 @@ impl App {
         let order = self.orders[index].clone();
         let mut open = true;
         let mut print_clicked = false;
-        egui::Window::new("打印小票")
+        dialog_window("打印小票")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -7514,7 +7522,7 @@ impl App {
         let mut open = true;
         let mut save = false;
         let mut tickets = self.edit_tickets.clone();
-        egui::Window::new(format!("修改落单 {order_id}"))
+        dialog_window(format!("修改落单 {order_id}"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -9539,13 +9547,24 @@ fn seed_stores() -> Vec<Store> {
     ]
 }
 
+/// 所有确认框 / 详情窗统一走这里：放在最高的 Debug 交互层，
+/// 避免被导航抽屉（Tooltip 层）或页面卡片盖住。手机上从抽屉点退出时，
+/// 弹窗必须浮在导航之上，这条规则对所有窗口一视同仁。
+fn dialog_window(title: impl Into<egui::WidgetText>) -> egui::Window<'static> {
+    egui::Window::new(title)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .order(egui::Order::Debug)
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // 服务器登录校验结果：通过才放行，断网/账号被删都停在登录页。
         if self.auth_pending || self.login_rx.is_some() {
             self.poll_login();
             // 等网络期间保持出帧，否则结果回来了界面也不刷新。
-            ctx.request_repaint_after(Duration::from_millis(120));
+            ctx.request_repaint_after(Duration::from_millis(50));
         }
         // 后台同步线程的结果：成功只更新状态，失败提示一次（同一错误不重复弹）。
         for event in self.sync.poll() {
@@ -13875,7 +13894,7 @@ mod user_tests {
         assert!(menu.contains(&Page::Bluetooth));
         assert!(menu.contains(&Page::UserManagement));
         assert_eq!(Page::UserManagement.menu_label(), "用户管理");
-        assert_eq!(Page::Winners.menu_label(), "中奖信息录入››");
+        assert_eq!(Page::Winners.menu_label(), "中奖信息录入");
         let defaults = Rules::default();
         assert_eq!(defaults.limit_two, 2000);
         assert_eq!(defaults.limit_four, 20);
