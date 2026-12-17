@@ -122,10 +122,26 @@ mod ime {
         QUEUE.get_or_init(|| Mutex::new(Vec::new()))
     }
 
+    /// egui renders on demand, so a queued character would otherwise wait for
+    /// the next timer-driven frame (up to 400 ms with the caret blink). Keep a
+    /// context handle here so JNI callbacks can wake the render loop at once.
+    static REPAINT_CTX: OnceLock<eframe::egui::Context> = OnceLock::new();
+
+    pub fn set_ctx(ctx: eframe::egui::Context) {
+        let _ = REPAINT_CTX.set(ctx);
+    }
+
+    fn wake() {
+        if let Some(ctx) = REPAINT_CTX.get() {
+            ctx.request_repaint();
+        }
+    }
+
     fn push(msg: Msg) {
         if let Ok(mut q) = queue().lock() {
             q.push(msg);
         }
+        wake();
     }
 
     pub fn take() -> Vec<Msg> {
@@ -550,6 +566,7 @@ mod ime {
         _class: jobject,
     ) {
         on_ime_hidden();
+        wake();
     }
 
     #[cfg(test)]
@@ -1612,6 +1629,8 @@ impl App {
             }
             std::process::exit(0);
         }
+        #[cfg(target_os = "android")]
+        ime::set_ctx(cc.egui_ctx.clone());
         configure_fonts(&cc.egui_ctx);
         configure_style(&cc.egui_ctx);
 
