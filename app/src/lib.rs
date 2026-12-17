@@ -2523,6 +2523,17 @@ impl App {
             .unwrap_or_else(|| account.to_owned())
     }
 
+    /// 落单记录的可见范围：管理员看全部（自己+员工），员工只看自己名下。
+    /// 落单时 `seller` 存的是 `current_seller_name()`，所以用同一姓名过滤即可
+    /// 精确圈定本人记录；管理员返回 None 表示不加限制。
+    fn visible_seller(&self) -> Option<String> {
+        if self.is_admin() {
+            None
+        } else {
+            Some(self.current_seller_name())
+        }
+    }
+
     fn nav_role(&self) -> String {
         self.current_role().label().to_owned()
     }
@@ -5525,9 +5536,15 @@ impl App {
         }
     }
 
+    /// 当前账号可见的落单：管理员看全部，员工只看自己名下（按 seller 姓名）。
+    fn order_visible_to_self(&self, order: &Order) -> bool {
+        order_visible(&self.visible_seller(), order)
+    }
+
     fn filtered_orders(&self) -> Vec<&Order> {
         self.orders
             .iter()
+            .filter(|order| self.order_visible_to_self(order))
             .filter(|order| match self.order_filter {
                 OrderFilter::All => true,
                 OrderFilter::Open => !order.redeemed,
@@ -5541,6 +5558,7 @@ impl App {
         self.orders
             .iter()
             .enumerate()
+            .filter(|(_, order)| self.order_visible_to_self(order))
             .filter(|(_, order)| match self.order_filter {
                 OrderFilter::All => true,
                 OrderFilter::Open => !order.redeemed,
@@ -6503,28 +6521,35 @@ impl App {
             self.people_store = "所有店铺".to_owned();
         }
 
+        let visible = self.visible_seller();
         let mut seller_options: Vec<String> = Vec::new();
-        for seller in &self.sellers {
-            let name = seller.name.trim();
-            if (self.people_store == "所有店铺" || seller.store == self.people_store)
-                && !name.is_empty()
-                && !seller_options.iter().any(|option| option == name)
-            {
-                seller_options.push(name.to_owned());
+        if let Some(mine) = &visible {
+            // 员工：销售员锁定为自己，只能查看本人落单记录。
+            seller_options.push(mine.clone());
+            self.people_seller = mine.clone();
+        } else {
+            for seller in &self.sellers {
+                let name = seller.name.trim();
+                if (self.people_store == "所有店铺" || seller.store == self.people_store)
+                    && !name.is_empty()
+                    && !seller_options.iter().any(|option| option == name)
+                {
+                    seller_options.push(name.to_owned());
+                }
             }
-        }
-        if !seller_options.iter().any(|option| option == &self.people_seller) {
-            // 默认挑一位启用中的销售员，全停用时才退回第一位。
-            self.people_seller = self
-                .sellers
-                .iter()
-                .find(|seller| {
-                    seller.active
-                        && (self.people_store == "所有店铺" || seller.store == self.people_store)
-                })
-                .map(|seller| seller.name.clone())
-                .or_else(|| seller_options.first().cloned())
-                .unwrap_or_default();
+            if !seller_options.iter().any(|option| option == &self.people_seller) {
+                // 默认挑一位启用中的销售员，全停用时才退回第一位。
+                self.people_seller = self
+                    .sellers
+                    .iter()
+                    .find(|seller| {
+                        seller.active
+                            && (self.people_store == "所有店铺" || seller.store == self.people_store)
+                    })
+                    .map(|seller| seller.name.clone())
+                    .or_else(|| seller_options.first().cloned())
+                    .unwrap_or_default();
+            }
         }
 
         let mut people_date = std::mem::take(&mut self.people_date);
@@ -11336,6 +11361,15 @@ fn settings_percent_row(ui: &mut egui::Ui, label: &str, value: &mut f64) -> bool
     changed
 }
 
+/// 落单记录的可见范围判断：`scope` 为 None（管理员）看全部；为 Some(姓名)
+/// （员工）只看 seller 等于该姓名的记录。两个查看页面共用同一口径。
+fn order_visible(scope: &Option<String>, order: &Order) -> bool {
+    match scope {
+        Some(seller) => order.seller == *seller,
+        None => true,
+    }
+}
+
 fn order_matches(order: &Order, query: &str) -> bool {
     if query.trim().is_empty() {
         return true;
@@ -14137,5 +14171,45 @@ mod people_sales_tests {
         let orders = vec![demo_order("127-0905", "2026-12-16 01:20", "Yesica", 2.5, 10)];
         let rows = people_rows_for(&rules, &orders, "2026-12-16", "Yesica");
         assert_eq!(rows[0].winnings, "0");
+    }
+
+    #[test]
+    fn order_visible_admin_sees_all_employee_only_self() {
+        let mine = demo_order("127-1001", "2026-12-17 10:00", "Yesica", 5.0, 20);
+        let other = demo_order("127-1002", "2026-12-17 11:00", "红姐", 9.0, 36);
+        let admin = demo_order("127-1003", "2026-12-17 12:00", "admin", 2.5, 10);
+
+        // 管理员 None：三笔全可见（自己 + 员工）。
+        let admin_scope: Option<String> = None;
+        assert!(order_visible(&admin_scope, &mine));
+        assert!(order_visible(&admin_scope, &other));
+        assert!(order_visible(&admin_scope, &admin));
+
+        // 员工 Some(自己姓名)：只看自己，看不到同事和管理员。
+        let employee_scope = Some("Yesica".to_owned());
+        assert!(order_visible(&employee_scope, &mine));
+        assert!(!order_visible(&employee_scope, &other));
+        assert!(!order_visible(&employee_scope, &admin));
+
+        // 空姓名不会误放行所有记录。
+        let empty_scope = Some(String::new());
+        assert!(!order_visible(&empty_scope, &mine));
+    }
+
+    #[test]
+    fn people_rows_locked_to_self_excludes_other_sellers() {
+        let rules = Rules::default();
+        let orders = vec![
+            demo_order("127-1010", "2026-12-17 01:20", "Yesica", 2.5, 10),
+            demo_order("127-1011", "2026-12-17 03:28", "红姐", 3.75, 15),
+            demo_order("127-1012", "2026-12-17 02:00", "admin", 9.0, 36),
+        ];
+        // 员工页面把销售员锁定为自己，明细只剩本人记录。
+        let rows = people_rows_for(&rules, &orders, "2026-12-17", "Yesica");
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].order_no.len() > 3);
+        // 管理员选其他销售员时仍可查看对应明细。
+        assert_eq!(people_rows_for(&rules, &orders, "2026-12-17", "红姐").len(), 1);
+        assert_eq!(people_rows_for(&rules, &orders, "2026-12-17", "admin").len(), 1);
     }
 }
