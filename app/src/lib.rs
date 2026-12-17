@@ -4069,30 +4069,14 @@ impl App {
                 Color32::BLACK,
             );
         }
-        if order_lock_reason(&self.rules, now_local_seconds()).is_some() {
-            painter.text(
-                Pos2::new(count_rect.right() - 4.0, cy),
-                Align2::RIGHT_CENTER,
-                "已锁单",
-                FontId::proportional(12.0),
-                ENTRY_ORDER_RED,
-            );
-        } else if !open {
-            painter.text(
-                Pos2::new(count_rect.right() - 4.0, cy),
-                Align2::RIGHT_CENTER,
-                "已截止",
-                FontId::proportional(12.0),
-                ENTRY_ORDER_RED,
-            );
-        } else if let Some(badge) = lock_time_badge(&self.rules) {
-            // 同步到员工端的管理员锁单时间：可落单期间常显示本期锁单时点。
+        if let Some(badge) = countdown_badge(&self.rules, now_local_seconds()) {
+            let urgent = badge == "已锁单" || badge == "今日已开奖";
             painter.text(
                 Pos2::new(count_rect.right() - 4.0, cy),
                 Align2::RIGHT_CENTER,
                 badge,
-                FontId::proportional(10.5),
-                MUTED,
+                FontId::proportional(if urgent { 12.0 } else { 10.5 }),
+                if urgent { ENTRY_ORDER_RED } else { MUTED },
             );
         }
 
@@ -5301,7 +5285,7 @@ impl App {
         let seller = self.current_seller_name();
         let order = Order {
             id,
-            date: format!("{} {}", local_date_string(), local_time_string()),
+            date: format!("{} {}", local_date_string(), local_time_secs_string()),
             seller,
             customer: "现场客户".to_owned(),
             tickets: std::mem::take(&mut self.draft_tickets),
@@ -6409,10 +6393,11 @@ impl App {
                 } else if let Some(deadline) = parse_lock_datetime(&self.rules.order_lock_at) {
                     let remain = (deadline - now).max(0);
                     format!(
-                        "○ 将于 {} 锁单（剩余 {:02}:{:02}）",
+                        "○ 将于 {} 锁单（剩余 {:02}:{:02}:{:02}）",
                         self.rules.order_lock_at,
                         remain / 3_600,
-                        (remain % 3_600) / 60
+                        (remain % 3_600) / 60,
+                        remain % 60
                     )
                 } else {
                     "○ 未设置锁单时间".to_owned()
@@ -6445,15 +6430,22 @@ impl App {
                         picker.open = 1;
                     }
                     if lock_picker_field(ui, &lock_time, "选择时间", half, 38.0) {
-                        let (hour, minute) = if parse_lock_datetime(&format!("2000-01-01 {lock_time}")).is_some() {
-                            let secs = parse_lock_datetime(&format!("2000-01-01 {lock_time}")).unwrap_or(0);
-                            ((secs.rem_euclid(86_400) / 3_600) as u32, (secs.rem_euclid(3_600) / 60) as u32)
-                        } else {
-                            (15, 0)
-                        };
+                        let (hour, minute, second) =
+                            if parse_lock_datetime(&format!("2000-01-01 {lock_time}")).is_some() {
+                                let secs = parse_lock_datetime(&format!("2000-01-01 {lock_time}"))
+                                    .unwrap_or(0);
+                                (
+                                    (secs.rem_euclid(86_400) / 3_600) as u32,
+                                    (secs.rem_euclid(3_600) / 60) as u32,
+                                    (secs.rem_euclid(60)) as u32,
+                                )
+                            } else {
+                                (15, 0, 0)
+                            };
                         picker.hour = hour;
                         picker.minute = minute;
-                        picker.dial_minute = false;
+                        picker.second = second;
+                        picker.dial_segment = 0;
                         picker.open = 2;
                     }
                 });
@@ -9582,9 +9574,9 @@ impl eframe::App for App {
             self.sync_revision = revision;
             self.reload_from_db();
         }
-        // 不碰屏幕时 egui 不再出帧，后台拉到的改动就永远显示不出来：
-        // 同步开着时每秒补一帧，让云端改动自己浮上来。
-        if self.sync.status().enabled {
+        // 不碰屏幕时 egui 不再出帧：已登录时落单页顶部倒计时要按秒跳动，
+        // 所以每秒补一帧；云同步开着时同样需要补帧让云端改动自己浮上来。
+        if self.current_user.is_some() || self.sync.status().enabled {
             ctx.request_repaint_after(Duration::from_millis(1_000));
         }
         // 后台改了期限/停用状态后，会话里也要跟着变，别等下次登录。
@@ -11957,10 +11949,6 @@ fn local_date_string() -> String {
     local_date_from_seconds(now_local_seconds())
 }
 
-fn local_time_string() -> String {
-    local_time_from_seconds(now_local_seconds())
-}
-
 /// 把「已带本地时区偏移」的秒数格式化成本地日期，纯函数便于测试。
 fn local_date_from_seconds(seconds: i64) -> String {
     let days = seconds.div_euclid(86_400);
@@ -11968,12 +11956,17 @@ fn local_date_from_seconds(seconds: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-/// 同上，格式化成本地 `HH:MM`。
-fn local_time_from_seconds(seconds: i64) -> String {
+/// 落单 / 锁单用的本地时间，精确到秒：`HH:MM:SS`。
+fn local_time_secs_from_seconds(seconds: i64) -> String {
     let within = seconds.rem_euclid(86_400);
     let hour = within / 3_600;
     let minute = (within % 3_600) / 60;
-    format!("{hour:02}:{minute:02}")
+    let second = within % 60;
+    format!("{hour:02}:{minute:02}:{second:02}")
+}
+
+fn local_time_secs_string() -> String {
+    local_time_secs_from_seconds(now_local_seconds())
 }
 
 fn now_local_seconds() -> i64 {
@@ -12303,8 +12296,24 @@ mod field_tests {
 /// Seconds left until today's 15:00 draw. Negative once the draw has passed.
 /// `now_local_seconds()` already carries the local UTC offset, so "15:00" is
 /// the same wall-clock time the user sees on the phone.
+/// 落单页倒计时右侧的状态文字：已锁单 > 今日已开奖 > 本期锁单时点 > 无。
+/// 归零时明确告诉用户「今日已开奖」，不再只是一个静止的 00:00:00。
+fn countdown_badge(rules: &Rules, now_secs: i64) -> Option<String> {
+    if order_lock_reason(rules, now_secs).is_some() {
+        return Some("已锁单".to_owned());
+    }
+    if draw_countdown_seconds_at(now_secs) <= 0 {
+        return Some("今日已开奖".to_owned());
+    }
+    lock_time_badge(rules)
+}
+
 fn draw_countdown_seconds() -> i64 {
     deadline_delta(now_local_seconds())
+}
+
+fn draw_countdown_seconds_at(secs: i64) -> i64 {
+    deadline_delta(secs)
 }
 
 /// Pure helper so the 15:00 cutoff can be unit-tested without waiting for the
@@ -12313,15 +12322,22 @@ fn deadline_delta(secs: i64) -> i64 {
     secs.div_euclid(86_400) * 86_400 + 15 * 3_600 - secs
 }
 
-/// 把界面上选择的本地时间 `YYYY-MM-DD HH:MM` 解析成与 `now_local_seconds()`
-/// 同一时区的秒数。格式或日期非法返回 `None`，绝不把脏数据当成锁单开关。
+/// 把界面上选择的本地时间解析成与 `now_local_seconds()` 同一时区的秒数。
+/// 同时接受精确到秒的 `YYYY-MM-DD HH:MM:SS`（19 字符）与旧的 `YYYY-MM-DD HH:MM`
+/// （16 字符，秒按 0 处理），保证历史锁单数据同步下来后依然有效。
+/// 格式或日期非法返回 `None`，绝不把脏数据当成锁单开关。
 fn parse_lock_datetime(text: &str) -> Option<i64> {
     let bytes = text.as_bytes();
-    if bytes.len() != 16
-        || bytes[4] != b'-'
+    let has_seconds = match bytes.len() {
+        16 => false,
+        19 => true,
+        _ => return None,
+    };
+    if bytes[4] != b'-'
         || bytes[7] != b'-'
         || bytes[10] != b' '
         || bytes[13] != b':'
+        || (has_seconds && bytes[16] != b':')
     {
         return None;
     }
@@ -12341,6 +12357,7 @@ fn parse_lock_datetime(text: &str) -> Option<i64> {
     let day = digits(8, 10)?;
     let hour = digits(11, 13)?;
     let minute = digits(14, 16)?;
+    let second = if has_seconds { digits(17, 19)? } else { 0 };
     let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
     let max_day = match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
@@ -12349,11 +12366,11 @@ fn parse_lock_datetime(text: &str) -> Option<i64> {
         2 => 28,
         _ => return None,
     };
-    if !(1..=max_day).contains(&day) || hour > 23 || minute > 59 {
+    if !(1..=max_day).contains(&day) || hour > 23 || minute > 59 || second > 59 {
         return None;
     }
     let days = days_from_civil((year, month as u32, day as u32));
-    Some(days * 86_400 + hour * 3_600 + minute * 60)
+    Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
 }
 
 /// 中奖号码页「锁单时间」的选择器状态：日期走日历弹窗，时间走钟面弹窗，
@@ -12370,8 +12387,10 @@ struct LockPickerState {
     /// 24 小时制。
     hour: u32,
     minute: u32,
-    /// 时间弹窗当前在拨分钟（false 则拨小时）。
-    dial_minute: bool,
+    /// 秒（0..59，拨盘按 5 秒刻度选取）。
+    second: u32,
+    /// 时间弹窗当前拨哪一段：0 小时、1 分钟、2 秒。
+    dial_segment: u8,
 }
 
 impl Default for LockPickerState {
@@ -12386,7 +12405,8 @@ impl Default for LockPickerState {
             sel_day: day,
             hour: 15,
             minute: 0,
-            dial_minute: false,
+            second: 0,
+            dial_segment: 0,
         }
     }
 }
@@ -12874,57 +12894,60 @@ fn draw_lock_picker(ctx: &egui::Context, state: &mut LockPickerState) -> Option<
                 {
                     state.hour = state.hour % 12 + 12;
                 }
-                let hour_rect = rect_at(64.0, 32.0, 80.0, 56.0);
-                let minute_rect = rect_at(172.0, 32.0, 80.0, 56.0);
-                let hour_mode = !state.dial_minute;
-                painter.rect_filled(
-                    hour_rect,
-                    px(2.0),
-                    if hour_mode { BLUE_SOFT } else { THUMB_GRAY },
-                );
-                painter.rect_filled(
-                    minute_rect,
-                    px(2.0),
-                    if hour_mode { THUMB_GRAY } else { BLUE_SOFT },
-                );
+                let hour_rect = rect_at(56.0, 32.0, 68.0, 56.0);
+                let minute_rect = rect_at(138.0, 32.0, 68.0, 56.0);
+                let second_rect = rect_at(220.0, 32.0, 68.0, 56.0);
+                let seg = state.dial_segment;
+                painter.rect_filled(hour_rect, px(2.0), if seg == 0 { BLUE_SOFT } else { THUMB_GRAY });
+                painter.rect_filled(minute_rect, px(2.0), if seg == 1 { BLUE_SOFT } else { THUMB_GRAY });
+                painter.rect_filled(second_rect, px(2.0), if seg == 2 { BLUE_SOFT } else { THUMB_GRAY });
                 let hour12 = if state.hour % 12 == 0 { 12 } else { state.hour % 12 };
                 painter.text(
                     hour_rect.center(),
                     Align2::CENTER_CENTER,
                     hour12.to_string(),
-                    font(30.0),
-                    if hour_mode { BLUE } else { INK },
+                    font(28.0),
+                    if seg == 0 { BLUE } else { INK },
                 );
-                painter.text(
-                    at(158.0, 60.0),
-                    Align2::CENTER_CENTER,
-                    "：",
-                    font(26.0),
-                    INK,
-                );
+                painter.text(at(126.0, 60.0), Align2::CENTER_CENTER, "：", font(24.0), INK);
                 painter.text(
                     minute_rect.center(),
                     Align2::CENTER_CENTER,
                     format!("{:02}", state.minute),
-                    font(30.0),
-                    if hour_mode { INK } else { BLUE },
+                    font(28.0),
+                    if seg == 1 { BLUE } else { INK },
+                );
+                painter.text(at(208.0, 60.0), Align2::CENTER_CENTER, "：", font(24.0), INK);
+                painter.text(
+                    second_rect.center(),
+                    Align2::CENTER_CENTER,
+                    format!("{:02}", state.second),
+                    font(28.0),
+                    if seg == 2 { BLUE } else { INK },
                 );
                 if ui
                     .interact(hour_rect, ui.id().with("lp_hour_box"), Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {
-                    state.dial_minute = false;
+                    state.dial_segment = 0;
                 }
                 if ui
                     .interact(minute_rect, ui.id().with("lp_minute_box"), Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {
-                    state.dial_minute = true;
+                    state.dial_segment = 1;
+                }
+                if ui
+                    .interact(second_rect, ui.id().with("lp_second_box"), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    state.dial_segment = 2;
                 }
 
-                // 钟面：小时是 1..12，分钟是 00,05,…55；12 个刻度都在外圈。
+                // 钟面：小时 1..12；分钟/秒 00,05,…55。12 个刻度都在外圈。
                 let center = at(165.0, 286.0);
                 let radius = px(96.0);
                 painter.circle_filled(center, radius, Color32::from_rgb(250, 250, 250));
@@ -12939,65 +12962,40 @@ fn draw_lock_picker(ctx: &egui::Context, state: &mut LockPickerState) -> Option<
                     let angle = (index as f32) * 30.0_f32.to_radians();
                     center + Vec2::new(angle.sin() * r, -angle.cos() * r)
                 };
-                if hour_mode {
-                    let sel_h12 = if hour12 == 12 { 0 } else { hour12 as i64 };
-                    let selected_pos = tick_pos(sel_h12, ring);
-                    painter.line_segment(
-                        [center, selected_pos],
-                        Stroke::new(2.0_f32, BLUE),
-                    );
-                    painter.circle_filled(center, px(3.5), BLUE);
-                    for index in 0..12_i64 {
-                        let label = if index == 0 { 12 } else { index };
-                        let pos = tick_pos(index, ring);
-                        if index == sel_h12 {
-                            painter.circle_filled(pos, bubble, BLUE);
-                            painter.text(
-                                pos,
-                                Align2::CENTER_CENTER,
-                                label.to_string(),
-                                font(15.0),
-                                Color32::WHITE,
-                            );
-                        } else {
-                            painter.text(
-                                pos,
-                                Align2::CENTER_CENTER,
-                                label.to_string(),
-                                font(14.0),
-                                Color32::from_rgb(50, 50, 50),
-                            );
-                        }
-                    }
+                let sel_index = if seg == 0 {
+                    if hour12 == 12 { 0 } else { hour12 as i64 }
+                } else if seg == 1 {
+                    (state.minute / 5) as i64
                 } else {
-                    let sel_index = (state.minute / 5) as i64;
-                    let selected_pos = tick_pos(sel_index, ring);
-                    painter.line_segment(
-                        [center, selected_pos],
-                        Stroke::new(2.0_f32, BLUE),
-                    );
-                    painter.circle_filled(center, px(3.5), BLUE);
-                    for index in 0..12_i64 {
-                        let pos = tick_pos(index, ring);
-                        let label = format!("{:02}", index * 5);
-                        if index == sel_index {
-                            painter.circle_filled(pos, bubble, BLUE);
-                            painter.text(
-                                pos,
-                                Align2::CENTER_CENTER,
-                                label,
-                                font(14.0),
-                                Color32::WHITE,
-                            );
-                        } else {
-                            painter.text(
-                                pos,
-                                Align2::CENTER_CENTER,
-                                label,
-                                font(13.0),
-                                Color32::from_rgb(50, 50, 50),
-                            );
-                        }
+                    (state.second / 5) as i64
+                };
+                let selected_pos = tick_pos(sel_index, ring);
+                painter.line_segment([center, selected_pos], Stroke::new(2.0_f32, BLUE));
+                painter.circle_filled(center, px(3.5), BLUE);
+                for index in 0..12_i64 {
+                    let pos = tick_pos(index, ring);
+                    let label = if seg == 0 {
+                        (if index == 0 { 12 } else { index }).to_string()
+                    } else {
+                        format!("{:02}", index * 5)
+                    };
+                    if index == sel_index {
+                        painter.circle_filled(pos, bubble, BLUE);
+                        painter.text(
+                            pos,
+                            Align2::CENTER_CENTER,
+                            label,
+                            font(14.0),
+                            Color32::WHITE,
+                        );
+                    } else {
+                        painter.text(
+                            pos,
+                            Align2::CENTER_CENTER,
+                            label,
+                            font(if seg == 0 { 14.0 } else { 13.0 }),
+                            Color32::from_rgb(50, 50, 50),
+                        );
                     }
                 }
                 let dial_rect = Rect::from_center_size(center, Vec2::splat(radius * 2.3));
@@ -13012,15 +13010,18 @@ fn draw_lock_picker(ctx: &egui::Context, state: &mut LockPickerState) -> Option<
                             if deg < 0.0 {
                                 deg += 360.0;
                             }
-                            if hour_mode {
-                                let index = ((deg / 30.0).round() as i64).rem_euclid(12);
+                            let index = ((deg / 30.0).round() as i64).rem_euclid(12);
+                            if seg == 0 {
                                 let h12 = if index == 0 { 12 } else { index as u32 };
                                 state.hour = (h12 % 12) + if pm { 12 } else { 0 };
-                                state.dial_minute = true;
+                                state.dial_segment = 1;
                             } else {
-                                let minute =
-                                    (((deg / 6.0).round() as i64 / 5) * 5).rem_euclid(60);
-                                state.minute = minute as u32;
+                                let value = (index * 5).rem_euclid(60) as u32;
+                                if seg == 1 {
+                                    state.minute = value;
+                                } else {
+                                    state.second = value;
+                                }
                             }
                         }
                     }
@@ -13059,7 +13060,10 @@ fn draw_lock_picker(ctx: &egui::Context, state: &mut LockPickerState) -> Option<
                         ),
                     ));
                 } else {
-                    outcome = Some((2, format!("{:02}:{:02}", state.hour, state.minute)));
+                    outcome = Some((
+                        2,
+                        format!("{:02}:{:02}:{:02}", state.hour, state.minute, state.second),
+                    ));
                 }
             }
         });
@@ -13077,7 +13081,7 @@ fn draw_lock_picker(ctx: &egui::Context, state: &mut LockPickerState) -> Option<
 /// 中奖页三种锁单操作，点击后先记录动作、弹确认框，确认后才写入 rules。
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum LockAction {
-    /// 保存指定的锁单时间（`YYYY-MM-DD HH:MM`）。
+    /// 保存指定的锁单时间（`YYYY-MM-DD HH:MM[:SS]`）。
     Save(String),
     /// 立即锁单（当前时刻）。
     LockNow,
@@ -13104,7 +13108,7 @@ impl LockAction {
             LockAction::LockNow => format!(
                 "{} {}",
                 local_date_from_seconds(now_secs),
-                local_time_from_seconds(now_secs)
+                local_time_secs_from_seconds(now_secs)
             ),
             LockAction::Unlock => String::new(),
         }
@@ -14401,6 +14405,37 @@ mod order_lock_tests {
     }
 
     #[test]
+    fn parses_lock_datetime_with_seconds_and_keeps_legacy_minutes() {
+        let base = days_from_civil((2026, 12, 15)) * 86_400;
+        // 带秒：精确解析到秒。
+        assert_eq!(
+            parse_lock_datetime("2026-12-15 15:00:30"),
+            Some(base + 15 * 3_600 + 30)
+        );
+        // 旧的分钟格式仍可用，秒按 0 处理（历史同步数据兼容）。
+        assert_eq!(
+            parse_lock_datetime("2026-12-15 15:00"),
+            Some(base + 15 * 3_600)
+        );
+        assert!(parse_lock_datetime("2026-12-15 15:00:60").is_none(), "秒越界");
+        assert!(parse_lock_datetime("2026-12-15 15:00:3").is_none(), "秒必须两位");
+        assert!(parse_lock_datetime("2026-12-15 15:00:30:00").is_none());
+    }
+
+    #[test]
+    fn local_time_secs_formats_to_seconds() {
+        assert_eq!(local_time_secs_from_seconds(15 * 3_600 + 4 * 60 + 7), "15:04:07");
+        assert_eq!(local_time_secs_from_seconds(9 * 3_600), "09:00:00");
+    }
+
+    #[test]
+    fn lock_now_resolves_to_second_precision() {
+        let now = days_from_civil((2026, 12, 15)) * 86_400 + 9 * 3_600 + 3 * 60 + 5;
+        let value = LockAction::LockNow.resolved_value(now);
+        assert_eq!(value, "2026-12-15 09:03:05");
+    }
+
+    #[test]
     fn lock_reason_only_after_deadline() {
         let mut rules = Rules::default();
         let deadline = parse_lock_datetime("2026-12-15 15:00").unwrap();
@@ -14502,12 +14537,12 @@ mod order_lock_tests {
         // 立即锁单用「当前时刻」落地，格式与 order_lock_at 一致。
         let noon = days_from_civil((2026, 12, 18)) * 86_400 + 12 * 3_600;
         let now = LockAction::LockNow.resolved_value(noon);
-        assert_eq!(now, "2026-12-18 12:00");
+        assert_eq!(now, "2026-12-18 12:00:00");
         assert!(LockAction::LockNow.done_message(&now).contains("立即锁单"));
 
-        let save = LockAction::Save("2026-12-18 14:30".to_owned());
-        assert_eq!(save.resolved_value(noon), "2026-12-18 14:30");
-        assert!(save.confirm_text().contains("14:30"));
+        let save = LockAction::Save("2026-12-18 14:30:45".to_owned());
+        assert_eq!(save.resolved_value(noon), "2026-12-18 14:30:45");
+        assert!(save.confirm_text().contains("14:30:45"));
 
         assert_eq!(LockAction::Unlock.resolved_value(noon), "");
         assert!(LockAction::Unlock.done_message("").contains("解除"));
@@ -14520,9 +14555,31 @@ mod order_lock_tests {
 
         rules.order_lock_at = "2026-12-18 14:30".to_owned();
         assert_eq!(lock_time_badge(&rules).as_deref(), Some("14:30 锁单"));
+        // 带秒的锁单时间徽标显示到秒。
+        rules.order_lock_at = "2026-12-18 14:30:45".to_owned();
+        assert_eq!(lock_time_badge(&rules).as_deref(), Some("14:30:45 锁单"));
 
         rules.order_lock_at = "坏数据".to_owned();
         assert_eq!(lock_time_badge(&rules), None, "非法时间不显示徽标");
+    }
+
+    #[test]
+    fn countdown_badge_distinguishes_locked_closed_and_open() {
+        let midnight = days_from_civil((2026, 12, 18)) * 86_400;
+        let mut rules = Rules::default();
+        // 当天 15:00 前、未设锁单：显示本期锁单时点（若设了）。
+        rules.order_lock_at = "2026-12-18 14:30:45".to_owned();
+        assert_eq!(
+            countdown_badge(&rules, midnight).as_deref(),
+            Some("14:30:45 锁单")
+        );
+        // 过了 15:00 开奖：明确写「今日已开奖」，不只是静止 00:00:00。
+        let after_draw = midnight + 16 * 3_600;
+        rules.order_lock_at.clear();
+        assert_eq!(countdown_badge(&rules, after_draw).as_deref(), Some("今日已开奖"));
+        // 已过锁单点：优先显示已锁单。
+        rules.order_lock_at = "2026-12-18 14:00".to_owned();
+        assert_eq!(countdown_badge(&rules, after_draw).as_deref(), Some("已锁单"));
     }
 }
 
@@ -14652,6 +14709,7 @@ mod people_sales_tests {
     #[test]
     fn short_order_time_drops_the_year() {
         assert_eq!(short_order_time("2026-12-17 03:28"), "12-17 03:28");
+        assert_eq!(short_order_time("2026-12-17 03:28:45"), "12-17 03:28:45");
         assert_eq!(short_order_time("bad"), "bad");
     }
 
