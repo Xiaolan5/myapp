@@ -35,6 +35,14 @@ const CORAL_SOFT: Color32 = Color32::from_rgb(251, 234, 232);
 const BLUE: Color32 = Color32::from_rgb(56, 116, 204);
 const BLUE_SOFT: Color32 = Color32::from_rgb(230, 238, 250);
 
+/// 可选的蓝牙打印设备（界面演示列表；真实配对在系统蓝牙里完成）。
+const BLUETOOTH_PRINTERS: &[&str] = &[
+    "POS-58 蓝牙打印机",
+    "Xprinter XP-P322",
+    "佳博 GP-58 小票机",
+    "蓝牙打印机 58mm",
+];
+
 /// Flat table container of the summary page.
 const CARD_GREY: Color32 = Color32::from_rgb(238, 238, 238);
 /// Hairline between table cells.
@@ -705,6 +713,7 @@ fn page_argument() -> Page {
         Some("redeem") => Page::Redeem,
         Some("winners") => Page::Winners,
         Some("people") => Page::People,
+        Some("bluetooth") => Page::Bluetooth,
         Some("settings") => Page::Settings,
         Some("monthly") => Page::MonthlySummary,
         Some("users") => Page::UserManagement,
@@ -808,6 +817,7 @@ enum Page {
     Redeem,
     Winners,
     People,
+    Bluetooth,
     Settings,
     MonthlySummary,
     UserManagement,
@@ -823,6 +833,7 @@ impl Page {
             Self::Redeem => "兑奖",
             Self::Winners => "中奖信息录入››",
             Self::People => "个人销售",
+            Self::Bluetooth => "蓝牙打印",
             Self::Settings => "规则设置",
             // The reference screen calls this page "余额" in the top bar.
             Self::MonthlySummary => "余额",
@@ -850,6 +861,7 @@ impl Page {
             Self::Redeem => "处理中奖订单的兑奖状态",
             Self::Winners => "录入开奖号码并查看当前中奖结果",
             Self::People => "按日期与销售员查看每笔落单明细",
+            Self::Bluetooth => "连接蓝牙打印设备后即可打印小票",
             Self::Settings => "集中调整价格、限量、赔率与佣金",
             Self::MonthlySummary => "按月查看销售额、支出与余额",
             Self::UserManagement => "维护用户账号、佣金与位数限制",
@@ -857,7 +869,7 @@ impl Page {
     }
 
     /// Menu order inside the corner drawer, mirroring the reference screenshot.
-    fn menu() -> [Page; 10] {
+    fn menu() -> [Page; 11] {
         [
             Self::Summary,
             Self::NewOrder,
@@ -866,6 +878,7 @@ impl Page {
             Self::Redeem,
             Self::Winners,
             Self::People,
+            Self::Bluetooth,
             Self::Settings,
             Self::MonthlySummary,
             Self::UserManagement,
@@ -985,6 +998,8 @@ struct Rules {
     order_lock_at: String,
     /// 禁止购买的号码：2 位锁 2 位数票，4 位锁 4 位数票。
     locked_numbers: Vec<String>,
+    /// 当前已连接的打印设备名；空字符串表示未连接。随 rules 一起云同步。
+    printer_device: String,
 }
 
 impl Default for Rules {
@@ -1014,6 +1029,7 @@ impl Default for Rules {
             event_name: "第 127 期".to_owned(),
             order_lock_at: String::new(),
             locked_numbers: Vec::new(),
+            printer_device: String::new(),
         }
     }
 }
@@ -1274,7 +1290,8 @@ struct App {
     redeem_search: String,
     selected_order: Option<usize>,
     print_order: Option<usize>,
-    bluetooth_window: bool,
+    /// 点「打印」但未连接打印设备时弹出的引导确认框。
+    print_connect_confirm: bool,
     editing_order: Option<usize>,
     edit_tickets: Vec<Ticket>,
     toast: Option<String>,
@@ -1813,7 +1830,7 @@ impl App {
             redeem_search: String::new(),
             selected_order: order_detail_argument(),
             print_order: None,
-            bluetooth_window: false,
+            print_connect_confirm: false,
             editing_order: None,
             edit_tickets: Vec::new(),
             toast: None,
@@ -2227,6 +2244,7 @@ impl App {
         self.auth_error = None;
         self.readonly_reason = None;
         self.logout_confirm = false;
+        self.print_connect_confirm = false;
         self.page = Page::Summary;
     }
 
@@ -2295,6 +2313,71 @@ impl App {
             self.logout();
         } else if cancelled || !open {
             self.logout_confirm = false;
+        }
+    }
+
+    /// 未连接打印设备时点「打印」的引导弹窗：去蓝牙页连接，或取消。
+    fn print_connect_window(&mut self, ctx: &egui::Context) {
+        if !self.print_connect_confirm {
+            return;
+        }
+        let mut open = true;
+        let mut go_bluetooth = false;
+        let mut cancelled = false;
+        egui::Window::new("未连接打印设备")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(290.0);
+                ui.label(
+                    RichText::new("尚未连接打印设备")
+                        .size(14.5)
+                        .strong()
+                        .color(INK),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("请先连接蓝牙打印设备，再打印查看的订单小票。")
+                        .size(11.5)
+                        .color(MUTED),
+                );
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    let button_width = ((ui.available_width() - 8.0) / 2.0).max(96.0);
+                    if ui
+                        .add_sized(
+                            [button_width, 34.0],
+                            egui::Button::new(RichText::new("取消").size(12.5).color(INK))
+                                .fill(Color32::from_rgb(242, 242, 237))
+                                .corner_radius(7.0),
+                        )
+                        .clicked()
+                    {
+                        cancelled = true;
+                    }
+                    if ui
+                        .add_sized(
+                            [button_width, 34.0],
+                            egui::Button::new(
+                                RichText::new("去连接").size(12.5).strong().color(Color32::WHITE),
+                            )
+                            .fill(BLUE)
+                            .corner_radius(7.0),
+                        )
+                        .clicked()
+                    {
+                        go_bluetooth = true;
+                    }
+                });
+            });
+
+        if go_bluetooth {
+            self.print_connect_confirm = false;
+            self.set_page(Page::Bluetooth);
+        } else if cancelled || !open {
+            self.print_connect_confirm = false;
         }
     }
 
@@ -2606,7 +2689,7 @@ impl App {
                         }
                         ui.add_space(10.0);
                         if bluetooth_icon_button(ui).clicked() {
-                            self.bluetooth_window = true;
+                            self.set_page(Page::Bluetooth);
                         }
                     });
                 });
@@ -2884,7 +2967,7 @@ impl App {
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if printer_icon_button(ui).clicked() {
-                            self.bluetooth_window = true;
+                            self.set_page(Page::Bluetooth);
                         }
                     });
                 });
@@ -5227,6 +5310,7 @@ impl App {
                 }
                 ui.add_space(10.0);
                 let mut edit_index = None;
+                let mut print_index = None;
                 if ui.available_width() < 620.0 {
                     for index in indices {
                         let order = &self.orders[index];
@@ -5274,7 +5358,7 @@ impl App {
                                                 edit_index = Some(index);
                                             }
                                             if row_action(ui, "打印", GOLD) {
-                                                self.print_order = Some(index);
+                                                print_index = Some(index);
                                             }
                                         }
                                         status_pill(ui, order.redeemed);
@@ -5381,12 +5465,15 @@ impl App {
                                         edit_index = Some(index);
                                     }
                                     if row_action(ui, "打印", GOLD) {
-                                        self.print_order = Some(index);
+                                        print_index = Some(index);
                                     }
                                 }
                                 ui.end_row();
                             }
                         });
+                }
+                if let Some(index) = print_index {
+                    self.request_print(index);
                 }
                 if let Some(index) = edit_index {
                     if let Some(order) = self.orders.get(index) {
@@ -5539,6 +5626,15 @@ impl App {
     /// 当前账号可见的落单：管理员看全部，员工只看自己名下（按 seller 姓名）。
     fn order_visible_to_self(&self, order: &Order) -> bool {
         order_visible(&self.visible_seller(), order)
+    }
+
+    /// 落单记录点「打印」：已连接打印设备才打开预览；否则弹确认框引导去连接。
+    fn request_print(&mut self, index: usize) {
+        if printer_ready(&self.rules.printer_device) {
+            self.print_order = Some(index);
+        } else {
+            self.print_connect_confirm = true;
+        }
     }
 
     fn filtered_orders(&self) -> Vec<&Order> {
@@ -7340,67 +7436,155 @@ impl App {
         }
     }
 
-    fn bluetooth_window(&mut self, ctx: &egui::Context) {
-        if !self.bluetooth_window {
-            return;
-        }
-        let mut open = true;
-        egui::Window::new("连接打印设备")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(320.0)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.label(
-                    RichText::new("连接蓝牙打印设备")
-                        .size(15.0)
-                        .strong()
-                        .color(INK),
-                );
+    /// 蓝牙打印全屏页：显示当前连接状态、可选设备列表，连接/断开即写回
+    /// `rules.printer_device`（随 rules 云同步）。真实配对在系统蓝牙里完成。
+    fn bluetooth_page(&mut self, ui: &mut egui::Ui) {
+        let connected = self.rules.printer_device.clone();
+        let mut connect_to: Option<String> = None;
+        let mut disconnect = false;
+        let mut open_settings = false;
+
+        let width = ui.available_width().min(560.0);
+        egui::Frame::new()
+            .fill(SURFACE)
+            .stroke(Stroke::new(1.0_f32, BORDER))
+            .corner_radius(10.0)
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_width(width - 32.0);
+                ui.label(RichText::new("打印设备").size(15.0).strong().color(INK));
+                ui.add_space(10.0);
+
+                // ── 当前连接状态 ──────────────────────────────────────────
+                egui::Frame::new()
+                    .fill(if connected.is_empty() { BLUE_SOFT } else { TEAL_SOFT })
+                    .corner_radius(10.0)
+                    .inner_margin(Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        if connected.is_empty() {
+                            ui.label(
+                                RichText::new("尚未连接打印设备")
+                                    .size(14.0)
+                                    .strong()
+                                    .color(INK),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("连接后才能打印落单记录里的小票")
+                                    .size(11.5)
+                                    .color(MUTED),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(format!("已连接：{connected}"))
+                                    .size(14.0)
+                                    .strong()
+                                    .color(INK),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("可以打印落单记录里的小票了")
+                                    .size(11.5)
+                                    .color(MUTED),
+                            );
+                            ui.add_space(8.0);
+                            if ui
+                                .add_sized(
+                                    [ui.available_width(), 32.0],
+                                    egui::Button::new(
+                                        RichText::new("断开连接").size(12.5).color(CORAL),
+                                    )
+                                    .fill(SURFACE)
+                                    .corner_radius(7.0),
+                                )
+                                .clicked()
+                            {
+                                disconnect = true;
+                            }
+                        }
+                    });
+
+                ui.add_space(16.0);
+                ui.label(RichText::new("可选设备").size(13.0).strong().color(INK));
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new("请先在系统中完成蓝牙打印机的配对，再点击连接。")
-                        .size(11.5)
+                    RichText::new("请先在系统蓝牙中完成配对，再在此连接。")
+                        .size(11.0)
                         .color(MUTED),
                 );
+                ui.add_space(8.0);
+
+                for name in BLUETOOTH_PRINTERS {
+                    let is_current = *name == connected;
+                    egui::Frame::new()
+                        .fill(BG)
+                        .corner_radius(8.0)
+                        .inner_margin(Margin::symmetric(12, 9))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(*name).size(12.5).color(INK));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if is_current {
+                                        ui.label(RichText::new("使用中").size(11.0).color(TEAL));
+                                    } else if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("连接").size(11.5).color(Color32::WHITE),
+                                            )
+                                            .fill(BLUE)
+                                            .corner_radius(6.0),
+                                        )
+                                        .clicked()
+                                    {
+                                        connect_to = Some((*name).to_owned());
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(6.0);
+                }
+
                 ui.add_space(10.0);
                 if ui
                     .add_sized(
-                        [ui.available_width(), 36.0],
+                        [ui.available_width(), 34.0],
                         egui::Button::new(
-                            RichText::new("打开系统蓝牙设置")
-                                .size(12.5)
-                                .strong()
-                                .color(Color32::WHITE),
+                            RichText::new("打开系统蓝牙设置").size(12.0).strong(),
                         )
-                        .fill(BLUE)
                         .corner_radius(7.0),
                     )
                     .clicked()
                 {
-                    self.open_bluetooth_settings();
-                }
-                ui.add_space(8.0);
-                if ui
-                    .add_sized(
-                        [ui.available_width(), 36.0],
-                        egui::Button::new("刷新设备").corner_radius(7.0),
-                    )
-                    .clicked()
-                {
-                    self.toast = Some("未发现新的打印设备，请先在系统蓝牙中配对".to_owned());
+                    open_settings = true;
                 }
             });
-        if !open {
-            self.bluetooth_window = false;
+
+        if let Some(name) = connect_to {
+            self.rules.printer_device = name.clone();
+            self.toast = Some(format!("已连接打印设备：{name}"));
+        }
+        if disconnect {
+            self.rules.printer_device.clear();
+            self.toast = Some("已断开打印设备".to_owned());
+        }
+        if open_settings {
+            self.open_bluetooth_settings();
         }
     }
 
-    fn open_bluetooth_settings(&self) {
-        let _ = std::process::Command::new("explorer.exe")
-            .arg("ms-settings:bluetooth")
-            .spawn();
+    fn open_bluetooth_settings(&mut self) {
+        #[cfg(target_os = "android")]
+        {
+            // Android 端提示用户到系统设置里配对（真实跳转需 JNI intent，
+            // 当前仅做界面流程演示，不改动底层蓝牙栈）。
+            self.toast = Some("请在系统设置 → 蓝牙中完成打印机配对".to_owned());
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = std::process::Command::new("explorer.exe")
+                .arg("ms-settings:bluetooth")
+                .spawn();
+        }
     }
 
     fn persist(&mut self) {
@@ -7558,6 +7742,7 @@ impl App {
         save_setting(connection, "event_name", &self.rules.event_name);
         save_setting(connection, "order_lock_at", &self.rules.order_lock_at);
         save_setting(connection, "locked_numbers", &self.rules.locked_numbers.join(","));
+        save_setting(connection, "printer_device", &self.rules.printer_device);
         record_sync_changes(
             connection,
             // 首次写盘用「加载时的状态」当基线，否则整库会被当成新增推一遍。
@@ -8146,6 +8331,7 @@ fn rules_json(rules: &Rules) -> String {
         "event_name": rules.event_name,
         "order_lock_at": rules.order_lock_at,
         "locked_numbers": rules.locked_numbers,
+        "printer_device": rules.printer_device,
     })
     .to_string()
 }
@@ -8798,6 +8984,9 @@ fn load_rules(connection: &Connection, rules: &mut Rules) {
     if let Some(value) = setting_value(connection, "locked_numbers") {
         rules.locked_numbers = parse_locked_numbers(&value);
     }
+    if let Some(value) = setting_value(connection, "printer_device") {
+        rules.printer_device = value;
+    }
 }
 
 fn load_orders(connection: &Connection, orders: &mut Vec<Order>) {
@@ -9332,6 +9521,7 @@ impl eframe::App for App {
                                     Page::Redeem => self.redeem_page(ui),
                                     Page::Winners => self.winners_page(ui),
                                     Page::People => self.people_page(ui),
+                                    Page::Bluetooth => self.bluetooth_page(ui),
                                     Page::Settings => self.settings_page(ui),
                                     Page::MonthlySummary => self.monthly_summary_page(ui),
                                     Page::UserManagement => self.user_management_page(ui),
@@ -9344,7 +9534,6 @@ impl eframe::App for App {
             }
             self.order_details_window(ctx);
             self.print_preview_window(ctx);
-            self.bluetooth_window(ctx);
             self.edit_order_window(ctx);
             self.user_edit_window(ctx);
             // 往期开奖详情只读抽屉（需要 Page::Winners 下点击「查看」打开）。
@@ -9376,6 +9565,7 @@ impl eframe::App for App {
         // Manual logout confirmation (both entry points live in the logged-in
         // view). Placed after both branches so it is never missed.
         self.logout_window(ctx);
+        self.print_connect_window(ctx);
         self.handle_screenshot(ctx);
 
         #[cfg(target_os = "android")]
@@ -11368,6 +11558,11 @@ fn order_visible(scope: &Option<String>, order: &Order) -> bool {
         Some(seller) => order.seller == *seller,
         None => true,
     }
+}
+
+/// 是否已连接可用的打印设备：设备名为空（含纯空白）视为未连接。
+fn printer_ready(device: &str) -> bool {
+    !device.trim().is_empty()
 }
 
 fn order_matches(order: &Order, query: &str) -> bool {
@@ -13404,8 +13599,9 @@ mod user_tests {
     #[test]
     fn user_management_is_in_the_drawer() {
         let menu = Page::menu();
-        assert_eq!(menu.len(), 10);
+        assert_eq!(menu.len(), 11);
         assert!(menu.contains(&Page::FullEntry));
+        assert!(menu.contains(&Page::Bluetooth));
         assert!(menu.contains(&Page::UserManagement));
         assert_eq!(Page::UserManagement.menu_label(), "用户管理");
         assert_eq!(Page::Winners.menu_label(), "中奖信息录入››");
@@ -13423,9 +13619,10 @@ mod role_tests {
     fn admin_sees_all_pages_employee_only_sales_pages() {
         let admin = Page::menu_for(AccountRole::Admin);
         let employee = Page::menu_for(AccountRole::Employee);
-        assert_eq!(admin.len(), 10);
-        assert_eq!(employee.len(), 7);
+        assert_eq!(admin.len(), 11);
+        assert_eq!(employee.len(), 8);
         assert!(employee.contains(&Page::FullEntry), "员工也能用输入全单");
+        assert!(employee.contains(&Page::Bluetooth), "员工也能连接打印设备");
         assert!(!Page::FullEntry.admin_only());
         for page in [Page::UserManagement, Page::MonthlySummary, Page::Winners] {
             assert!(page.admin_only());
@@ -14211,5 +14408,12 @@ mod people_sales_tests {
         // 管理员选其他销售员时仍可查看对应明细。
         assert_eq!(people_rows_for(&rules, &orders, "2026-12-17", "红姐").len(), 1);
         assert_eq!(people_rows_for(&rules, &orders, "2026-12-17", "admin").len(), 1);
+    }
+
+    #[test]
+    fn printer_ready_requires_a_named_device() {
+        assert!(!printer_ready(""));
+        assert!(!printer_ready("   "));
+        assert!(printer_ready("POS-58 蓝牙打印机"));
     }
 }
