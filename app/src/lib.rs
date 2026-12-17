@@ -4096,10 +4096,10 @@ impl App {
         let top = area.top();
         let painter = ui.painter().clone();
         let now_secs = self.now_seconds();
-        let lock_reason = order_lock_reason(&self.rules, now_secs);
-        let open = draw_countdown_seconds_at(now_secs) > 0 && lock_reason.is_none();
+        let lock_reason = ordering_block_reason(&self.rules, now_secs);
+        let open = lock_reason.is_none();
 
-        // ---- countdown：优先显示距锁单的剩余可下单时间，否则到 15:00 开奖 ----
+        // ---- countdown：显示距管理员锁单时刻的剩余可下单时间 ----
         let count_rect = Rect::from_min_size(Pos2::new(left, top), Vec2::new(w, count_h));
         let clock = seconds_clock_text(order_countdown_seconds(&self.rules, now_secs));
         let count_font = FontId::proportional(26.0);
@@ -4119,7 +4119,7 @@ impl App {
             );
         }
         if let Some(badge) = countdown_badge(&self.rules, now_secs) {
-            let urgent = badge == "已锁单" || badge == "今日已开奖";
+            let urgent = badge == "已锁单";
             painter.text(
                 Pos2::new(count_rect.right() - 4.0, cy),
                 Align2::RIGHT_CENTER,
@@ -4372,7 +4372,7 @@ impl App {
                 self.toast = Some(
                     lock_reason
                         .clone()
-                        .unwrap_or_else(|| "今日 15:00 已开奖，不能继续落单".to_owned()),
+                        .unwrap_or_else(|| "尚未开设新期，不能继续落单".to_owned()),
                 );
             } else if self.draft_tickets.is_empty() {
                 self.toast = Some("请先添加号码".to_owned());
@@ -4413,7 +4413,7 @@ impl App {
                 self.toast = Some(
                     lock_reason
                         .clone()
-                        .unwrap_or_else(|| "今日 15:00 已开奖，不能继续落单".to_owned()),
+                        .unwrap_or_else(|| "尚未开设新期，不能继续落单".to_owned()),
                 );
             } else if !self.entry_number.trim().is_empty() {
                 self.add_draft_ticket();
@@ -4471,7 +4471,7 @@ impl App {
                 self.toast = Some(
                     lock_reason
                         .clone()
-                        .unwrap_or_else(|| "今日 15:00 已开奖，不能继续落单".to_owned()),
+                        .unwrap_or_else(|| "尚未开设新期，不能继续落单".to_owned()),
                 );
             } else if !self.entry_number.trim().is_empty() {
                 self.add_draft_ticket();
@@ -4633,12 +4633,8 @@ impl App {
             sync_ime_host(&revert_text);
             self.toast = Some(toast);
         };
-        if let Some(reason) = order_lock_reason(&self.rules, now_secs) {
+        if let Some(reason) = ordering_block_reason(&self.rules, now_secs) {
             reject(format!("{reason}，不能再购买号码"));
-            return;
-        }
-        if draw_countdown_seconds_at(now_secs) <= 0 {
-            reject("今日 15:00 已开奖，不能再购买号码".to_owned());
             return;
         }
         if number_is_locked(&self.rules, TicketKind::TwoDigit, number) {
@@ -4668,12 +4664,8 @@ impl App {
                 return;
             }
         };
-        if let Some(reason) = order_lock_reason(&self.rules, self.now_seconds()) {
+        if let Some(reason) = ordering_block_reason(&self.rules, self.now_seconds()) {
             self.toast = Some(format!("{reason}，不能再购买号码"));
-            return;
-        }
-        if draw_countdown_seconds_at(self.now_seconds()) <= 0 {
-            self.toast = Some("今日 15:00 已开奖，不能再购买号码".to_owned());
             return;
         }
         if number_is_locked(&self.rules, self.entry_kind, &number) {
@@ -4751,8 +4743,8 @@ impl App {
         let wrap_w = ui.available_width().min(460.0);
         let content_left = ui.available_rect_before_wrap().left();
         let left = content_left + ((ui.available_width() - wrap_w) * 0.5).max(0.0);
-        let lock_reason = order_lock_reason(&self.rules, self.now_seconds());
-        let open = draw_countdown_seconds_at(self.now_seconds()) > 0 && lock_reason.is_none();
+        let lock_reason = ordering_block_reason(&self.rules, self.now_seconds());
+        let open = lock_reason.is_none();
 
         // ---- 日期标题（参照截图：2026-12-16 miércoles） ------------------
         let header_h = 38.0;
@@ -5066,7 +5058,7 @@ impl App {
                 self.toast = Some(
                     lock_reason
                         .clone()
-                        .unwrap_or_else(|| "今日 15:00 已开奖，不能继续落单".to_owned()),
+                        .unwrap_or_else(|| "尚未开设新期，不能继续落单".to_owned()),
                 );
             } else if !self.entry_number.trim().is_empty() {
                 self.add_full_entry_ticket();
@@ -5091,7 +5083,7 @@ impl App {
                 self.toast = Some(
                     lock_reason
                         .clone()
-                        .unwrap_or_else(|| "今日 15:00 已开奖，不能继续落单".to_owned()),
+                        .unwrap_or_else(|| "尚未开设新期，不能继续落单".to_owned()),
                 );
             } else if !self.entry_number.trim().is_empty() {
                 self.add_full_entry_ticket();
@@ -5144,7 +5136,7 @@ impl App {
                 self.toast = Some(
                     lock_reason
                         .clone()
-                        .unwrap_or_else(|| "今日 15:00 已开奖，不能继续落单".to_owned()),
+                        .unwrap_or_else(|| "尚未开设新期，不能继续落单".to_owned()),
                 );
             } else if self.draft_tickets.is_empty() {
                 self.toast = Some("请先添加号码".to_owned());
@@ -5253,7 +5245,7 @@ impl App {
                 return;
             }
         };
-        if let Some(reason) = order_lock_reason(&self.rules, self.now_seconds()) {
+        if let Some(reason) = ordering_block_reason(&self.rules, self.now_seconds()) {
             self.toast = Some(format!("{reason}，不能再购买号码"));
             return;
         }
@@ -5302,8 +5294,8 @@ impl App {
             self.toast = Some("账号已到期，当前为只读模式，不能落单".to_owned());
             return;
         }
-        // 后台/中奖号码页设置的锁单时间优先于固定的 15:00 截止。
-        if let Some(reason) = order_lock_reason(&self.rules, self.now_seconds()) {
+        // 管理员设置的锁单时刻是唯一权威：仅在开设的窗口内可落单。
+        if let Some(reason) = ordering_block_reason(&self.rules, self.now_seconds()) {
             self.toast = Some(format!("{reason}，不能落单"));
             return;
         }
@@ -5311,11 +5303,6 @@ impl App {
         if let Some(number) = first_locked_ticket(&self.rules, &self.draft_tickets) {
             let number = number.to_owned();
             self.toast = Some(format!("号码 {number} 已锁定，不能落单"));
-            return;
-        }
-        // The 15:00 draw is a hard cutoff: never persist an order afterwards.
-        if draw_countdown_seconds_at(self.now_seconds()) <= 0 {
-            self.toast = Some("今日 15:00 已开奖，不能继续落单".to_owned());
             return;
         }
         let total_by_kind = |kind: TicketKind| -> u32 {
@@ -12368,29 +12355,35 @@ mod field_tests {
 
 // ---- 落单页参考图复刻：倒计时、票面手绘与输入解析 -------------------------
 
-/// Seconds left until today's 15:00 draw. Negative once the draw has passed.
-/// `now_local_seconds()` already carries the local UTC offset, so "15:00" is
-/// the same wall-clock time the user sees on the phone.
-/// 落单页倒计时右侧的状态文字：已锁单 > 今日已开奖 > 本期锁单时点 > 无。
-/// 归零时明确告诉用户「今日已开奖」，不再只是一个静止的 00:00:00。
+/// 落单页倒计时右侧的状态文字：已锁单 > 本期锁单时刻 > 未开设新期。
+/// 截止时间完全以管理员设置的锁单时刻为准，不再有固定的 15:00 开奖。
 fn countdown_badge(rules: &Rules, now_secs: i64) -> Option<String> {
     if order_lock_reason(rules, now_secs).is_some() {
         return Some("已锁单".to_owned());
     }
-    if draw_countdown_seconds_at(now_secs) <= 0 {
-        return Some("今日已开奖".to_owned());
+    if let Some(badge) = lock_time_badge(rules) {
+        return Some(badge);
     }
-    lock_time_badge(rules)
+    Some("未开设新期".to_owned())
 }
 
-fn draw_countdown_seconds_at(secs: i64) -> i64 {
-    deadline_delta(secs)
+/// 唯一的下单窗口判定：管理员设置的锁单时刻是唯一权威截止时间。
+/// 保存锁单时间 = 开设新的一期；只有当前时间早于该时刻才可以落单。
+/// 返回 `Some(原因)` 表示禁止落单：已过锁单时刻给出锁单原因，
+/// 未设置合法锁单时刻表示尚未开设新期。返回 `None` 表示窗口开放。
+fn ordering_block_reason(rules: &Rules, now_secs: i64) -> Option<String> {
+    if let Some(reason) = order_lock_reason(rules, now_secs) {
+        return Some(reason);
+    }
+    if parse_lock_datetime(&rules.order_lock_at).is_none() {
+        return Some("尚未开设新期（未设置锁单时间）".to_owned());
+    }
+    None
 }
 
-/// Pure helper so the 15:00 cutoff can be unit-tested without waiting for the
-/// wall clock. `secs` is already local (UTC offset applied).
-fn deadline_delta(secs: i64) -> i64 {
-    secs.div_euclid(86_400) * 86_400 + 15 * 3_600 - secs
+#[cfg(test)]
+fn ordering_open(rules: &Rules, now_secs: i64) -> bool {
+    ordering_block_reason(rules, now_secs).is_none()
 }
 
 /// 把界面上选择的本地时间解析成与 `now_local_seconds()` 同一时区的秒数。
@@ -13284,14 +13277,12 @@ fn seconds_clock_text(secs: i64) -> String {
     format!("{:02}:{:02}:{:02}", s / 3_600, (s % 3_600) / 60, s % 60)
 }
 
-/// 落单页大倒计时用的「剩余可下单时间」：取「距锁单时刻」与「距 15:00 开奖」
-/// 两者中较早到点的一个，与 `open`（能否下单）的判断口径完全一致。
-/// 锁单时间未设置或非法时只按 15:00 开奖倒计时。
+/// 落单页大倒计时用的「剩余可下单时间」：完全以管理员设置的锁单时刻为准。
+/// 锁单时刻是唯一权威截止时间；未设置或非法（尚未开设新期）时返回 0。
 fn order_countdown_seconds(rules: &Rules, now_secs: i64) -> i64 {
-    let to_draw = deadline_delta(now_secs);
     match parse_lock_datetime(&rules.order_lock_at) {
-        Some(deadline) => to_draw.min(deadline - now_secs).max(0),
-        None => to_draw,
+        Some(deadline) => (deadline - now_secs).max(0),
+        None => 0,
     }
 }
 
@@ -13560,12 +13551,29 @@ mod deadline_tests {
     use super::*;
 
     #[test]
-    fn draw_cutoff_is_15_00_local() {
-        assert_eq!(deadline_delta(0), 15 * 3_600, "midnight -> 15 hours left");
-        assert_eq!(deadline_delta(8 * 3_600 + 50 * 60 + 19), 6 * 3_600 + 9 * 60 + 41);
-        assert_eq!(deadline_delta(15 * 3_600 - 1), 1);
-        assert_eq!(deadline_delta(15 * 3_600), 0);
-        assert_eq!(deadline_delta(15 * 3_600 + 1), -1, "after the draw it is closed");
+    fn lock_time_is_the_only_cutoff() {
+        let midnight = days_from_civil((2026, 12, 18)) * 86_400;
+        let mut rules = Rules::default();
+
+        // 未开设新期：无窗口、倒计时为 0，任何时刻都禁止落单。
+        assert!(!ordering_open(&rules, midnight));
+        assert_eq!(order_countdown_seconds(&rules, midnight), 0);
+        assert!(ordering_block_reason(&rules, midnight).unwrap().contains("尚未开设新期"));
+
+        // 保存锁单时刻到次日 16:00（晚于旧 15:00 也照样生效）：开设新期。
+        rules.order_lock_at = "2026-12-18 16:00".to_owned();
+        let deadline = parse_lock_datetime(&rules.order_lock_at).unwrap();
+        assert!(ordering_open(&rules, deadline - 60), "锁单前可落单");
+        assert_eq!(order_countdown_seconds(&rules, deadline - 60), 60);
+        // 过了旧的 15:00 但仍未到锁单时刻：依然开放、倒计时继续。
+        let after_1500 = midnight + 15 * 3_600 + 1;
+        assert!(ordering_open(&rules, after_1500), "15:00 之后、锁单之前仍可落单");
+        assert_eq!(order_countdown_seconds(&rules, after_1500), 60 * 60 - 1);
+
+        // 到点即锁单：不可落单、倒计时归零。
+        assert!(!ordering_open(&rules, deadline));
+        assert_eq!(order_countdown_seconds(&rules, deadline), 0);
+        assert!(ordering_block_reason(&rules, deadline).unwrap().contains("锁单"));
     }
 }
 
@@ -14582,25 +14590,25 @@ mod order_lock_tests {
     }
 
     #[test]
-    fn countdown_uses_lock_deadline_when_set() {
-        // 以某天 00:00（本地秒）为基准，15:00 开奖还有 15 小时。
+    fn countdown_is_pure_lock_deadline() {
         let midnight = days_from_civil((2026, 12, 18)) * 86_400;
         let mut rules = Rules::default();
-        assert_eq!(order_countdown_seconds(&rules, midnight), 15 * 3_600);
 
-        // 锁单设在 14:00：比 15:00 开奖更早，取锁单点（14 小时）。
+        // 未开设新期：没有权威截止时间，倒计时为 0。
+        assert_eq!(order_countdown_seconds(&rules, midnight), 0);
+
+        // 锁单设在 16:00（晚于旧 15:00 也照样生效）：距锁单 16 小时。
+        rules.order_lock_at = "2026-12-18 16:00".to_owned();
+        assert_eq!(order_countdown_seconds(&rules, midnight), 16 * 3_600);
+
+        // 锁单设在 14:00：距锁单 14 小时，不再被任何固定开奖时刻截断。
         rules.order_lock_at = "2026-12-18 14:00".to_owned();
         assert_eq!(order_countdown_seconds(&rules, midnight), 14 * 3_600);
 
-        // 锁单设在 16:00：晚于开奖，仍以 15:00 为准（与能否下单一致）。
-        rules.order_lock_at = "2026-12-18 16:00".to_owned();
-        assert_eq!(order_countdown_seconds(&rules, midnight), 15 * 3_600);
-
-        // 已过锁单点返回 0；坏数据回落到开奖倒计时。
-        rules.order_lock_at = "2026-12-18 14:00".to_owned();
+        // 已过锁单点返回 0；坏数据视为未开设新期返回 0。
         assert_eq!(order_countdown_seconds(&rules, midnight + 15 * 3_600), 0);
         rules.order_lock_at = "坏数据".to_owned();
-        assert_eq!(order_countdown_seconds(&rules, midnight), 15 * 3_600);
+        assert_eq!(order_countdown_seconds(&rules, midnight), 0);
     }
 
     #[test]
@@ -14638,19 +14646,20 @@ mod order_lock_tests {
     fn countdown_badge_distinguishes_locked_closed_and_open() {
         let midnight = days_from_civil((2026, 12, 18)) * 86_400;
         let mut rules = Rules::default();
-        // 当天 15:00 前、未设锁单：显示本期锁单时点（若设了）。
+
+        // 未开设新期：明确提示去设锁单时间，不再写「今日已开奖」。
+        assert_eq!(countdown_badge(&rules, midnight).as_deref(), Some("未开设新期"));
+
+        // 设了锁单时刻、尚未到点：显示锁单时点。
         rules.order_lock_at = "2026-12-18 14:30:45".to_owned();
         assert_eq!(
             countdown_badge(&rules, midnight).as_deref(),
             Some("14:30:45 锁单")
         );
-        // 过了 15:00 开奖：明确写「今日已开奖」，不只是静止 00:00:00。
-        let after_draw = midnight + 16 * 3_600;
-        rules.order_lock_at.clear();
-        assert_eq!(countdown_badge(&rules, after_draw).as_deref(), Some("今日已开奖"));
+
         // 已过锁单点：优先显示已锁单。
-        rules.order_lock_at = "2026-12-18 14:00".to_owned();
-        assert_eq!(countdown_badge(&rules, after_draw).as_deref(), Some("已锁单"));
+        let after_lock = midnight + 16 * 3_600;
+        assert_eq!(countdown_badge(&rules, after_lock).as_deref(), Some("已锁单"));
     }
 }
 
