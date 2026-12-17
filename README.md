@@ -99,6 +99,6 @@ powershell -ExecutionPolicy Bypass -File .\build-rust-apk.ps1 -Release
 - **键盘避让**：`adjustResize` 在 `NativeActivity` 上不生效，改用 `adjustNothing` + Java 上报 IME 高度，Rust 用底部面板预留空间。
 - **窗口尺寸**：手机逻辑宽度按 400pt 设计，宽度小于 620pt 时页面切换为单列卡片布局。
 - **`*.workers.dev` 在国内网络会被重置**：表现为 `pull failed: io: unexpected end of file` 或 `timeout: global`，Web 端能打开不代表 App 能连。已给 Worker 绑定自定义域名 **`https://sync.sanbiaolaoduo.com`**（wrangler 路由 + Cloudflare DNS CNAME），手机和后台都改用它，实测国内直连可拉取，不再需要 SOCKS 代理或 USB 端口转发。`python scripts/prod_relay.py` + `adb reverse tcp:8791 tcp:8791` 仅作断网调试兜底。
-- **后台固定公网入口**：`https://admin.sanbiaolaoduo.com`（Cloudflare 固定隧道 `sanbiao-admin`），取代原来每次重启都变的 `trycloudflare.com` 临时地址。启动方式见 `admin/README.md`「固定隧道」一节。
+- **后台固定公网入口**：`https://admin.sanbiaolaoduo.com`（Cloudflare 固定隧道 `sanbiao-admin`）。2026-12-17 起后台 Node 服务与隧道已迁到常开的雨云香港服务器（`38.244.14.194`，Ubuntu 24.04，2C/2G，月付），本机关机不再影响访问；部署与 systemd 说明见 `admin/README.md`「常开服务器部署」一节。
 - **拉取游标取各表最大时间的「最小值」**：同一张表一次返回超过 5000 行且时间戳完全相同时，可能漏行；单店铺量级不会碰到。
 - **有效期 / 停用的生效范围**：**停用（`active=0`）是硬闸门**，不分角色一律拦登录，且不看日期立刻生效。**日期类限制按角色分流**：员工到期（`license_end` 之后）/ 未生效（`license_start` 之前）拦登录；管理员只是后台授予的身份，到期仍能进页面，但进入只读模式——落单、开奖、兑奖、删除订单、用户管理、设置全部禁用，顶部黄条写明原因，续期后自动解锁。会话中途云端下发新期限会实时重算权限，不用重新登录。`licenses` 没有对应行时退回读员工档案 `manage_users`；两处都没有记录（纯种子模式 / 读不到库）才放行。

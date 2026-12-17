@@ -158,6 +158,17 @@ cloudflared.exe tunnel --config config.yml run sanbiao-admin
 
 后台固定入口：**https://admin.sanbiaolaoduo.com**；App/后台同步入口：**https://sync.sanbiaolaoduo.com**。两个地址都不再随重启变化，App 同步也不需要 `adb reverse`。
 
+### 常开服务器部署（2026-12-17 起，推荐）
+
+后台 Node 服务与固定隧道已从 Windows 电脑迁到常开的雨云香港服务器，电脑关机不再影响后台：
+
+- 服务器：雨云 cn-hk1（中国香港四区，IIJ 线路），`38.244.14.194`，Ubuntu 24.04，2C/2G/30G，月付（下次到期 2027-01-17，控制台可开自动续费）。
+- 程序目录：`/opt/sanbiao-lite/admin`（`server.mjs`、`sync.mjs`、`schema.sql`、`public/`、`data/admin.db`、`data/secret.key`、`data/sync.json`）；Node v22.24.0 装在 `/usr/local/bin/node`。
+- systemd 两个常驻服务：`sanbiao-admin.service`（监听 `127.0.0.1:8788`，`Restart=always`）和 `sanbiao-tunnel.service`（cloudflared，配置在 `/etc/cloudflared/config.yml`，凭据 `/etc/cloudflared/sanbiao-admin.json`）。
+- 常用命令：`systemctl status sanbiao-admin sanbiao-tunnel`、`journalctl -u sanbiao-admin -f`、`systemctl restart sanbiao-admin`。
+- 更新代码：本地改完 `admin/server.mjs` 等后，用 scp 传到 `/opt/sanbiao-lite/admin/` 再 `systemctl restart sanbiao-admin`；数据库备份可 `sqlite3 /opt/sanbiao-lite/admin/data/admin.db ".backup /root/admin-backup-$(date +%F).db"`。
+- 本机的 `admin\start-public-named.cmd` 仅作为应急备用，平时不要同时启动（同一隧道双连接会分流请求）。
+
 ### 配置固定隧道（一次性）
 
 ```powershell
