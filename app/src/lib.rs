@@ -2799,10 +2799,25 @@ impl App {
         }
     }
 
+    /// 侧栏头像旁的名字：显示「昵称（账号）」，例如「红姐（c003）」。
+    /// 昵称取员工档案 `manage_users.name`（管理员无档案时回退账号）；账号取
+    /// 登录名 `current_user`。两者相同（如管理员 admin）时只显示一个，避免
+    /// 「admin（admin）」这种重复。
     fn nav_name(&self) -> String {
-        self.current_user
-            .clone()
-            .unwrap_or_else(|| "未登录".to_owned())
+        let Some(account) = self.current_user.as_deref() else {
+            return "未登录".to_owned();
+        };
+        Self::nav_display_name(account, &self.current_seller_name())
+    }
+
+    /// 侧栏头像旁的名字格式：「昵称（账号）」，例如「红姐（c003）」。
+    /// 昵称与账号相同（管理员无员工档案时回退成账号）就只显示一个，避免重复。
+    fn nav_display_name(account: &str, nickname: &str) -> String {
+        if nickname.is_empty() || nickname == account {
+            account.to_owned()
+        } else {
+            format!("{nickname}（{account}）")
+        }
     }
 
     /// 落单记到当前登录员工名下：`manage_users.name` 就是后台同步下来的员工
@@ -14619,6 +14634,16 @@ mod order_lock_tests {
         assert_eq!(order_countdown_seconds(&rules, midnight + 15 * 3_600), 0);
         rules.order_lock_at = "坏数据".to_owned();
         assert_eq!(order_countdown_seconds(&rules, midnight), 0);
+    }
+
+    #[test]
+    fn nav_display_name_shows_nickname_and_account() {
+        // 员工有昵称：昵称（账号）。
+        assert_eq!(App::nav_display_name("c003", "红姐"), "红姐（c003）");
+        // 管理员无员工档案、昵称回退为账号：只显示一个，避免 admin（admin）。
+        assert_eq!(App::nav_display_name("admin", "admin"), "admin");
+        // 昵称为空 likewise 只显示账号。
+        assert_eq!(App::nav_display_name("c004", ""), "c004");
     }
 
     #[test]
