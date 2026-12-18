@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS orders (
     commission REAL NOT NULL,
     redeemed   INTEGER NOT NULL,
     voided     INTEGER NOT NULL DEFAULT 0,
+    qr_token   TEXT NOT NULL DEFAULT '',
     updated_at INTEGER NOT NULL,
     deleted    INTEGER NOT NULL DEFAULT 0,
     device_id  TEXT NOT NULL DEFAULT ''

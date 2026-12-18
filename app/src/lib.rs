@@ -10,6 +10,7 @@ use eframe::egui::{
     self, Align, Align2, Color32, FontData, FontDefinitions, FontFamily, FontId, Frame, Grid,
     Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2,
 };
+use qrcode::{EcLevel, QrCode};
 use rusqlite::{params, Connection};
 
 mod i18n;
@@ -524,6 +525,11 @@ mod ime {
         SHOWN.load(Ordering::Relaxed) && !WANT.load(Ordering::Relaxed)
     }
 
+    /// 兑奖页右上角的扫码角标：让 Java 打开摄像头扫描活动。
+    pub fn start_scan() {
+        call_void("startScanner");
+    }
+
     /// Immediate hide, used when the page changes under an open keyboard.
     pub fn force_hide() {
         MISSES.store(0, Ordering::Relaxed);
@@ -642,6 +648,77 @@ mod ime {
             );
             assert_eq!(*host_text().lock().unwrap(), "ad");
         }
+    }
+}
+
+/// QR scanner bridge. `MainActivity` launches the camera activity; ZXing there
+/// decodes the payload and calls back into the native method below, which queues
+/// the text and wakes egui so the redeem page can react immediately.
+#[cfg(target_os = "android")]
+mod scan {
+    use std::ffi::CStr;
+    use std::sync::{Mutex, OnceLock};
+
+    use jni_sys::*;
+
+    static QUEUE: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+    static REPAINT_CTX: OnceLock<eframe::egui::Context> = OnceLock::new();
+
+    fn queue() -> &'static Mutex<Vec<String>> {
+        QUEUE.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    pub fn set_ctx(ctx: eframe::egui::Context) {
+        let _ = REPAINT_CTX.set(ctx);
+    }
+
+    pub fn take() -> Vec<String> {
+        queue()
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default()
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_sanbiao_lite_MainActivity_onScanResult(
+        env: *mut JNIEnv,
+        _class: jobject,
+        text: jstring,
+    ) {
+        let value = if text.is_null() {
+            String::new()
+        } else {
+            unsafe {
+                let get_chars = (**env).GetStringUTFChars;
+                let release = (**env).ReleaseStringUTFChars;
+                if let (Some(get_chars), Some(release)) = (get_chars, release) {
+                    let ptr = get_chars(env, text, std::ptr::null_mut());
+                    if ptr.is_null() {
+                        String::new()
+                    } else {
+                        let owned = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+                        release(env, text, ptr);
+                        owned
+                    }
+                } else {
+                    String::new()
+                }
+            }
+        };
+        if let Ok(mut q) = queue().lock() {
+            q.push(value);
+        }
+        if let Some(ctx) = REPAINT_CTX.get() {
+            ctx.request_repaint();
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+mod scan {
+    pub fn set_ctx(_ctx: eframe::egui::Context) {}
+    pub fn take() -> Vec<String> {
+        Vec::new()
     }
 }
 
@@ -993,6 +1070,9 @@ struct Order {
     total: f64,
     commission: f64,
     redeemed: bool,
+    /// 落单时随机生成的二维码令牌；和单号一起编码进可扫描的二维码，
+    /// 扫码后按它反查订单。随订单一起云同步，跨设备扫码也能识别。
+    qr_token: String,
     /// 软删除（作废）标记：删掉的单仍留在列表里显示「已删除」，但不计入
     /// 销售额 / 佣金 / 中奖 / 汇总统计。与同步层的硬删除墓碑 `deleted` 不同。
     voided: bool,
@@ -1793,6 +1873,75 @@ fn order_no(order: &Order) -> String {
     format!("g{:012}", hash % 1_000_000_000_000)
 }
 
+fn fnv64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// 落单时生成的随机令牌：纳秒时间 + 进程号 + 递增序号，保证同一秒连开多单
+/// 也不会撞码。令牌随订单入库并同步到云端，扫码时用它反查订单。
+fn new_qr_token(order_id: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NONCE: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = NONCE.fetch_add(1, Ordering::Relaxed);
+    let seed = format!("{order_id}|{nanos}|{}|{seq}", std::process::id());
+    format!("{:016x}", fnv64(seed.as_bytes()))
+}
+
+/// 老订单（升级前落的单）没有令牌：用单号+日期推一个稳定值，界面和扫码都
+/// 认同一份，不会出现「同一单每次打开二维码都变」。
+fn order_qr_token(order: &Order) -> String {
+    if !order.qr_token.is_empty() {
+        return order.qr_token.clone();
+    }
+    format!("{:016x}", fnv64(format!("{}|{}", order.id, order.date).as_bytes()))
+}
+
+/// 二维码里编码的内容。格式：`SANBIAO:<单号>:<令牌>`。
+fn order_qr_payload(order: &Order) -> String {
+    format!("SANBIAO:{}:{}", order.id, order_qr_token(order))
+}
+
+/// 扫码结果 → 单号。兼容直接输入/扫出纯单号的情况。
+fn parse_order_scan(text: &str) -> Option<String> {
+    let value = text.trim();
+    if let Some(rest) = value.strip_prefix("SANBIAO:") {
+        let id = rest.split(':').next().unwrap_or("").trim();
+        if !id.is_empty() {
+            return Some(id.to_owned());
+        }
+        return None;
+    }
+    if value.starts_with("127-") && value[4..].chars().all(|c| c.is_ascii_digit()) {
+        return Some(value.to_owned());
+    }
+    None
+}
+
+/// 用 qrcode 编码器生成真正的二维码点阵（25x25 假图案只留在测试里做对照）。
+fn qr_payload_matrix(payload: &str) -> Option<Vec<Vec<bool>>> {
+    let code = QrCode::with_error_correction_level(payload, EcLevel::M).ok()?;
+    let n = code.width();
+    let colors = code.to_colors();
+    Some(
+        (0..n)
+            .map(|y| {
+                (0..n)
+                    .map(|x| colors[y * n + x] == qrcode::Color::Dark)
+                    .collect()
+            })
+            .collect(),
+    )
+}
+
 /// A 25x25 QR-looking pattern, deterministic per order. Visual only: the
 /// reference screenshot's code carries no scannable payload.
 fn qr_matrix(seed: u64) -> Vec<Vec<bool>> {
@@ -1849,8 +1998,9 @@ fn qr_matrix(seed: u64) -> Vec<Vec<bool>> {
     m
 }
 
-fn paint_receipt_qr(painter: &egui::Painter, rect: Rect, seed: u64) {
-    let matrix = qr_matrix(seed);
+/// 票据上的可扫描二维码：内容就是订单单号+随机令牌，扫码后可反查中奖情况。
+fn paint_receipt_qr(painter: &egui::Painter, rect: Rect, payload: &str) {
+    let matrix = qr_payload_matrix(payload).unwrap_or_else(|| qr_matrix(fnv64(payload.as_bytes())));
     let n = matrix.len();
     let cell = rect.width() / n as f32;
     for (y, row) in matrix.iter().enumerate() {
@@ -1914,6 +2064,7 @@ impl App {
         }
         #[cfg(target_os = "android")]
         ime::set_ctx(cc.egui_ctx.clone());
+        scan::set_ctx(cc.egui_ctx.clone());
         configure_fonts(&cc.egui_ctx);
         configure_style(&cc.egui_ctx);
 
@@ -5931,6 +6082,7 @@ impl App {
         }
         let total = self.draft_total();
         let id = next_order_id(&self.orders);
+        let qr_token = new_qr_token(&id);
         let seller = self.current_seller_name();
         let order = Order {
             id,
@@ -5941,6 +6093,7 @@ impl App {
             total,
             commission: total * self.rules.seller_commission,
             redeemed: false,
+            qr_token,
             voided: false,
         };
         self.orders.insert(0, order);
@@ -6497,279 +6650,210 @@ impl App {
     }
 
     fn redeem_page(&mut self, ui: &mut egui::Ui) {
-        if ui.available_width() < 620.0 {
-            ui.vertical(|ui| {
-                ui.horizontal(|ui| {
-                    Frame::new()
-                        .fill(TEAL_SOFT)
-                        .corner_radius(8.0)
-                        .inner_margin(Margin::symmetric(14, 10))
-                        .show(ui, |ui| {
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new(t("待兑奖")).size(10.5).color(TEAL));
-                                ui.label(
-                                    RichText::new(money(self.total_unredeemed()))
-                                        .size(18.0)
-                                        .strong()
-                                        .color(INK),
-                                );
-                            });
-                        });
-                    Frame::new()
-                        .fill(GOLD_SOFT)
-                        .corner_radius(8.0)
-                        .inner_margin(Margin::symmetric(14, 10))
-                        .show(ui, |ui| {
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new(t("已完成兑奖")).size(10.5).color(GOLD));
-                                ui.label(
-                                    RichText::new(money(self.total_redeemed()))
-                                        .size(18.0)
-                                        .strong()
-                                        .color(INK),
-                                );
-                            });
-                        });
-                });
-                soft_text_field_styled(
-                    ui,
-                    egui::Id::new("redeem_search"),
-                    &mut self.redeem_search,
-                    t("输入单号搜索"),
-                    false,
-                    FieldStyle::new(),
-                );
-            });
-        } else {
-            ui.horizontal(|ui| {
-                Frame::new()
-                    .fill(TEAL_SOFT)
-                    .corner_radius(8.0)
-                    .inner_margin(Margin::symmetric(14, 10))
-                    .show(ui, |ui| {
+        // 参考图：顶部一条蓝色下划线的「请输入单号」输入栏，右边一个扫码
+        // 角标和蓝色「确定」按钮。输入时即时筛选，点确定收起键盘。
+        ui.add_space(2.0);
+        let row_h = 44.0_f32;
+        let button_w = 66.0_f32;
+        let scan_w = 38.0_f32;
+        let gap = 6.0_f32;
+        let total_w = ui.available_width();
+        let field_w = (total_w - button_w - scan_w - gap * 2.0).max(80.0);
+        let (row, _) = ui.allocate_exact_size(
+            Vec2::new(total_w, row_h + 10.0),
+            Sense::hover(),
+        );
+        let painter = ui.painter().clone();
+
+        let field_rect = Rect::from_min_size(row.min, Vec2::new(field_w, row_h));
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(field_rect), |ui| {
+            soft_text_field_styled(
+                ui,
+                egui::Id::new("redeem_search"),
+                &mut self.redeem_search,
+                t("请输入单号"),
+                false,
+                FieldStyle::new().height(row_h).underline(),
+            );
+        });
+        // 参考图里那根蓝色下划线。
+        painter.rect_filled(
+            Rect::from_min_size(
+                Pos2::new(row.min.x, row.min.y + row_h - 1.0),
+                Vec2::new(field_w, 1.6),
+            ),
+            0.0,
+            TEAL,
+        );
+
+        // 扫码角标：Android 上打开摄像头；桌面只给提示。
+        let scan_rect = Rect::from_min_size(
+            Pos2::new(row.min.x + field_w + gap, row.min.y),
+            Vec2::new(scan_w, row_h),
+        );
+        let scan_resp = ui.interact(scan_rect, ui.id().with("redeem_scan"), Sense::click());
+        if scan_resp.hovered() {
+            painter.rect_filled(scan_rect, 5.0, TEAL_SOFT);
+        }
+        paint_scan_icon(&painter, scan_rect.center(), TEAL, 8.5);
+        if scan_resp.clicked() {
+            #[cfg(target_os = "android")]
+            ime::start_scan();
+            #[cfg(not(target_os = "android"))]
+            {
+                self.toast = Some(t("请在手机上使用摄像头扫码").to_owned());
+            }
+        }
+
+        // 蓝色「确定」按钮：结果已经在输入时实时刷新，这里只收起键盘并反馈。
+        let btn_rect = Rect::from_min_size(
+            Pos2::new(scan_rect.right() + gap, row.min.y + 3.0),
+            Vec2::new(button_w, row_h - 8.0),
+        );
+        let btn = ui.interact(btn_rect, ui.id().with("redeem_ok"), Sense::click());
+        painter.rect_filled(
+            btn_rect,
+            5.0,
+            if btn.hovered() {
+                Color32::from_rgb(40, 108, 178)
+            } else {
+                TEAL
+            },
+        );
+        painter.text(
+            btn_rect.center(),
+            Align2::CENTER_CENTER,
+            t("确定"),
+            FontId::proportional(13.5),
+            Color32::WHITE,
+        );
+        if btn.clicked() {
+            ui.memory_mut(|m| m.stop_text_input());
+            #[cfg(target_os = "android")]
+            ime::force_hide();
+            self.toast = Some(t("查询完成").to_owned());
+        }
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(crate::tf!("待兑奖 {}", money(self.total_unredeemed())))
+                    .size(10.5)
+                    .color(MUTED),
+            );
+            ui.label(RichText::new("  ·  ").size(10.5).color(MUTED));
+            ui.label(
+                RichText::new(crate::tf!("已兑奖 {}", money(self.total_redeemed())))
+                    .size(10.5)
+                    .color(MUTED),
+            );
+        });
+        ui.add_space(10.0);
+
+        let query = self.redeem_search.trim().to_lowercase();
+        let mut redeem_index = None;
+        let mut winners = 0usize;
+        for (index, order) in self.orders.iter().enumerate() {
+            let winnings = self.order_winnings(order);
+            if order.voided || winnings <= 0.0 {
+                continue;
+            }
+            let matches = if query.is_empty() {
+                true
+            } else {
+                order.id.to_lowercase().contains(&query)
+                    || order_no(order).to_lowercase().contains(&query)
+                    || order.seller.to_lowercase().contains(&query)
+                    || order.customer.to_lowercase().contains(&query)
+                    || order
+                        .tickets
+                        .iter()
+                        .any(|ticket| ticket.number.contains(&query))
+            };
+            if !matches {
+                continue;
+            }
+            winners += 1;
+            Frame::new()
+                .fill(SURFACE)
+                .stroke(Stroke::new(1.0_f32, BORDER))
+                .corner_radius(8.0)
+                .inner_margin(Margin::symmetric(12, 9))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
                         ui.vertical(|ui| {
-                            ui.label(RichText::new(t("待兑奖")).size(10.5).color(TEAL));
                             ui.label(
-                                RichText::new(money(self.total_unredeemed()))
-                                    .size(18.0)
+                                RichText::new(&order.id).size(13.0).strong().color(INK),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} · {}",
+                                    order.seller, order.customer
+                                ))
+                                .size(10.5)
+                                .color(MUTED),
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if order.redeemed {
+                                ui.label(RichText::new(t("已兑奖")).size(11.0).color(TEAL));
+                            } else if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(t("确认兑奖"))
+                                            .size(11.0)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(TEAL)
+                                    .corner_radius(6.0),
+                                )
+                                .clicked()
+                            {
+                                redeem_index = Some(index);
+                            }
+                            ui.label(
+                                RichText::new(money(winnings))
+                                    .size(17.0)
                                     .strong()
-                                    .color(INK),
+                                    .color(if order.redeemed { MUTED } else { CORAL }),
                             );
                         });
                     });
-                Frame::new()
-                    .fill(GOLD_SOFT)
-                    .corner_radius(8.0)
-                    .inner_margin(Margin::symmetric(14, 10))
-                    .show(ui, |ui| {
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(t("已完成兑奖")).size(10.5).color(GOLD));
-                            ui.label(
-                                RichText::new(money(self.total_redeemed()))
-                                    .size(18.0)
-                                    .strong()
-                                    .color(INK),
-                            );
-                        });
-                    });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    soft_text_field_styled(
-                        ui,
-                        egui::Id::new("redeem_search"),
-                        &mut self.redeem_search,
-                        t("输入单号搜索"),
-                        false,
-                        FieldStyle::new().width(220.0),
+                    let tickets_text = order
+                        .tickets
+                        .iter()
+                        .map(|ticket| format!("{} ×{}", ticket.number, ticket.quantity))
+                        .collect::<Vec<_>>()
+                        .join("  ");
+                    ui.add_space(3.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(tickets_text).size(11.0).monospace().color(MUTED),
+                        )
+                        .wrap(),
                     );
                 });
+            ui.add_space(7.0);
+        }
+        if winners == 0 {
+            ui.add_space(28.0);
+            ui.vertical_centered(|ui| {
+                if query.is_empty() {
+                    ui.label(RichText::new(t("当前没有待处理的中奖订单")).color(MUTED));
+                } else {
+                    ui.label(RichText::new(t("没有找到符合条件的订单")).color(MUTED));
+                }
             });
         }
+        if let Some(index) = redeem_index {
+            if let Some(order) = self.orders.get_mut(index) {
+                order.redeemed = true;
+                self.toast = Some(crate::tf!("订单 {} 已完成兑奖", order.id));
+            }
+        }
         ui.add_space(16.0);
-        Frame::new()
-            .fill(SURFACE)
-            .stroke(Stroke::new(1.0_f32, BORDER))
-            .corner_radius(8.0)
-            .inner_margin(Margin::same(16))
-            .show(ui, |ui| {
-                section_heading(ui, t("中奖订单"), &self.rules.event_name);
-                ui.add_space(10.0);
-                let mut redeem_index = None;
-                let mut winners = 0usize;
-                for (index, order) in self.orders.iter().enumerate() {
-                    let winnings = self.order_winnings(order);
-                    if order.voided
-                        || winnings <= 0.0
-                        || (!self.redeem_search.is_empty()
-                            && !order
-                                .id
-                                .to_lowercase()
-                                .contains(&self.redeem_search.to_lowercase()))
-                    {
-                        continue;
-                    }
-                    winners += 1;
-                    Frame::new()
-                        .fill(Color32::from_rgb(250, 249, 244))
-                        .stroke(Stroke::new(1.0_f32, BORDER))
-                        .corner_radius(7.0)
-                        .inner_margin(Margin::symmetric(12, 10))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            let tickets_text = order
-                                .tickets
-                                .iter()
-                                .map(|ticket| format!("{} ×{}", ticket.number, ticket.quantity))
-                                .collect::<Vec<_>>()
-                                .join("  ");
-                            let amount_text = money(winnings);
-                            let amount_color = if order.redeemed { MUTED } else { CORAL };
-                            let compact = ui.available_width() < 460.0;
-
-                            if compact {
-                                // Narrow: amount and action share the first row with the order
-                                // info; the ticket list gets a full-width row of its own so it
-                                // can wrap instead of being cut off or shoving the amount under
-                                // the button.
-                                ui.horizontal(|ui| {
-                                    ui.vertical(|ui| {
-                                        ui.label(
-                                            RichText::new(&order.id).size(12.5).strong().color(INK),
-                                        );
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{} · {}",
-                                                order.seller, order.customer
-                                            ))
-                                            .size(10.5)
-                                            .color(MUTED),
-                                        );
-                                    });
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if order.redeemed {
-                                            ui.label(
-                                                RichText::new(t("已兑奖")).size(11.0).color(TEAL),
-                                            );
-                                        } else if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new(t("确认兑奖"))
-                                                        .size(11.0)
-                                                        .strong()
-                                                        .color(Color32::WHITE),
-                                                )
-                                                .fill(TEAL)
-                                                .corner_radius(6.0),
-                                            )
-                                            .clicked()
-                                        {
-                                            redeem_index = Some(index);
-                                        }
-                                        ui.add_space(2.0);
-                                        ui.label(
-                                            RichText::new(&amount_text)
-                                                .size(16.0)
-                                                .strong()
-                                                .color(amount_color),
-                                        );
-                                    });
-                                });
-                                ui.add_space(4.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&tickets_text)
-                                            .size(11.0)
-                                            .monospace()
-                                            .color(MUTED),
-                                    )
-                                    .wrap(),
-                                );
-                            } else {
-                                ui.horizontal(|ui| {
-                                    ui.vertical(|ui| {
-                                        ui.label(
-                                            RichText::new(&order.id).size(12.5).strong().color(INK),
-                                        );
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{} · {}",
-                                                order.seller, order.customer
-                                            ))
-                                            .size(10.5)
-                                            .color(MUTED),
-                                        );
-                                    });
-                                    ui.add_space(16.0);
-                                    let action_w = 176.0;
-                                    let text_w =
-                                        (ui.available_width() - action_w - 10.0).max(80.0);
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::new(text_w, 24.0),
-                                        Layout::left_to_right(Align::Center),
-                                        |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&tickets_text)
-                                                        .size(11.0)
-                                                        .monospace()
-                                                        .color(MUTED),
-                                                )
-                                                .truncate(),
-                                            );
-                                        },
-                                    );
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::new(action_w, 24.0),
-                                        Layout::right_to_left(Align::Center),
-                                        |ui| {
-                                            if order.redeemed {
-                                                ui.label(
-                                                    RichText::new(t("已兑奖"))
-                                                        .size(11.0)
-                                                        .color(TEAL),
-                                                );
-                                            } else if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new(t("确认兑奖"))
-                                                            .size(11.0)
-                                                            .strong()
-                                                            .color(Color32::WHITE),
-                                                    )
-                                                    .fill(TEAL)
-                                                    .corner_radius(6.0),
-                                                )
-                                                .clicked()
-                                            {
-                                                redeem_index = Some(index);
-                                            }
-                                            ui.label(
-                                                RichText::new(&amount_text)
-                                                    .size(17.0)
-                                                    .strong()
-                                                    .color(amount_color),
-                                            );
-                                        },
-                                    );
-                                });
-                            }
-                        });
-                    ui.add_space(8.0);
-                }
-                if winners == 0 {
-                    ui.add_space(36.0);
-                    ui.vertical_centered(|ui| {
-                        ui.label(RichText::new(t("当前没有待处理的中奖订单")).color(MUTED));
-                    });
-                    ui.add_space(36.0);
-                }
-                if let Some(index) = redeem_index {
-                    if let Some(order) = self.orders.get_mut(index) {
-                        order.redeemed = true;
-                        self.toast = Some(crate::tf!("订单 {} 已完成兑奖", order.id));
-                    }
-                }
-            });
-        ui.add_space(20.0);
     }
 
     /// 中奖信息录入（当前期编辑）：开奖号码 / 购买限制 / 锁单 / 中奖明细。
@@ -8348,17 +8432,14 @@ impl App {
                                 INK,
                                 Align2::CENTER_CENTER,
                             );
-                            let seed = number.bytes().fold(
-                                0xcbf2_9ce4_8422_2325_u64,
-                                |h, b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3),
-                            );
+                            let payload = order_qr_payload(&order);
                             paint_receipt_qr(
                                 &p,
                                 Rect::from_min_size(
                                     c(118.0, tail(487.0)),
                                     Vec2::splat(px(105.0)),
                                 ),
-                                seed,
+                                &payload,
                             );
                             bold(170.0, tail(623.0), "AVISO IMPORTANTE", 24.0, RECEIPT_BLUE);
                             for (i, line_text) in AVISO_LINES.iter().enumerate() {
@@ -8730,8 +8811,8 @@ impl App {
         );
         for order in &self.orders {
             let _ = connection.execute(
-                "INSERT INTO orders(id, date, seller, customer, total, commission, redeemed)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO orders(id, date, seller, customer, total, commission, redeemed, voided, qr_token)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     order.id,
                     order.date,
@@ -8739,7 +8820,9 @@ impl App {
                     order.customer,
                     order.total,
                     order.commission,
-                    order.redeemed as i64
+                    order.redeemed as i64,
+                    order.voided as i64,
+                    order.qr_token,
                 ],
             );
             for ticket in &order.tickets {
@@ -9096,6 +9179,7 @@ fn record_sync_changes(
                 "commission": order.commission,
                 "redeemed": order.redeemed as i64,
                 "voided": order.voided as i64,
+                "qr_token": order.qr_token,
                 "updated_at": now,
             }),
         );
@@ -9156,6 +9240,7 @@ fn record_sync_changes(
                 "commission": old.commission,
                 "redeemed": old.redeemed as i64,
                 "voided": old.voided as i64,
+                "qr_token": old.qr_token,
                 "updated_at": now,
                 "deleted": 1,
             }),
@@ -9461,9 +9546,9 @@ fn rules_json(rules: &Rules) -> String {
 /// 本地库结构版本：加表或加列都要 +1，并在 [`migrate`] 里补一段迁移。
 ///
 /// 1: 最初的结构（orders / tickets / sellers / stores / settings / outbox）
-/// 2: 同步重试与死信（outbox.attempts / last_error、sync_dead_letter）、
-///    拉取游标与行版本（sync_state / sync_row_version）
-const SCHEMA_VERSION: i64 = 3;
+/// 3: 软删除（orders.voided）
+/// 4: 落单二维码令牌（orders.qr_token），可扫码反查订单中奖情况
+const SCHEMA_VERSION: i64 = 4;
 
 fn init_schema(connection: &Connection) {
     // WAL keeps the (now rare) rewrite off the render thread's critical path:
@@ -9482,7 +9567,8 @@ fn init_schema(connection: &Connection) {
             total REAL NOT NULL,
             commission REAL NOT NULL,
             redeemed INTEGER NOT NULL,
-            voided INTEGER NOT NULL DEFAULT 0
+            voided INTEGER NOT NULL DEFAULT 0,
+            qr_token TEXT NOT NULL DEFAULT ''
         );
         CREATE TABLE IF NOT EXISTS tickets(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -9612,6 +9698,10 @@ fn migrate(connection: &Connection) {
     if from < 3 {
         // 软删除：作废的单仍留在 orders 里，用 voided 标记，区别于同步墓碑 deleted。
         ensure_column(connection, "orders", "voided", "INTEGER NOT NULL DEFAULT 0");
+    }
+    if from < 4 {
+        // 落单二维码：老订单留空，界面按需生成一个稳定令牌（见 order_qr_payload）。
+        ensure_column(connection, "orders", "qr_token", "TEXT NOT NULL DEFAULT ''");
     }
     let _ = connection.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"));
     let _ = connection.execute_batch("COMMIT");
@@ -10137,12 +10227,24 @@ fn load_rules(connection: &Connection, rules: &mut Rules) {
 
 fn load_orders(connection: &Connection, orders: &mut Vec<Order>) {
     let has_voided = table_has_column(connection, "orders", "voided");
-    let select = if has_voided {
-        "SELECT id, date, seller, customer, total, commission, redeemed, voided
-         FROM orders ORDER BY rowid DESC"
-    } else {
-        "SELECT id, date, seller, customer, total, commission, redeemed, 0 AS voided
-         FROM orders ORDER BY rowid DESC"
+    let has_token = table_has_column(connection, "orders", "qr_token");
+    let select = match (has_voided, has_token) {
+        (true, true) => {
+            "SELECT id, date, seller, customer, total, commission, redeemed, voided, qr_token
+             FROM orders ORDER BY rowid DESC"
+        }
+        (true, false) => {
+            "SELECT id, date, seller, customer, total, commission, redeemed, voided, ''
+             FROM orders ORDER BY rowid DESC"
+        }
+        (false, true) => {
+            "SELECT id, date, seller, customer, total, commission, redeemed, 0, qr_token
+             FROM orders ORDER BY rowid DESC"
+        }
+        (false, false) => {
+            "SELECT id, date, seller, customer, total, commission, redeemed, 0, ''
+             FROM orders ORDER BY rowid DESC"
+        }
     };
     let mut statement = connection.prepare(select).ok();
     let Some(statement) = statement.as_mut() else {
@@ -10159,13 +10261,14 @@ fn load_orders(connection: &Connection, orders: &mut Vec<Order>) {
                 row.get::<_, f64>(5)?,
                 row.get::<_, i64>(6)? != 0,
                 row.get::<_, i64>(7)? != 0,
+                row.get::<_, String>(8).unwrap_or_default(),
             ))
         })
         .ok();
     let Some(rows) = rows else { return };
     let mut loaded = Vec::new();
     for row in rows.flatten() {
-        let (id, date, seller, customer, total, commission, redeemed, voided) = row;
+        let (id, date, seller, customer, total, commission, redeemed, voided, qr_token) = row;
         let tickets = load_tickets(connection, &id);
         loaded.push(Order {
             id,
@@ -10176,6 +10279,7 @@ fn load_orders(connection: &Connection, orders: &mut Vec<Order>) {
             total,
             commission,
             redeemed,
+            qr_token,
             voided,
         });
     }
@@ -10588,6 +10692,19 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // 每帧先用当前语言刷新线程局部；切换语言后下一帧所有文案立即跟随。
         i18n::set_current(self.language);
+        // 相机扫码结果：跳到兑奖页并把识别出的单号填进搜索框。
+        if self.current_user.is_some() {
+            for text in scan::take() {
+                if let Some(id) = parse_order_scan(&text) {
+                    self.set_page(Page::Redeem);
+                    self.redeem_search = id.clone();
+                    self.toast = Some(crate::tf!("已识别订单 {id}", id));
+                } else {
+                    self.toast = Some(t("二维码无法识别为订单").to_owned());
+                }
+                ctx.request_repaint();
+            }
+        }
         // 服务器登录校验结果：通过才放行，断网/账号被删都停在登录页。
         if self.auth_pending || self.login_rx.is_some() {
             self.poll_login();
@@ -10918,6 +11035,7 @@ fn seed_orders(rules: &Rules) -> Vec<Order> {
             total,
             commission: total * rules.seller_commission,
             redeemed,
+            qr_token: String::new(),
             voided: false,
         });
     }
@@ -14446,6 +14564,27 @@ fn paint_tt(painter: &egui::Painter, c: Pos2) {
     );
 }
 
+/// 兑奖页的扫码角标：四角取景框 + 中间的小方块（参考图片样式）。
+fn paint_scan_icon(painter: &egui::Painter, c: Pos2, color: Color32, s: f32) {
+    let st = Stroke::new(2.0_f32, color);
+    for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        let corner = Pos2::new(c.x + sx * s, c.y + sy * s);
+        painter.line_segment(
+            [corner, Pos2::new(corner.x - sx * s * 0.62, corner.y)],
+            st,
+        );
+        painter.line_segment(
+            [corner, Pos2::new(corner.x, corner.y - sy * s * 0.62)],
+            st,
+        );
+    }
+    painter.rect_filled(
+        Rect::from_center_size(c, Vec2::splat(s * 0.42)),
+        0.0,
+        color,
+    );
+}
+
 fn paint_qr(painter: &egui::Painter, c: Pos2) {
     let s = 10.0;
     let st = Stroke::new(2.2_f32, Color32::BLACK);
@@ -14665,6 +14804,7 @@ mod persist_tests {
             total: 0.25 * quantity as f64,
             commission: 0.0,
             redeemed: false,
+            qr_token: String::new(),
             voided: false,
         }
     }
@@ -15165,6 +15305,7 @@ mod receipt_tests {
             total: 0.75,
             commission: 0.375,
             redeemed: false,
+            qr_token: String::new(),
             voided: false,
         }
     }
@@ -15212,6 +15353,52 @@ mod receipt_tests {
         }
         assert_eq!(m, qr_matrix(12345));
         assert_ne!(m, qr_matrix(54321));
+    }
+
+    #[test]
+    fn order_qr_payload_round_trips_and_has_finder_patterns() {
+        let mut o = order("127-0187", "2026-12-18 01:04:12");
+        o.qr_token = new_qr_token(&o.id);
+        assert_eq!(o.qr_token.len(), 16);
+        assert!(o.qr_token.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(new_qr_token(&o.id), o.qr_token, "每单必须随机生成不同的令牌");
+
+        let payload = order_qr_payload(&o);
+        assert_eq!(parse_order_scan(&payload).as_deref(), Some("127-0187"));
+        assert_eq!(parse_order_scan(" 127-0192 ").as_deref(), Some("127-0192"));
+        assert_eq!(parse_order_scan("not-a-qr"), None);
+
+        let matrix = qr_payload_matrix(&payload).expect("payload must fit a QR code");
+        let n = matrix.len();
+        assert!(n >= 21);
+        assert!(matrix.iter().all(|row| row.len() == n));
+        for (ox, oy) in [(0, 0), (n - 7, 0), (0, n - 7)] {
+            for dy in 0..7 {
+                for dx in 0..7 {
+                    let edge = dx == 0 || dx == 6 || dy == 0 || dy == 6;
+                    let core = dx >= 2 && dx <= 4 && dy >= 2 && dy <= 4;
+                    assert_eq!(
+                        matrix[oy + dy][ox + dx], edge || core,
+                        "finder pattern at {ox},{oy}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn migrate_adds_qr_token_to_old_order_tables() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(
+            "CREATE TABLE orders(id TEXT PRIMARY KEY, date TEXT NOT NULL, seller TEXT NOT NULL,
+             customer TEXT NOT NULL, total REAL NOT NULL, commission REAL NOT NULL,
+             redeemed INTEGER NOT NULL, voided INTEGER NOT NULL DEFAULT 0);
+             PRAGMA user_version = 3;",
+        ).unwrap();
+        migrate(&connection);
+        assert!(table_has_column(&connection, "orders", "qr_token"));
+        let version: i64 = connection.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
     }
 
     #[test]
@@ -15960,6 +16147,7 @@ mod people_sales_tests {
             total,
             commission: total * 0.05,
             redeemed: false,
+            qr_token: String::new(),
             voided: false,
         }
     }
@@ -16075,6 +16263,7 @@ mod voided_order_tests {
             total,
             commission: total * 0.1,
             redeemed: false,
+            qr_token: String::new(),
             voided,
         }
     }

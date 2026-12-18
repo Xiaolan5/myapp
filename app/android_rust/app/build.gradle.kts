@@ -2,6 +2,11 @@ plugins {
     id("com.android.application")
 }
 
+dependencies {
+    // QR decoding in the camera scanner; pure Java, no AndroidX dependency.
+    implementation(files("libs/zxing-core-3.5.3.jar"))
+}
+
 android {
     namespace = "com.sanbiao.lite"
     compileSdk = 36
@@ -10,8 +15,8 @@ android {
         applicationId = "com.sanbiao.lite"
         minSdk = 24
         targetSdk = 36
-        versionCode = 64
-        versionName = "0.10.1"
+        versionCode = 65
+        versionName = "0.11.0"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }

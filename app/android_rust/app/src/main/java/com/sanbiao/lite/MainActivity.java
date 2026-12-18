@@ -1,7 +1,10 @@
 package com.sanbiao.lite;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.NativeActivity;
+import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Looper;
 import android.text.Editable;
@@ -45,6 +48,11 @@ public class MainActivity extends NativeActivity {
 
     /** The IME went down without Rust asking (back key / keyboard hide button). */
     private static native void onImeHidden();
+
+    /** ZXing payload decoded by ScannerActivity, forwarded to Rust. */
+    private static native void onScanResult(String text);
+
+    private static final int REQ_CAMERA = 1001;
 
     private static EditText sField;
 
@@ -403,5 +411,54 @@ public class MainActivity extends NativeActivity {
                 Log.e(TAG, "hide failed", t);
             }
         });
+    }
+
+
+    /** Called from the redeem page: open the camera scanner (after permission). */
+    public static void startScanner() {
+        ui(() -> {
+            if (sActivity == null) {
+                return;
+            }
+            if (sActivity.checkSelfPermission(android.Manifest.permission.CAMERA)
+                    != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                sActivity.requestPermissions(
+                        new String[]{android.Manifest.permission.CAMERA}, REQ_CAMERA);
+            } else {
+                launchScanner();
+            }
+        });
+    }
+
+    private static void launchScanner() {
+        ui(() -> {
+            if (sActivity == null) {
+                return;
+            }
+            try {
+                Intent intent = new Intent(sActivity, ScannerActivity.class);
+                sActivity.startActivity(intent);
+            } catch (Throwable t) {
+                Log.e(TAG, "startScanner failed", t);
+                android.widget.Toast.makeText(sActivity, "无法打开摄像头", android.widget.Toast.LENGTH_SHORT).show();
+            }
+        });
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_CAMERA) {
+            if (grantResults.length > 0 && grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                launchScanner();
+            } else {
+                android.widget.Toast.makeText(this, "需要相机权限才能扫码", android.widget.Toast.LENGTH_SHORT).show();
+            }
+        }
+    }
+
+    /** ScannerActivity hands the decoded QR text back to Rust. */
+    public static void scanResult(String text) {
+        onScanResult(text == null ? "" : text);
     }
 }

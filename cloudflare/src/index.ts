@@ -39,7 +39,7 @@ const TABLES: Record<string, TableMeta> = {
   licenses: { pk: ['account'], cols: ['account', 'license_start', 'license_end', 'active'] },
   orders: {
     pk: ['id'],
-    cols: ['id', 'date', 'seller', 'customer', 'total', 'commission', 'redeemed', 'voided'],
+    cols: ['id', 'date', 'seller', 'customer', 'total', 'commission', 'redeemed', 'voided', 'qr_token'],
   },
   tickets: { pk: ['order_id', 'kind', 'number'], cols: ['order_id', 'kind', 'number', 'quantity'] },
   sellers: { pk: ['name'], cols: ['name', 'store', 'commission_rate', 'active'] },

@@ -504,6 +504,11 @@ fn table(zh: &str) -> Option<(&'static str, &'static str)> {
         "后面2位数" => Some(("Last 2 digits", "2 dígitos finales")),
         "店铺信息已更新" => Some(("Store information updated", "Datos de tienda actualizados")),
         "数值格式不正确，请检查后重试" => Some(("Invalid number format, please check and retry", "Formato de número incorrecto, revise e intente de nuevo")),
+        "请输入单号" => Some(("Enter order no.", "Ingrese n.º de pedido")),
+        "查询完成" => Some(("Search done", "Búsqueda lista")),
+        "请在手机上使用摄像头扫码" => Some(("Use the phone camera to scan", "Use la cámara del teléfono para escanear")),
+        "已识别订单 {id}" => Some(("Order {id} recognized", "Pedido {id} reconocido")),
+        "二维码无法识别为订单" => Some(("QR code is not a valid order", "El código QR no es un pedido válido")),
         _ => None,
     }
 }
@@ -973,4 +978,9 @@ const ALL_KEYS: &[&str] = &[
     "后面2位数",
     "店铺信息已更新",
     "数值格式不正确，请检查后重试",
+    "请输入单号",
+    "查询完成",
+    "请在手机上使用摄像头扫码",
+    "已识别订单 {id}",
+    "二维码无法识别为订单",
 ];
