@@ -50,6 +50,15 @@ const ORDER_AMOUNT_ORANGE: Color32 = Color32::from_rgb(230, 162, 60);
 const ORDER_DELETED_RED: Color32 = Color32::from_rgb(224, 80, 74);
 const ORDER_ROW_LINE: Color32 = Color32::from_rgb(226, 229, 233);
 
+/// 中奖单子页配色（对照参考截图取色）。
+const WIN_BLUE: Color32 = Color32::from_rgb(30, 150, 246);
+const WIN_CARD_BG: Color32 = Color32::from_rgb(253, 246, 246);
+const WIN_BAND: Color32 = Color32::from_rgb(234, 234, 234);
+const WIN_BORDER: Color32 = Color32::from_rgb(186, 186, 186);
+const WIN_MUTED: Color32 = Color32::from_rgb(150, 150, 150);
+const WIN_RED: Color32 = Color32::from_rgb(217, 80, 72);
+const WIN_ROW_LINE: Color32 = Color32::from_rgb(226, 226, 226);
+
 /// 可选的蓝牙打印设备（界面演示列表；真实配对在系统蓝牙里完成）。
 const BLUETOOTH_PRINTERS: &[&str] = &[
     "POS-58 蓝牙打印机",
@@ -1057,6 +1066,7 @@ fn page_argument() -> Page {
         Some("full-entry") => Page::FullEntry,
         Some("orders") => Page::Orders,
         Some("redeem") => Page::Redeem,
+        Some("winning-tickets") => Page::WinningTickets,
         Some("winners") => Page::Winners,
         Some("people") => Page::People,
         Some("bluetooth") => Page::Bluetooth,
@@ -1188,6 +1198,7 @@ enum Page {
     FullEntry,
     Orders,
     Redeem,
+    WinningTickets,
     Winners,
     People,
     Bluetooth,
@@ -1206,6 +1217,7 @@ impl Page {
             Self::FullEntry => t("输入全单"),
             Self::Orders => t("落单记录››"),
             Self::Redeem => t("兑奖"),
+            Self::WinningTickets => t("中奖单子"),
             Self::Winners => t("中奖信息录入››"),
             Self::People => t("个人销售"),
             Self::Bluetooth => t("蓝牙打印"),
@@ -1228,6 +1240,7 @@ impl Page {
             // 顶部标题保留参考图的 ›› 装饰；导航抽屉里只留干净的文字。
             Self::Winners => t("中奖信息录入"),
             Self::Orders => t("落单记录"),
+            Self::WinningTickets => t("中奖单子"),
             _ => self.title(),
         }
     }
@@ -1239,6 +1252,7 @@ impl Page {
             Self::FullEntry => t("按号码表一次录入整单，数量金额一目了然"),
             Self::Orders => t("搜索、核对与管理已保存的订单"),
             Self::Redeem => t("处理中奖订单的兑奖状态"),
+            Self::WinningTickets => t("按日期查看中奖单子与兑奖状态"),
             Self::Winners => t("录入开奖号码并查看当前中奖结果"),
             Self::People => t("按日期与销售员查看每笔落单明细"),
             Self::Bluetooth => t("连接蓝牙打印设备后即可打印小票"),
@@ -1251,13 +1265,14 @@ impl Page {
     }
 
     /// Menu order inside the corner drawer, mirroring the reference screenshot.
-    fn menu() -> [Page; 11] {
+    fn menu() -> [Page; 12] {
         [
             Self::Summary,
             Self::NewOrder,
             Self::FullEntry,
             Self::Orders,
             Self::Redeem,
+            Self::WinningTickets,
             Self::Winners,
             Self::People,
             Self::Bluetooth,
@@ -1842,6 +1857,11 @@ struct App {
     paste_input: String,
     order_search: String,
     order_filter: OrderFilter,
+    /// 中奖单子页：日期 / 店铺 / 范围筛选，以及当前展示的兑奖状态页签。
+    winning_date: String,
+    winning_store: String,
+    winning_scope: String,
+    winning_redeemed: bool,
     redeem_search: String,
     selected_order: Option<usize>,
     print_order: Option<usize>,
@@ -2057,6 +2077,73 @@ fn paint_month_arrow(painter: &egui::Painter, center: Pos2, radius: f32, up: boo
 }
 
 /// Rounded, outlined combo box used by the three 月度总结 filters.
+/// 中奖单子页的圆角下拉框：白底灰边、左侧文字、右侧灰色小三角，点击弹出选项。
+fn winning_select(
+    ui: &mut egui::Ui,
+    salt: &str,
+    rect: Rect,
+    value: &mut String,
+    options: &[String],
+    scale: f32,
+) {
+    let response = ui.interact(rect, ui.id().with(("winning_select", salt)), Sense::click());
+    let painter = ui.painter().clone();
+    let radius = 14.0 * scale;
+    painter.rect_filled(rect, radius, Color32::WHITE);
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.2_f32, WIN_BORDER),
+        egui::StrokeKind::Inside,
+    );
+    let label_color = if value == "所有店铺" {
+        Color32::from_rgb(138, 138, 138)
+    } else {
+        Color32::BLACK
+    };
+    let label = td(value);
+    painter.text(
+        Pos2::new(rect.left() + 16.0 * scale, rect.center().y),
+        Align2::LEFT_CENTER,
+        label.as_str(),
+        FontId::proportional(16.0 * scale),
+        label_color,
+    );
+    let arrow = Pos2::new(rect.right() - 22.0 * scale, rect.center().y + 1.0 * scale);
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(arrow.x - 5.0 * scale, arrow.y - 3.0 * scale),
+            Pos2::new(arrow.x + 5.0 * scale, arrow.y - 3.0 * scale),
+            Pos2::new(arrow.x, arrow.y + 3.5 * scale),
+        ],
+        Color32::from_rgb(150, 150, 150),
+        Stroke::NONE,
+    ));
+    let popup_id = ui.make_persistent_id(("winning_popup", salt));
+    if response.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup_id));
+    }
+    egui::popup::popup_below_widget(
+        ui,
+        popup_id,
+        &response,
+        egui::popup::PopupCloseBehavior::CloseOnClick,
+        |ui| {
+            ui.set_min_width(rect.width() - 6.0);
+            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                for option in options {
+                    if ui
+                        .selectable_label(value == option, RichText::new(td(option)).size(13.0))
+                        .clicked()
+                    {
+                        *value = option.clone();
+                    }
+                }
+            });
+        },
+    );
+}
+
 fn monthly_select(
     ui: &mut egui::Ui,
     salt: &str,
@@ -2497,6 +2584,10 @@ impl App {
             paste_input: paste_text_argument().unwrap_or_default(),
             order_search: String::new(),
             order_filter: OrderFilter::All,
+            winning_date: String::new(),
+            winning_store: "所有店铺".to_owned(),
+            winning_scope: "团体汇总".to_owned(),
+            winning_redeemed: std::env::args().any(|arg| arg == "--winning-redeemed"),
             redeem_search: String::new(),
             selected_order: order_detail_argument(),
             print_order: None,
@@ -2649,6 +2740,18 @@ impl App {
                 stores: app.stores.clone(),
             });
         }
+        // 桌面截图验证用：`--demo-winning` 铺一组与中奖单子参考图一致的演示订单
+        // （未兑奖 6 笔 + 已兑奖 6 笔），只在内存里，不落库也不入同步队列。
+        #[cfg(not(target_os = "android"))]
+        if std::env::args().any(|arg| arg == "--demo-winning") {
+            app.orders = demo_winning_rows();
+            app.persisted = Some(PersistedState {
+                rules: app.rules.clone(),
+                orders: app.orders.clone(),
+                sellers: app.sellers.clone(),
+                stores: app.stores.clone(),
+            });
+        }
         app
     }
 
@@ -2704,11 +2807,7 @@ impl App {
     }
 
     fn order_winnings(&self, order: &Order) -> f64 {
-        order
-            .tickets
-            .iter()
-            .map(|ticket| self.ticket_winnings(ticket))
-            .sum()
+        order_winnings_for(&self.rules, order)
     }
 
     fn ticket_winnings(&self, ticket: &Ticket) -> f64 {
@@ -4077,7 +4176,7 @@ impl App {
             });
         // 顶栏与内容之间的一条极淡分隔线，给页面一个清晰的视觉起点。
         // 落单记录参考图是整页纯白、没有这条线。
-        if self.page != Page::Orders {
+        if self.page != Page::Orders && self.page != Page::WinningTickets {
             ui.painter().line_segment(
                 [
                     Pos2::new(full.left(), full.bottom()),
@@ -7556,6 +7655,269 @@ impl App {
             .filter(|(_, order)| order_matches(order, &self.order_search))
             .map(|(index, _)| index)
             .collect()
+    }
+
+    /// 中奖单子页可选的日期：有中奖订单（未作废）的落单日期，从新到旧；
+    /// 一笔中奖单都没有时退回今天，保证下拉框始终有可选项。
+    fn winning_date_options(&self) -> Vec<String> {
+        winning_date_list(
+            self.counted_orders()
+                .filter(|order| self.order_visible_to_self(order)),
+            &self.rules,
+        )
+    }
+
+    /// 「所有店铺」筛选：店铺名通过销售员归属映射到订单。
+    fn winning_store_matches(&self, order: &Order, store: &str) -> bool {
+        store_matches_order(&self.sellers, order, store)
+    }
+
+    /// 中奖单子页：按参考图手绘。顶部淡粉筛选卡（日期 + 刷新圆钮、所有店铺、
+    /// 团体汇总），右上蓝色页签按钮切换未兑奖/已兑奖，灰色汇总条显示日期与
+    /// 奖金合计，下方是中奖单子列表（未兑奖行带红色奖金与蓝色「赎回」）。
+    fn winning_tickets_page(&mut self, ui: &mut egui::Ui) {
+        let date_options = self.winning_date_options();
+        if !date_options.contains(&self.winning_date) {
+            self.winning_date = date_options[0].clone();
+        }
+        let mut store_options = vec!["所有店铺".to_owned()];
+        for store in &self.stores {
+            if !store.name.is_empty() && !store_options.contains(&store.name) {
+                store_options.push(store.name.clone());
+            }
+        }
+        if !store_options.contains(&self.winning_store) {
+            self.winning_store = "所有店铺".to_owned();
+        }
+        let scope_options = self.monthly_scope_options();
+        if !scope_options.contains(&self.winning_scope) {
+            self.winning_scope = "团体汇总".to_owned();
+        }
+
+        let date = self.winning_date.clone();
+        let store = self.winning_store.clone();
+        let scope = self.winning_scope.clone();
+        let redeemed_tab = self.winning_redeemed;
+        let mut indices: Vec<usize> = self
+            .orders
+            .iter()
+            .enumerate()
+            .filter(|(_, order)| self.order_visible_to_self(order))
+            .filter(|(_, order)| !order.voided)
+            .filter(|(_, order)| order.redeemed == redeemed_tab)
+            .filter(|(_, order)| order.date.starts_with(&date))
+            .filter(|(_, order)| self.winning_store_matches(order, &store))
+            .filter(|(_, order)| self.monthly_scope_matches(order, &scope))
+            .filter(|(_, order)| self.order_winnings(order) > 0.0)
+            .map(|(index, _)| index)
+            .collect();
+        // 与参考图一致：新单在上（按单号里的数字部分降序，与字母大小写无关）。
+        indices.sort_by(|&a, &b| {
+            winning_sort_key(&self.orders[b]).cmp(&winning_sort_key(&self.orders[a]))
+        });
+        let total: f64 = indices
+            .iter()
+            .map(|&index| self.order_winnings(&self.orders[index]))
+            .sum();
+
+        let width = ui.available_width().min(460.0);
+        let s = width / 400.0;
+        let px = |value: f32| value * s;
+        let rows = indices.len();
+        let rows_top = 320.0_f32;
+        let row_h = 73.0_f32;
+        let page_h = rows_top + rows as f32 * row_h + 18.0;
+        let (whole, _) = ui.allocate_exact_size(Vec2::new(width, px(page_h)), Sense::hover());
+        let painter = ui.painter().clone();
+        let x0 = whole.left();
+        let y0 = whole.top();
+        let at = |x: f32, y: f32| Pos2::new(x0 + px(x), y0 + px(y));
+        let rect_at = |x: f32, y: f32, ww: f32, hh: f32| {
+            Rect::from_min_size(at(x, y), Vec2::new(px(ww), px(hh)))
+        };
+        let font = |size: f32| FontId::proportional(size * s);
+
+        // ---- 顶部筛选卡片（淡粉底） ------------------------------------
+        let card = rect_at(16.0, 16.0, 368.0, 168.0);
+        painter.rect_filled(card, px(10.0), WIN_CARD_BG);
+
+        winning_select(
+            ui,
+            "date",
+            rect_at(33.0, 32.0, 276.0, 60.0),
+            &mut self.winning_date,
+            &date_options,
+            s,
+        );
+        // 圆形刷新按钮：黑色圆环 + 实心三角。
+        let play_center = at(341.0, 62.0);
+        let play_rect = Rect::from_center_size(play_center, Vec2::splat(px(36.0)));
+        let play_resp = ui.interact(play_rect, ui.id().with("winning_play"), Sense::click());
+        if play_resp.hovered() {
+            painter.circle_filled(play_center, px(17.0), Color32::from_rgb(244, 234, 234));
+        }
+        painter.circle_stroke(play_center, px(13.0), Stroke::new(px(2.2), Color32::BLACK));
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                play_center + Vec2::new(-px(3.5), -px(6.0)),
+                play_center + Vec2::new(-px(3.5), px(6.0)),
+                play_center + Vec2::new(px(6.0), 0.0),
+            ],
+            Color32::BLACK,
+            Stroke::NONE,
+        ));
+        if play_resp.clicked() {
+            self.toast = Some(t("数据已刷新").to_owned());
+        }
+
+        winning_select(
+            ui,
+            "store",
+            rect_at(33.0, 108.0, 160.0, 60.0),
+            &mut self.winning_store,
+            &store_options,
+            s,
+        );
+        winning_select(
+            ui,
+            "scope",
+            rect_at(207.0, 108.0, 160.0, 60.0),
+            &mut self.winning_scope,
+            &scope_options,
+            s,
+        );
+
+        // ---- 未兑奖 / 已兑奖 切换按钮（蓝底白字，显示当前页签） ---------
+        let tab_label = if redeemed_tab { t("已兑奖") } else { t("未兑奖") };
+        let tab_rect = rect_at(310.0, 208.0, 74.0, 36.0);
+        let tab_resp = ui.interact(tab_rect, ui.id().with("winning_tab"), Sense::click());
+        painter.rect_filled(
+            Rect::from_min_size(tab_rect.min + Vec2::new(0.0, px(1.5)), tab_rect.size()),
+            px(6.0),
+            Color32::from_rgba_unmultiplied(0, 0, 0, 30),
+        );
+        painter.rect_filled(
+            tab_rect,
+            px(6.0),
+            if tab_resp.hovered() {
+                Color32::from_rgb(22, 136, 228)
+            } else {
+                WIN_BLUE
+            },
+        );
+        painter.text(
+            tab_rect.center(),
+            Align2::CENTER_CENTER,
+            tab_label,
+            font(15.5),
+            Color32::WHITE,
+        );
+        if tab_resp.clicked() {
+            self.winning_redeemed = !self.winning_redeemed;
+        }
+
+        // ---- 日期 + total 汇总条 --------------------------------------
+        let band = rect_at(16.0, 266.0, 368.0, 56.0);
+        painter.rect_filled(band, 0.0, WIN_BAND);
+        painter.text(
+            at(30.0, 294.0),
+            Align2::LEFT_CENTER,
+            &self.winning_date,
+            font(17.0),
+            Color32::BLACK,
+        );
+        painter.text(
+            at(370.0, 294.0),
+            Align2::RIGHT_CENTER,
+            &format!("total: {}", money(total)),
+            font(17.0),
+            Color32::BLACK,
+        );
+
+        // ---- 中奖单子列表 ----------------------------------------------
+        let mut redeem_target: Option<usize> = None;
+        for (row, &index) in indices.iter().enumerate() {
+            let order = &self.orders[index];
+            let row_top = rows_top + row as f32 * row_h;
+            let center_y = row_top + row_h * 0.5;
+            painter.text(
+                at(30.0, row_top + 24.0),
+                Align2::LEFT_CENTER,
+                &order_no(order),
+                font(17.0),
+                Color32::BLACK,
+            );
+            painter.text(
+                at(30.0, row_top + 49.0),
+                Align2::LEFT_CENTER,
+                &money(order.total),
+                font(13.5),
+                WIN_MUTED,
+            );
+            if !redeemed_tab {
+                let prize = self.order_winnings(order);
+                painter.text(
+                    at(246.0, center_y),
+                    Align2::RIGHT_CENTER,
+                    &money(prize),
+                    font(16.5),
+                    WIN_RED,
+                );
+                let btn = rect_at(310.0, row_top + 18.5, 74.0, 36.0);
+                let btn_resp =
+                    ui.interact(btn, ui.id().with(("winning_redeem", index)), Sense::click());
+                painter.rect_filled(
+                    Rect::from_min_size(btn.min + Vec2::new(0.0, px(1.5)), btn.size()),
+                    px(6.0),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 30),
+                );
+                painter.rect_filled(
+                    btn,
+                    px(6.0),
+                    if btn_resp.hovered() {
+                        Color32::from_rgb(22, 136, 228)
+                    } else {
+                        WIN_BLUE
+                    },
+                );
+                painter.text(
+                    btn.center(),
+                    Align2::CENTER_CENTER,
+                    t("赎回"),
+                    font(15.5),
+                    Color32::WHITE,
+                );
+                if btn_resp.clicked() {
+                    redeem_target = Some(index);
+                }
+            }
+            let line_y = row_top + row_h;
+            painter.hline(
+                (x0 + px(16.0))..=(x0 + px(384.0)),
+                y0 + px(line_y),
+                Stroke::new(1.0_f32, WIN_ROW_LINE),
+            );
+        }
+        if rows == 0 {
+            painter.text(
+                at(200.0, rows_top + 46.0),
+                Align2::CENTER_CENTER,
+                if redeemed_tab {
+                    t("没有找到符合条件的订单")
+                } else {
+                    t("当前没有待处理的中奖订单")
+                },
+                font(13.0),
+                WIN_MUTED,
+            );
+        }
+        if let Some(index) = redeem_target {
+            if let Some(order) = self.orders.get_mut(index) {
+                order.redeemed = true;
+                let label = order_no(order);
+                self.toast = Some(crate::tf!("订单 {} 已完成兑奖", label));
+            }
+        }
     }
 
     fn redeem_page(&mut self, ui: &mut egui::Ui) {
@@ -11798,7 +12160,8 @@ impl eframe::App for App {
             }
 
             // 落单记录参考图是整页纯白无外边距：中央面板直接铺白，由页面自己留边。
-            let orders_full_bleed = self.page == Page::Orders;
+            let orders_full_bleed =
+                self.page == Page::Orders || self.page == Page::WinningTickets;
             egui::CentralPanel::default()
                 .frame(
                     Frame::new()
@@ -11852,6 +12215,7 @@ impl eframe::App for App {
                                     Page::FullEntry => self.full_entry_page(ui),
                                     Page::Orders => self.orders_page(ui),
                                     Page::Redeem => self.redeem_page(ui),
+                                    Page::WinningTickets => self.winning_tickets_page(ui),
                                     Page::Winners => self.winners_page(ui),
                                     Page::People => self.people_page(ui),
                                     Page::Bluetooth => self.bluetooth_page(ui),
@@ -11922,6 +12286,59 @@ impl eframe::App for App {
 
 /// Dev-only 截图素材：与落单记录参考图一致的 6 笔演示订单。
 #[cfg(not(target_os = "android"))]
+/// 中奖单子页桌面截图演示数据：单号/金额对照参考图，号码按默认开奖号码
+/// （1024 / 8308 / 2451）构造，确保每笔都能算出中奖金额。
+fn demo_winning_rows() -> Vec<Order> {
+    let four = |number: &str, quantity: u32| Ticket {
+        kind: TicketKind::FourDigit,
+        number: number.to_owned(),
+        quantity,
+    };
+    let two = |number: &str, quantity: u32| Ticket {
+        kind: TicketKind::TwoDigit,
+        number: number.to_owned(),
+        quantity,
+    };
+    let mk = |index: usize,
+              ticket_no: &str,
+              date: &str,
+              total: f64,
+              tickets: Vec<Ticket>,
+              redeemed: bool|
+     -> Order {
+        Order {
+            id: format!("demo-win-{index}-{ticket_no}"),
+            date: date.to_owned(),
+            seller: "主号 管理员三标".to_owned(),
+            customer: "散客".to_owned(),
+            tickets,
+            total,
+            commission: total * 0.05,
+            redeemed,
+            qr_token: String::new(),
+            ticket_no: ticket_no.to_owned(),
+            voided: false,
+            voided_at: String::new(),
+        }
+    };
+    vec![
+        // 未兑奖
+        mk(1, "b797450398206", "2026-12-16 18:05:11", 345.0, vec![four("1025", 14)], false),
+        mk(2, "a797448582785", "2026-12-16 17:42:03", 15.0, vec![four("1999", 1)], false),
+        mk(3, "V797448051728", "2026-12-16 17:20:44", 21.0, vec![four("8399", 1)], false),
+        mk(4, "T797447457595", "2026-12-16 16:58:19", 16.0, vec![four("2499", 6)], false),
+        mk(5, "J797446145782", "2026-12-16 16:31:52", 40.0, vec![four("1999", 5)], false),
+        mk(6, "J797443906942", "2026-12-16 15:54:08", 3.75, vec![four("1998", 1)], false),
+        // 已兑奖
+        mk(7, "q797450565951", "2026-12-16 18:12:30", 47.5, vec![two("24", 1)], true),
+        mk(8, "K797449005978", "2026-12-16 17:48:10", 86.0, vec![two("24", 1)], true),
+        mk(9, "p797448758111", "2026-12-16 17:33:27", 2.5, vec![two("24", 1)], true),
+        mk(10, "a797448582785", "2026-12-16 17:42:03", 15.0, vec![two("24", 1)], true),
+        mk(11, "M797447420099", "2026-12-16 16:55:01", 7.0, vec![two("24", 1)], true),
+        mk(12, "m797443623397", "2026-12-16 15:50:44", 13.0, vec![two("24", 1)], true),
+    ]
+}
+
 fn demo_order_rows() -> Vec<Order> {
     let mk = |ticket_no: &str,
               date: &str,
@@ -14391,6 +14808,68 @@ fn settings_percent_row(ui: &mut egui::Ui, label: &str, value: &mut f64) -> bool
 
 /// 落单记录的可见范围判断：`scope` 为 None（管理员）看全部；为 Some(姓名)
 /// （员工）只看 seller 等于该姓名的记录。两个查看页面共用同一口径。
+/// 一笔订单按当前开奖规则能中的总奖金；中奖单子页与统计共用同一套算法。
+fn order_winnings_for(rules: &Rules, order: &Order) -> f64 {
+    order
+        .tickets
+        .iter()
+        .map(|ticket| match ticket.kind {
+            TicketKind::TwoDigit => chance_prize(rules, ticket.number.trim(), ticket.quantity),
+            TicketKind::FourDigit => {
+                let number = ticket.number.trim();
+                let drawn = [
+                    rules.drawn_first.as_str(),
+                    rules.drawn_second.as_str(),
+                    rules.drawn_third.as_str(),
+                ];
+                let best = drawn
+                    .iter()
+                    .enumerate()
+                    .map(|(place, drawn)| billete_place_prize_for(rules, number, drawn, place))
+                    .fold(0.0_f64, f64::max);
+                ticket.quantity as f64 * best
+            }
+        })
+        .sum()
+}
+
+/// 中奖单子页的日期下拉选项：有中奖订单的落单日期，从新到旧；没有则退回今天。
+fn winning_date_list<'a>(
+    orders: impl Iterator<Item = &'a Order>,
+    rules: &Rules,
+) -> Vec<String> {
+    let mut dates: Vec<String> = orders
+        .filter(|order| !order.voided)
+        .filter(|order| order_winnings_for(rules, order) > 0.0)
+        .filter_map(|order| order.date.get(..10).map(|value| value.to_owned()))
+        .collect();
+    dates.sort();
+    dates.dedup();
+    dates.reverse();
+    if dates.is_empty() {
+        dates.push(local_date_string());
+    }
+    dates
+}
+
+/// 「所有店铺」筛选：店铺名通过销售员归属映射到订单。
+fn store_matches_order(sellers: &[Seller], order: &Order, store: &str) -> bool {
+    if store == "所有店铺" {
+        return true;
+    }
+    sellers
+        .iter()
+        .any(|seller| seller.name == order.seller && seller.store == store)
+}
+
+/// 中奖单子列表的排序键：单号去掉首字母，只比较后面的数字部分。
+fn winning_sort_key(order: &Order) -> String {
+    order_no(order)
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .collect()
+}
+
 fn order_visible(scope: &Option<String>, order: &Order) -> bool {
     match scope {
         Some(seller) => order.seller == *seller,
@@ -16820,10 +17299,12 @@ mod user_tests {
     #[test]
     fn user_management_is_in_the_drawer() {
         let menu = Page::menu();
-        assert_eq!(menu.len(), 11);
+        assert_eq!(menu.len(), 12);
         assert!(menu.contains(&Page::FullEntry));
         assert!(menu.contains(&Page::Bluetooth));
+        assert!(menu.contains(&Page::WinningTickets));
         assert!(menu.contains(&Page::UserManagement));
+        assert_eq!(Page::WinningTickets.menu_label(), "中奖单子");
         assert_eq!(Page::UserManagement.menu_label(), "用户管理");
         assert_eq!(Page::Winners.menu_label(), "中奖信息录入");
         let defaults = Rules::default();
@@ -16840,9 +17321,10 @@ mod role_tests {
     fn admin_sees_all_pages_employee_only_sales_pages() {
         let admin = Page::menu_for(AccountRole::Admin);
         let employee = Page::menu_for(AccountRole::Employee);
-        assert_eq!(admin.len(), 11);
-        assert_eq!(employee.len(), 8);
+        assert_eq!(admin.len(), 12);
+        assert_eq!(employee.len(), 9);
         assert!(employee.contains(&Page::FullEntry), "员工也能用输入全单");
+        assert!(employee.contains(&Page::WinningTickets), "员工也能看自己名下的中奖单子");
         assert!(employee.contains(&Page::Bluetooth), "员工也能连接打印设备");
         assert!(!Page::FullEntry.admin_only());
         for page in [Page::UserManagement, Page::MonthlySummary, Page::Winners] {
@@ -18239,5 +18721,123 @@ mod voided_order_tests {
         // 超出边界的区域被裁到图像内，不会 panic。
         let huge = Rect::from_min_size(Pos2::new(-10.0, -10.0), Vec2::new(100.0, 100.0));
         assert_eq!(crop_color_image(&image, huge, 1.0).unwrap().size, [4, 4]);
+    }
+}
+
+#[cfg(test)]
+mod winning_tickets_tests {
+    use super::*;
+
+    fn win_order(
+        ticket_no: &str,
+        date: &str,
+        seller: &str,
+        tickets: Vec<Ticket>,
+        redeemed: bool,
+    ) -> Order {
+        Order {
+            id: format!("test-{ticket_no}"),
+            date: date.to_owned(),
+            seller: seller.to_owned(),
+            customer: "散客".to_owned(),
+            tickets,
+            total: 10.0,
+            commission: 0.5,
+            redeemed,
+            qr_token: String::new(),
+            ticket_no: ticket_no.to_owned(),
+            voided: false,
+            voided_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn demo_winning_rows_match_reference_prizes() {
+        let rules = Rules::default();
+        let rows = demo_winning_rows();
+        let unredeemed: Vec<f64> = rows
+            .iter()
+            .filter(|order| !order.redeemed)
+            .map(|order| order_winnings_for(&rules, order))
+            .collect();
+        assert_eq!(unredeemed, vec![700.0, 1.0, 2.0, 6.0, 5.0, 1.0]);
+        assert!(rows
+            .iter()
+            .filter(|order| order.redeemed)
+            .all(|order| order_winnings_for(&rules, order) > 0.0));
+    }
+
+    #[test]
+    fn winning_dates_only_include_dates_with_winners_newest_first() {
+        let rules = Rules::default();
+        let win = win_order(
+            "a797448582785",
+            "2026-12-16 10:00",
+            "陈晨",
+            vec![Ticket {
+                kind: TicketKind::FourDigit,
+                number: "1999".to_owned(),
+                quantity: 1,
+            }],
+            false,
+        );
+        let lose = win_order(
+            "b797448582786",
+            "2026-12-17 10:00",
+            "陈晨",
+            vec![Ticket {
+                kind: TicketKind::FourDigit,
+                number: "7777".to_owned(),
+                quantity: 1,
+            }],
+            false,
+        );
+        let old = win_order(
+            "c797448582787",
+            "2026-12-15 10:00",
+            "陈晨",
+            vec![Ticket {
+                kind: TicketKind::FourDigit,
+                number: "1999".to_owned(),
+                quantity: 1,
+            }],
+            true,
+        );
+        let dates = winning_date_list([&lose, &win, &old].into_iter(), &rules);
+        assert_eq!(
+            dates,
+            vec!["2026-12-16".to_owned(), "2026-12-15".to_owned()]
+        );
+    }
+
+    #[test]
+    fn winning_rows_sort_by_numeric_part_ignoring_letter_case() {
+        let mut orders = vec![
+            win_order("q797450565951", "2026-12-16 18:12:30", "陈晨", vec![], true),
+            win_order("K797449005978", "2026-12-16 17:48:10", "陈晨", vec![], true),
+            win_order("p797448758111", "2026-12-16 17:33:27", "陈晨", vec![], true),
+        ];
+        orders.sort_by(|a, b| winning_sort_key(b).cmp(&winning_sort_key(a)));
+        let sorted: Vec<&str> = orders.iter().map(|order| order.ticket_no.as_str()).collect();
+        assert_eq!(
+            sorted,
+            vec!["q797450565951", "K797449005978", "p797448758111"]
+        );
+    }
+
+    #[test]
+    fn store_filter_maps_seller_to_store() {
+        let sellers = seed_sellers();
+        let seller = &sellers[0];
+        let order = win_order(
+            "a797448582785",
+            "2026-12-16 10:00",
+            &seller.name,
+            vec![],
+            false,
+        );
+        assert!(store_matches_order(&sellers, &order, "所有店铺"));
+        assert!(store_matches_order(&sellers, &order, &seller.store));
+        assert!(!store_matches_order(&sellers, &order, "不存在的店"));
     }
 }

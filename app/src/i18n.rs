@@ -526,6 +526,9 @@ fn table(zh: &str) -> Option<(&'static str, &'static str)> {
         "二维码无法识别为订单" => Some(("QR code is not a valid order", "El código QR no es un pedido válido")),
         "订单编号" => Some(("Order No.", "N.º de pedido")),
         "锁单之后才能更新开奖号码" => Some(("Draw numbers can only be updated after orders lock", "Los números del sorteo solo se actualizan tras el cierre")),
+        "中奖单子" => Some(("Winning Tickets", "Boletos ganadores")),
+        "按日期查看中奖单子与兑奖状态" => Some(("View winning tickets and redemption status by date", "Ver boletos ganadores y su canje por fecha")),
+        "赎回" => Some(("Redeem", "Canjear")),
         _ => None,
     }
 }
@@ -1017,4 +1020,7 @@ const ALL_KEYS: &[&str] = &[
     "确认删除",
     "确定删除这笔落单？",
     "已删除落单（可在列表中查看）",
+    "中奖单子",
+    "按日期查看中奖单子与兑奖状态",
+    "赎回",
 ];
