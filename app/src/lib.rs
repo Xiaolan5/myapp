@@ -814,6 +814,10 @@ fn size_argument() -> Option<[f32; 2]> {
 
 fn page_argument() -> Page {
     let args: Vec<String> = std::env::args().collect();
+    // 兼容旧的截图参数：--password-dialog 直达修改密码页。
+    if args.iter().any(|arg| arg == "--password-dialog") {
+        return Page::ChangePassword;
+    }
     match args
         .windows(2)
         .find(|pair| pair[0] == "--page")
@@ -828,6 +832,7 @@ fn page_argument() -> Page {
         Some("bluetooth") => Page::Bluetooth,
         Some("settings") => Page::Settings,
         Some("store-manage") => Page::StoreManage,
+        Some("change-password") => Page::ChangePassword,
         Some("monthly") => Page::MonthlySummary,
         Some("users") => Page::UserManagement,
         _ => Page::Summary,
@@ -941,6 +946,7 @@ enum Page {
     Bluetooth,
     Settings,
     StoreManage,
+    ChangePassword,
     MonthlySummary,
     UserManagement,
 }
@@ -958,6 +964,7 @@ impl Page {
             Self::Bluetooth => t("蓝牙打印"),
             Self::Settings => t("规则设置"),
             Self::StoreManage => t("店铺管理"),
+            Self::ChangePassword => t("修改密码"),
             // The reference screen calls this page "余额" in the top bar.
             Self::MonthlySummary => t("余额"),
             // The 用户管理 screenshot includes the ">>" chevrons in the title.
@@ -989,6 +996,7 @@ impl Page {
             Self::Bluetooth => t("连接蓝牙打印设备后即可打印小票"),
             Self::Settings => t("集中调整价格、限量、赔率与佣金"),
             Self::StoreManage => t("维护店铺信息、佣金与各项赔率"),
+            Self::ChangePassword => t("修改后需用新密码登录"),
             Self::MonthlySummary => t("按月查看销售额、支出与余额"),
             Self::UserManagement => t("维护用户账号、佣金与位数限制"),
         }
@@ -1647,8 +1655,6 @@ struct App {
     language: Language,
     /// 语言切换弹窗是否打开（导航栏「语言」入口触发）。
     language_dialog: bool,
-    /// 修改密码弹窗是否打开（导航栏「修改密码」入口触发）。
-    password_dialog: bool,
     /// 改密表单：旧密码 / 新密码 / 确认新密码。
     pwd_old: String,
     pwd_new: String,
@@ -2189,8 +2195,6 @@ impl App {
             summary_seller: "全部销售员".to_owned(),
             summary_sort_by_number: true,
             drawer_open: std::env::args().any(|arg| arg == "--drawer"),
-            // 截图 harness：直接打开改密弹窗验证布局（不影响正常用户）。
-            password_dialog: std::env::args().any(|arg| arg == "--password-dialog"),
             // --login 只预填表单；校验仍走服务器，和真人点登录完全同一条路。
             auth_username: harness_login.as_ref().map(|(u, _)| u.clone()).unwrap_or_default(),
             auth_password: harness_login.as_ref().map(|(_, p)| p.clone()).unwrap_or_default(),
@@ -2838,7 +2842,7 @@ impl App {
                 self.pwd_new.clear();
                 self.pwd_confirm.clear();
                 self.pwd_error = None;
-                self.password_dialog = false;
+                // 改密成功留在页面，表单已清空；toast 提示需用新密码登录。
                 self.toast = Some(t("密码已修改，请用新密码登录").to_owned());
             }
             sync::ChangePasswordOutcome::Rejected(reason) => {
@@ -2987,34 +2991,36 @@ impl App {
         }
     }
 
-    /// 导航栏「修改密码」弹窗：校验旧密码，两次输入新密码一致后提交服务器。
+    /// 「修改密码」页面：校验旧密码，两次输入新密码一致后提交服务器。
     /// 密码的权威在云端 D1，与登录同源；成功后同步本地副本，避免旧密码被
     /// 账号体系 diff 推回云端覆盖。
-    fn password_window(&mut self, ctx: &egui::Context) {
-        if !self.password_dialog {
-            return;
-        }
+    fn change_password_page(&mut self, ui: &mut egui::Ui) {
         let old_id = egui::Id::new("pwd-old");
         let new_id = egui::Id::new("pwd-new");
         let confirm_id = egui::Id::new("pwd-confirm");
-        let mut open = true;
         let mut submit = false;
-        let mut cancel = false;
-        dialog_window(t("修改密码"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.set_width(320.0);
-                ui.label(RichText::new(t("修改密码")).size(16.0).strong().color(INK));
+
+        ui.add_space(8.0);
+        Frame::new()
+            .fill(SURFACE)
+            .stroke(Stroke::new(1.0_f32, BORDER))
+            .corner_radius(10.0)
+            .inner_margin(Margin::symmetric(18, 20))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(t("修改密码"))
+                        .size(17.0)
+                        .strong()
+                        .color(INK),
+                );
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(t("修改后需用新密码登录"))
-                        .size(11.0)
+                        .size(11.5)
                         .color(MUTED),
                 );
-                ui.add_space(12.0);
+                ui.add_space(16.0);
 
                 auth_field_label(ui, t("旧密码"));
                 ui.add_space(4.0);
@@ -3024,9 +3030,9 @@ impl App {
                     &mut self.pwd_old,
                     t("请输入旧密码"),
                     true,
-                    42.0,
+                    44.0,
                 );
-                ui.add_space(10.0);
+                ui.add_space(12.0);
 
                 auth_field_label(ui, t("新密码"));
                 ui.add_space(4.0);
@@ -3036,9 +3042,9 @@ impl App {
                     &mut self.pwd_new,
                     t("请输入新密码"),
                     true,
-                    42.0,
+                    44.0,
                 );
-                ui.add_space(10.0);
+                ui.add_space(12.0);
 
                 auth_field_label(ui, t("确认新密码"));
                 ui.add_space(4.0);
@@ -3048,16 +3054,20 @@ impl App {
                     &mut self.pwd_confirm,
                     t("请再次输入新密码"),
                     true,
-                    42.0,
+                    44.0,
                 );
-                ui.add_space(10.0);
+                ui.add_space(12.0);
 
                 if let Some(error) = &self.pwd_error {
-                    ui.label(RichText::new(error).size(11.0).color(CORAL));
+                    ui.label(RichText::new(error).size(11.5).color(CORAL));
                 } else {
-                    ui.label(RichText::new(t("新密码长度 4 到 64 位")).size(11.0).color(MUTED));
+                    ui.label(
+                        RichText::new(t("新密码长度 4 到 64 位"))
+                            .size(11.5)
+                            .color(MUTED),
+                    );
                 }
-                ui.add_space(10.0);
+                ui.add_space(14.0);
 
                 let ready = self.pwd_old.len() >= 4
                     && self.pwd_new.len() >= 4
@@ -3069,27 +3079,27 @@ impl App {
                     t("确认修改")
                 };
                 let submit_button = egui::Button::new(
-                    RichText::new(submit_label).size(14.0).strong().color(Color32::WHITE),
+                    RichText::new(submit_label).size(14.5).strong().color(Color32::WHITE),
                 )
                 .fill(if ready { TEAL } else { Color32::from_rgb(176, 186, 199) })
                 .corner_radius(9.0);
                 if ui
-                    .add_sized([ui.available_width(), 42.0], submit_button)
+                    .add_sized([ui.available_width(), 44.0], submit_button)
                     .clicked()
                 {
                     submit = true;
                 }
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 if ui
                     .add_sized(
-                        [ui.available_width(), 36.0],
-                        egui::Button::new(RichText::new(t("取消")).size(13.0).color(INK))
+                        [ui.available_width(), 38.0],
+                        egui::Button::new(RichText::new(t("取消")).size(13.5).color(INK))
                             .fill(Color32::from_rgb(242, 242, 237))
                             .corner_radius(9.0),
                     )
                     .clicked()
                 {
-                    cancel = true;
+                    self.set_page(Page::Summary);
                 }
                 // 输入框回车也提交。
                 if old_field.submitted || new_field.submitted || confirm_field.submitted {
@@ -3097,13 +3107,10 @@ impl App {
                 }
             });
 
-        if cancel || !open {
-            self.password_dialog = false;
-            self.pwd_error = None;
-        }
         if submit {
             self.submit_password_change();
         }
+        ui.add_space(16.0);
     }
 
     /// 未连接打印设备时点「打印」的引导弹窗：去蓝牙页连接，或取消。
@@ -3506,12 +3513,12 @@ impl App {
                     // 店铺信息修改：进入店铺管理页（一比一还原参考图）。
                     self.set_page(Page::StoreManage);
                 } else if index == 1 {
-                    // 修改密码：清空旧表单并打开弹窗。
+                    // 修改密码：清空旧表单并进入修改密码页面。
                     self.pwd_old.clear();
                     self.pwd_new.clear();
                     self.pwd_confirm.clear();
                     self.pwd_error = None;
-                    self.password_dialog = true;
+                    self.set_page(Page::ChangePassword);
                 } else {
                     self.toast = Some(t("功能开发中").to_owned());
                 }
@@ -10876,6 +10883,7 @@ impl eframe::App for App {
                                     Page::Bluetooth => self.bluetooth_page(ui),
                                     Page::Settings => self.settings_page(ui),
                                     Page::StoreManage => self.store_manage_page(ui),
+                                    Page::ChangePassword => self.change_password_page(ui),
                                     Page::MonthlySummary => self.monthly_summary_page(ui),
                                     Page::UserManagement => self.user_management_page(ui),
                                 }
@@ -10921,7 +10929,6 @@ impl eframe::App for App {
         self.print_connect_window(ctx);
         self.lock_confirm_window(ctx);
         self.language_window(ctx);
-        self.password_window(ctx);
         self.handle_screenshot(ctx);
 
         #[cfg(target_os = "android")]
