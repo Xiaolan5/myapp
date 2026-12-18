@@ -26,6 +26,8 @@
 
     <application
         android:label="三标捞多D"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:hasCode="true"
         android:allowBackup="true"
         android:hardwareAccelerated="true"
