@@ -2157,7 +2157,7 @@ struct App {
     print_order: Option<usize>,
     /// 点「打印」但未连接打印设备时弹出的引导确认框。
     print_connect_confirm: bool,
-    /// 中奖页锁单三操作（保存时间/立即锁单/解除锁单）点下后先存这里，
+    /// 中奖页锁单两操作（保存时间/解除锁单）点下后先存这里，
     /// 弹确认框，确认后才真正写入 rules.order_lock_at。
     lock_confirm: Option<LockAction>,
     /// 「保存开奖号码」点下后暂存三组号码，确认弹窗里点确认才写入 rules 并归档。
@@ -4092,7 +4092,7 @@ impl App {
         }
     }
 
-    /// 中奖页锁单三操作的确认框：取消则丢弃，确认才写入 rules.order_lock_at
+    /// 中奖页锁单两操作的确认框：取消则丢弃，确认才写入 rules.order_lock_at
     /// 并给出提示。只有管理员能进中奖页，这里不再单独判角色。
     fn lock_confirm_window(&mut self, ctx: &egui::Context) {
         let Some(action) = self.lock_confirm.clone() else {
@@ -4140,14 +4140,13 @@ impl App {
                     {
                         cancelled = true;
                     }
-                    let danger = matches!(action, LockAction::LockNow);
                     if ui
                         .add_sized(
                             [button_width, 36.0],
                             egui::Button::new(
                                 RichText::new(t("确认")).size(12.5).strong().color(Color32::WHITE),
                             )
-                            .fill(if danger { CORAL } else { TEAL })
+                            .fill(TEAL)
                             .corner_radius(7.0),
                         )
                         .clicked()
@@ -4163,13 +4162,8 @@ impl App {
             let now = self.now_seconds();
             let value = action.resolved_value(now);
             let mut message = action.done_message(&value);
-            let locked_now = order_lock_reason(&self.rules, now).is_some();
-            let starts_new_period = lock_starts_new_period(&action, locked_now);
+            let starts_new_period = lock_starts_new_period(&action);
             if starts_new_period {
-                if matches!(action, LockAction::LockNow) {
-                    // 立即锁单：上一期的锁单时刻就是此刻，归档时一并记下。
-                    self.rules.order_lock_at = value.clone();
-                }
                 if let Some(db) = self.db.as_ref() {
                     if let Some(record) = archive_draw(db, &self.rules) {
                         upsert_draw(&mut self.draws, record);
@@ -9525,9 +9519,6 @@ impl App {
                             lock_message = Some(t("请先选择锁单日期和时间").to_owned());
                         }
                     }
-                    if ui.button(t("立即锁单")).clicked() {
-                        lock_action_clicked = Some(LockAction::LockNow);
-                    }
                     if ui.button(t("解除锁单")).clicked() {
                         lock_action_clicked = Some(LockAction::Unlock);
                     }
@@ -9613,7 +9604,7 @@ impl App {
             data.insert_temp(locked_input_id, locked_input);
             data.insert_temp(picker_id, picker);
         });
-        // 锁单三操作点击后不立即生效，交给确认弹窗处理（见 lock_confirm_window）。
+        // 锁单两操作点击后不立即生效，交给确认弹窗处理（见 lock_confirm_window）。
         if lock_action_clicked.is_some() {
             self.lock_confirm = lock_action_clicked;
         }
@@ -16167,13 +16158,11 @@ fn current_period_label(rules: &Rules) -> String {
     crate::tf!("第{}期", period_number(&rules.event_name))
 }
 
-/// 锁单确认后是否开始新的一期：保存新的锁单时间、或未锁单时立即锁单，
-/// 都会归档上一期并把期号 +1（「更新开奖号码」右上角期数同步跟随）；
-/// 已锁单时重复立即锁单、解除锁单不换期。
-fn lock_starts_new_period(action: &LockAction, locked_now: bool) -> bool {
+/// 锁单确认后是否开始新的一期：保存新的锁单时间会归档上一期并把期号 +1
+/// （「更新开奖号码」右上角期数同步跟随）；解除锁单不换期。
+fn lock_starts_new_period(action: &LockAction) -> bool {
     match action {
         LockAction::Save(_) => true,
-        LockAction::LockNow => !locked_now,
         LockAction::Unlock => false,
     }
 }
@@ -18682,13 +18671,11 @@ fn draw_lock_picker(ctx: &egui::Context, state: &mut LockPickerState) -> Option<
     None
 }
 
-/// 中奖页三种锁单操作，点击后先记录动作、弹确认框，确认后才写入 rules。
+/// 中奖页两种锁单操作，点击后先记录动作、弹确认框，确认后才写入 rules。
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum LockAction {
     /// 保存指定的锁单时间（`YYYY-MM-DD HH:MM[:SS]`）。
     Save(String),
-    /// 立即锁单（当前时刻）。
-    LockNow,
     /// 解除锁单。
     Unlock,
 }
@@ -18700,20 +18687,14 @@ impl LockAction {
             LockAction::Save(value) => {
                 crate::tf!("确定把锁单时间设为 {value} 吗？\n到点后所有销售员都不能再落单。", value)
             }
-            LockAction::LockNow => t("确定立即锁单吗？\n确认后所有销售员都不能再落单。").to_owned(),
             LockAction::Unlock => t("确定解除锁单吗？\n确认后恢复落单。").to_owned(),
         }
     }
 
     /// 确认后真正写入 `rules.order_lock_at` 的值。
-    fn resolved_value(&self, now_secs: i64) -> String {
+    fn resolved_value(&self, _now_secs: i64) -> String {
         match self {
             LockAction::Save(value) => value.clone(),
-            LockAction::LockNow => format!(
-                "{} {}",
-                local_date_from_seconds(now_secs),
-                local_time_secs_from_seconds(now_secs)
-            ),
             LockAction::Unlock => String::new(),
         }
     }
@@ -18722,7 +18703,6 @@ impl LockAction {
     fn done_message(&self, value: &str) -> String {
         match self {
             LockAction::Save(_) => crate::tf!("锁单时间已设为 {value}", value),
-            LockAction::LockNow => t("已立即锁单，不能再落单").to_owned(),
             LockAction::Unlock => t("已解除锁单").to_owned(),
         }
     }
@@ -20544,13 +20524,6 @@ mod order_lock_tests {
     }
 
     #[test]
-    fn lock_now_resolves_to_second_precision() {
-        let now = days_from_civil((2026, 12, 15)) * 86_400 + 9 * 3_600 + 3 * 60 + 5;
-        let value = LockAction::LockNow.resolved_value(now);
-        assert_eq!(value, "2026-12-15 09:03:05");
-    }
-
-    #[test]
     fn lock_reason_only_after_deadline() {
         let mut rules = Rules::default();
         let deadline = parse_lock_datetime("2026-12-15 15:00").unwrap();
@@ -20678,12 +20651,7 @@ mod order_lock_tests {
 
     #[test]
     fn lock_action_resolves_value_and_message() {
-        // 立即锁单用「当前时刻」落地，格式与 order_lock_at 一致。
         let noon = days_from_civil((2026, 12, 18)) * 86_400 + 12 * 3_600;
-        let now = LockAction::LockNow.resolved_value(noon);
-        assert_eq!(now, "2026-12-18 12:00:00");
-        assert!(LockAction::LockNow.done_message(&now).contains("立即锁单"));
-
         let save = LockAction::Save("2026-12-18 14:30:45".to_owned());
         assert_eq!(save.resolved_value(noon), "2026-12-18 14:30:45");
         assert!(save.confirm_text().contains("14:30:45"));
@@ -21845,18 +21813,12 @@ mod period_tests {
     }
 
     #[test]
-    fn lock_starts_new_period_when_saving_lock_time_or_first_lock() {
+    fn lock_starts_new_period_when_saving_lock_time_or_unlocking() {
         let schedule = LockAction::Save("2026-12-19 15:00:00".to_owned());
         // 保存新的锁单时间无论当前是否已锁单，都开始新的一期。
-        assert!(lock_starts_new_period(&schedule, false));
-        assert!(lock_starts_new_period(&schedule, true));
-        // 未锁单时立即锁单 = 锁单即开新一期。
-        assert!(lock_starts_new_period(&LockAction::LockNow, false));
-        // 已锁单时重复立即锁单不再换期。
-        assert!(!lock_starts_new_period(&LockAction::LockNow, true));
+        assert!(lock_starts_new_period(&schedule));
         // 解除锁单不换期。
-        assert!(!lock_starts_new_period(&LockAction::Unlock, true));
-        assert!(!lock_starts_new_period(&LockAction::Unlock, false));
+        assert!(!lock_starts_new_period(&LockAction::Unlock));
     }
 }
 
