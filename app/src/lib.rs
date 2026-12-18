@@ -2160,6 +2160,8 @@ struct App {
     /// 中奖页锁单三操作（保存时间/立即锁单/解除锁单）点下后先存这里，
     /// 弹确认框，确认后才真正写入 rules.order_lock_at。
     lock_confirm: Option<LockAction>,
+    /// 「保存开奖号码」点下后暂存三组号码，确认弹窗里点确认才写入 rules 并归档。
+    draw_save_confirm: Option<[String; 3]>,
     editing_order: Option<usize>,
     edit_tickets: Vec<Ticket>,
     toast: Option<String>,
@@ -2935,6 +2937,7 @@ impl App {
             print_order: None,
             print_connect_confirm: false,
             lock_confirm: None,
+            draw_save_confirm: None,
             editing_order: None,
             edit_tickets: Vec::new(),
             toast: None,
@@ -3168,6 +3171,28 @@ impl App {
         if let Some(text) = toast_argument() {
             app.toast = Some(text);
         }
+        // 桌面验证用：`--demo-lock-reached` 把锁单时间设到过去，模拟已锁单、
+        // 可录入开奖号码的状态（用于截取中奖信息录入页）。
+        #[cfg(not(target_os = "android"))]
+        if std::env::args().any(|arg| arg == "--demo-lock-reached") {
+            app.rules.order_lock_at = "2026-12-18 15:00:00".to_owned();
+            app.persisted = Some(PersistedState {
+                rules: app.rules.clone(),
+                orders: app.orders.clone(),
+                sellers: app.sellers.clone(),
+                stores: app.stores.clone(),
+                printer_device: app.printer_device.clone(),
+            });
+        }
+        // 桌面验证用：`--draw-confirm` 打开「保存开奖号码」确认弹窗。
+        #[cfg(not(target_os = "android"))]
+        if std::env::args().any(|arg| arg == "--draw-confirm") {
+            app.draw_save_confirm = Some([
+                app.rules.drawn_first.clone(),
+                app.rules.drawn_second.clone(),
+                app.rules.drawn_third.clone(),
+            ]);
+        }
         // 桌面验证用：`--demo-printer` 铺一组已配对蓝牙打印机并标记已连接，
         // 用于截取真实设备列表样式的蓝牙打印页。
         #[cfg(not(target_os = "android"))]
@@ -3327,6 +3352,7 @@ impl App {
         self.paste_open = false;
         self.restore_open = false;
         self.winning_detail = None;
+        self.draw_save_confirm = None;
         // 删除确认绑在当时的列表下标上，切页后必须作废，免得删错行。
         self.order_delete_confirm = None;
     }
@@ -3744,6 +3770,7 @@ impl App {
         self.logout_confirm = false;
         self.print_connect_confirm = false;
         self.lock_confirm = None;
+        self.draw_save_confirm = None;
         self.page = Page::Summary;
     }
 
@@ -4129,12 +4156,116 @@ impl App {
             // 同步上云，各端再按同一基准算剩余时间。
             let now = self.now_seconds();
             let value = action.resolved_value(now);
-            let message = action.done_message(&value);
+            let mut message = action.done_message(&value);
+            let locked_now = order_lock_reason(&self.rules, now).is_some();
+            let starts_new_period = lock_starts_new_period(&action, locked_now);
+            if starts_new_period {
+                if matches!(action, LockAction::LockNow) {
+                    // 立即锁单：上一期的锁单时刻就是此刻，归档时一并记下。
+                    self.rules.order_lock_at = value.clone();
+                }
+                if let Some(db) = self.db.as_ref() {
+                    if let Some(record) = archive_draw(db, &self.rules) {
+                        upsert_draw(&mut self.draws, record);
+                    }
+                }
+                advance_period(&mut self.rules);
+                message = crate::tf!(
+                    "{}，已进入{}",
+                    message,
+                    current_period_label(&self.rules)
+                );
+            }
             self.rules.order_lock_at = value;
             self.toast = Some(message);
             self.lock_confirm = None;
+            if starts_new_period {
+                self.sync.wake();
+            }
         } else if cancelled || !open {
             self.lock_confirm = None;
+        }
+    }
+
+    /// 「保存开奖号码」确认框：先弹窗确认这是当期的开奖号码，确认后才写入
+    /// rules 并归档当期历史；取消则保留输入框里的草稿。
+    fn draw_save_confirm_window(&mut self, ctx: &egui::Context) {
+        let Some(values) = self.draw_save_confirm.clone() else {
+            return;
+        };
+        let period = current_period_label(&self.rules);
+        let mut open = true;
+        let mut confirmed = false;
+        let mut cancelled = false;
+        let title = t("保存开奖号码");
+        dialog_window(title)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(300.0);
+                ui.label(RichText::new(title).size(15.0).strong().color(INK));
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(crate::tf!(
+                        "确认将 {} / {} / {} 保存为{}的开奖号码吗？",
+                        values[0],
+                        values[1],
+                        values[2],
+                        period
+                    ))
+                    .size(12.0)
+                    .color(MUTED),
+                );
+                ui.add_space(18.0);
+                ui.horizontal(|ui| {
+                    let button_width = ((ui.available_width() - 8.0) / 2.0).max(96.0);
+                    if ui
+                        .add_sized(
+                            [button_width, 36.0],
+                            egui::Button::new(RichText::new(t("取消")).size(12.5).color(INK))
+                                .fill(Color32::from_rgb(242, 242, 237))
+                                .corner_radius(7.0),
+                        )
+                        .clicked()
+                    {
+                        cancelled = true;
+                    }
+                    if ui
+                        .add_sized(
+                            [button_width, 36.0],
+                            egui::Button::new(
+                                RichText::new(t("确认")).size(12.5).strong().color(Color32::WHITE),
+                            )
+                            .fill(TEAL)
+                            .corner_radius(7.0),
+                        )
+                        .clicked()
+                    {
+                        confirmed = true;
+                    }
+                });
+            });
+
+        if confirmed {
+            self.draw_save_confirm = None;
+            self.rules.drawn_first = values[0].clone();
+            self.rules.drawn_second = values[1].clone();
+            self.rules.drawn_third = values[2].clone();
+            // 每次成功保存开奖号码即归档当期历史（同期号覆盖）。
+            if let Some(db) = self.db.as_ref() {
+                if let Some(record) = archive_draw(db, &self.rules) {
+                    upsert_draw(&mut self.draws, record);
+                    self.winners_history_tab = true;
+                    // 同期号覆盖时 rules 可能没变，persist() 不会唤醒同步线程，
+                    // 这里主动叫醒，保证归档行立刻进推送队列。
+                    self.sync.wake();
+                }
+            }
+            self.toast = Some(crate::tf!("{}开奖号码已保存，兑奖金额同步重算", period));
+        } else if cancelled || !open {
+            self.draw_save_confirm = None;
         }
     }
 
@@ -9129,172 +9260,13 @@ impl App {
         ui.add_space(16.0);
     }
 
-    /// 中奖信息录入（当前期编辑）：开奖号码 / 购买限制 / 锁单 / 中奖明细。
+    /// 中奖信息录入（当前期编辑）：购买限制 / 锁单设置 / 更新开奖号码 / 中奖明细。
     fn winners_editor(&mut self, ui: &mut egui::Ui) {
-        let event_name = self.rules.event_name.clone();
         // 开奖号码只能在锁单之后更新：当前时间早于锁单时刻（或未设锁单）时
         // 禁止保存，避免号码在可落单期间被改动。
         let now_secs = self.now_seconds();
         let lock_reached = order_lock_reason(&self.rules, now_secs).is_some();
-        // Only reading the saved numbers here. The editable fields below write
-        // into a draft buffer, because a plain local `String` gets rebuilt from
-        // `self.rules` on every frame — any keystroke landed in that throwaway
-        // copy and disappeared before the next repaint, which is exactly why
-        // typing into "更新开奖号码" did nothing.
-        let display_first = self.rules.drawn_first.clone();
-        let display_second = self.rules.drawn_second.clone();
-        let display_third = self.rules.drawn_third.clone();
-        let draft_id = egui::Id::new("winners_drawn_draft");
-        let mut draft: [String; 3] = ui.data(|d| d.get_temp(draft_id)).unwrap_or_else(|| {
-            [
-                display_first.clone(),
-                display_second.clone(),
-                display_third.clone(),
-            ]
-        });
-        let mut save_valid = false;
-        let mut save_result = None;
-        two_panels(
-            ui,
-            |ui| {
-                Frame::new()
-                    .fill(SURFACE)
-                    .stroke(Stroke::new(1.0_f32, BORDER))
-                    .corner_radius(8.0)
-                    .inner_margin(Margin::same(18))
-                    .show(ui, |ui| {
-                        section_heading(ui, t("当前开奖号码"), &event_name);
-                        ui.add_space(12.0);
-                        ui.columns(3, |columns| {
-                            for (column, (label, value, color, soft)) in
-                                columns.iter_mut().zip([
-                                    (t("一标"), &display_first, GOLD, GOLD_SOFT),
-                                    (t("二标"), &display_second, TEAL, TEAL_SOFT),
-                                    (t("三标"), &display_third, BLUE, BLUE_SOFT),
-                                ])
-                            {
-                                Frame::new()
-                                    .fill(soft)
-                                    .corner_radius(8.0)
-                                    .inner_margin(Margin::same(13))
-                                    .show(column, |ui| {
-                                        ui.label(
-                                            RichText::new(label).size(10.5).color(MUTED),
-                                        );
-                                        ui.label(
-                                            RichText::new(value)
-                                                .size(27.0)
-                                                .monospace()
-                                                .strong()
-                                                .color(color),
-                                        );
-                                    });
-                            }
-                        });
-                        ui.add_space(8.0);
-                    });
-            },
-            |ui| {
-                Frame::new()
-                    .fill(SURFACE)
-                    .stroke(Stroke::new(1.0_f32, BORDER))
-                    .corner_radius(8.0)
-                    .inner_margin(Margin::same(18))
-                    .show(ui, |ui| {
-                        section_heading(ui, t("更新开奖号码"), t("保存后自动重算"));
-                        ui.add_space(14.0);
-                        ui.columns(3, |columns| {
-                            for (index, (column, (label, id))) in columns
-                                .iter_mut()
-                                .zip([
-                                    (t("一标"), "drawn_first"),
-                                    (t("二标"), "drawn_second"),
-                                    (t("三标"), "drawn_third"),
-                                ])
-                                .enumerate()
-                            {
-                                field_label(column, label);
-                                column.add_space(4.0);
-                                let width = column.available_width();
-                                soft_text_field_styled(
-                                    column,
-                                    egui::Id::new(id),
-                                    &mut draft[index],
-                                    "",
-                                    false,
-                                    FieldStyle::new()
-                                        .width(width)
-                                        .height(40.0)
-                                        .mono_size(18.0)
-                                        .numeric(),
-                                );
-                            }
-                        });
-                        ui.add_space(16.0);
-                        // 锁单后才能更新开奖号码：未锁单时输入框与保存都禁用。
-                        if !lock_reached {
-                            ui.label(
-                                RichText::new(t("锁单之后才能更新开奖号码"))
-                                    .size(11.5)
-                                    .color(CORAL),
-                            );
-                            ui.add_space(6.0);
-                        }
-                        let save_ready = lock_reached;
-                        if ui
-                            .add_sized(
-                                [ui.available_width(), 38.0],
-                                egui::Button::new(
-                                    RichText::new(t("保存并重新计算"))
-                                        .size(13.0)
-                                        .strong()
-                                        .color(Color32::WHITE),
-                                )
-                                .fill(if save_ready {
-                                    TEAL
-                                } else {
-                                    Color32::from_rgb(176, 186, 199)
-                                })
-                                .corner_radius(7.0),
-                            )
-                            .clicked()
-                            && lock_reached
-                        {
-                            let valid_len = draft.iter().all(|value| value.chars().count() == 4);
-                            let all_digits = draft
-                                .iter()
-                                .all(|value| value.chars().all(|char| char.is_ascii_digit()));
-                            save_valid = valid_len && all_digits;
-                            save_result = Some(if save_valid {
-                                t("开奖号码已更新，兑奖金额同步重算").to_owned()
-                            } else {
-                                t("三组开奖号码需各为 4 位数字").to_owned()
-                            });
-                        }
-                    });
-            },
-        );
-        // Keep whatever is in the fields for the next frame; only an explicit
-        // save promotes the draft into the saved rules.
-        ui.data_mut(|d| d.insert_temp(draft_id, draft.clone()));
-        if save_valid {
-            self.rules.drawn_first = draft[0].clone();
-            self.rules.drawn_second = draft[1].clone();
-            self.rules.drawn_third = draft[2].clone();
-            // 每次成功保存开奖号码即归档一期历史（同期号覆盖）。
-            if let Some(db) = self.db.as_ref() {
-                if let Some(record) = archive_draw(db, &self.rules) {
-                    upsert_draw(&mut self.draws, record);
-                    self.winners_history_tab = true;
-                    // 同期号覆盖时 rules 可能没变，persist() 不会唤醒同步线程，
-                    // 这里主动叫醒，保证归档行立刻进推送队列。
-                    self.sync.wake();
-                }
-            }
-        }
-        if let Some(message) = save_result {
-            self.toast = Some(message);
-        }
+        let period_label = current_period_label(&self.rules);
 
         // ---- 购买限制：2 位数 / 4 位数，与规则设置页共用同一份 rules --------
         let limit_two_id = egui::Id::new("winners_limit_two");
@@ -9442,6 +9414,23 @@ impl App {
             .inner_margin(Margin::same(16))
             .show(ui, |ui| {
                 section_heading(ui, t("锁单设置"), if locked_now { t("已锁单") } else { t("可落单") });
+                ui.add_space(12.0);
+                // 当前期数居中展示：锁单即开始新的一期，期号在这里最显眼。
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new(t("当前期数"))
+                            .size(10.5)
+                            .color(MUTED),
+                    );
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(&period_label)
+                            .size(26.0)
+                            .strong()
+                            .color(BLUE),
+                    );
+                });
+                ui.add_space(12.0);
                 ui.add_space(10.0);
                 let status = if let Some(reason) = order_lock_reason(&self.rules, now) {
                     crate::tf!("● {reason}，不能落单", reason)
@@ -9608,6 +9597,136 @@ impl App {
         }
         self.rules.locked_numbers = next_locked;
         if let Some(message) = lock_message {
+            self.toast = Some(message);
+        }
+
+        // ---- 更新开奖号码：锁单后才能保存，右上角显示当前期数 --------------
+        // Only reading the saved numbers here. The editable fields below write
+        // into a draft buffer, because a plain local `String` gets rebuilt from
+        // `self.rules` on every frame — any keystroke landed in that throwaway
+        // copy and disappeared before the next repaint.
+        let display_first = self.rules.drawn_first.clone();
+        let display_second = self.rules.drawn_second.clone();
+        let display_third = self.rules.drawn_third.clone();
+        let draft_id = egui::Id::new("winners_drawn_draft");
+        let draft_source_id = egui::Id::new("winners_drawn_source");
+        let saved_source = format!("{display_first}|{display_second}|{display_third}");
+        let mut draft: [String; 3] = ui.data(|d| {
+            let source: Option<String> = d.get_temp(draft_source_id);
+            let stored: Option<[String; 3]> = d.get_temp(draft_id);
+            match (source, stored) {
+                (Some(source), Some(stored)) if source == saved_source => stored,
+                _ => [
+                    display_first.clone(),
+                    display_second.clone(),
+                    display_third.clone(),
+                ],
+            }
+        });
+        let mut pending_save: Option<[String; 3]> = None;
+        let mut save_message: Option<String> = None;
+        ui.add_space(16.0);
+        Frame::new()
+            .fill(SURFACE)
+            .stroke(Stroke::new(1.0_f32, BORDER))
+            .corner_radius(8.0)
+            .inner_margin(Margin::same(18))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(t("更新开奖号码"))
+                            .size(14.0)
+                            .strong()
+                            .color(INK),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(&period_label)
+                                .size(12.5)
+                                .strong()
+                                .color(BLUE),
+                        );
+                    });
+                });
+                ui.add_space(14.0);
+                ui.columns(3, |columns| {
+                    for (index, (column, (label, id))) in columns
+                        .iter_mut()
+                        .zip([
+                            (t("一标"), "drawn_first"),
+                            (t("二标"), "drawn_second"),
+                            (t("三标"), "drawn_third"),
+                        ])
+                        .enumerate()
+                    {
+                        field_label(column, label);
+                        column.add_space(4.0);
+                        let width = column.available_width();
+                        soft_text_field_styled(
+                            column,
+                            egui::Id::new(id),
+                            &mut draft[index],
+                            "",
+                            false,
+                            FieldStyle::new()
+                                .width(width)
+                                .height(40.0)
+                                .mono_size(18.0)
+                                .numeric(),
+                        );
+                    }
+                });
+                ui.add_space(16.0);
+                // 锁单后才能更新开奖号码：未锁单时输入框与保存都禁用。
+                if !lock_reached {
+                    ui.label(
+                        RichText::new(t("锁单之后才能更新开奖号码"))
+                            .size(11.5)
+                            .color(CORAL),
+                    );
+                    ui.add_space(6.0);
+                }
+                let save_ready = lock_reached;
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 38.0],
+                        egui::Button::new(
+                            RichText::new(t("保存开奖号码"))
+                                .size(13.0)
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(if save_ready {
+                            TEAL
+                        } else {
+                            Color32::from_rgb(176, 186, 199)
+                        })
+                        .corner_radius(7.0),
+                    )
+                    .clicked()
+                    && lock_reached
+                {
+                    let valid_len = draft.iter().all(|value| value.chars().count() == 4);
+                    let all_digits = draft
+                        .iter()
+                        .all(|value| value.chars().all(|char| char.is_ascii_digit()));
+                    if valid_len && all_digits {
+                        pending_save = Some(draft.clone());
+                    } else {
+                        save_message = Some(t("三组开奖号码需各为 4 位数字").to_owned());
+                    }
+                }
+            });
+        // Keep whatever is in the fields for the next frame; only the confirm
+        // dialog promotes the draft into the saved rules.
+        ui.data_mut(|d| {
+            d.insert_temp(draft_source_id, saved_source);
+            d.insert_temp(draft_id, draft);
+        });
+        if let Some(values) = pending_save {
+            self.draw_save_confirm = Some(values);
+        }
+        if let Some(message) = save_message {
             self.toast = Some(message);
         }
 
@@ -13426,6 +13545,7 @@ impl eframe::App for App {
         self.logout_window(ctx);
         self.print_connect_window(ctx);
         self.lock_confirm_window(ctx);
+        self.draw_save_confirm_window(ctx);
         self.language_window(ctx);
         self.handle_screenshot(ctx);
 
@@ -15920,6 +16040,50 @@ fn period_number(event_name: &str) -> String {
     } else {
         digits
     }
+}
+
+/// 当前期数的显示文案，如 `第127期`（与往期记录卡片同一写法）。
+fn current_period_label(rules: &Rules) -> String {
+    crate::tf!("第{}期", period_number(&rules.event_name))
+}
+
+/// 锁单确认后是否开始新的一期：已锁单后再保存新的锁单时间（为下一期开窗），
+/// 或未锁单时立即锁单（锁单即开新一期），都会归档上一期并把期号 +1；
+/// 未锁单时改锁单时间、已锁单时重复立即锁单、解除锁单都不换期。
+fn lock_starts_new_period(action: &LockAction, locked_now: bool) -> bool {
+    match action {
+        LockAction::Save(_) => locked_now,
+        LockAction::LockNow => !locked_now,
+        LockAction::Unlock => false,
+    }
+}
+
+/// 开始新的一期：期号 +1 并清空开奖号码（上一期已先归档到往期记录）。
+fn advance_period(rules: &mut Rules) {
+    rules.event_name = next_period_name(&rules.event_name);
+    rules.drawn_first.clear();
+    rules.drawn_second.clear();
+    rules.drawn_third.clear();
+}
+
+/// 下一期的事件名：把第一段数字 +1，保留前后缀与数字宽度，
+/// 如 `第 127 期` → `第 128 期`、`第 099 期` → `第 100 期`；没有数字则原样返回。
+fn next_period_name(event_name: &str) -> String {
+    let Some(start) = event_name
+        .char_indices()
+        .find(|(_, c)| c.is_ascii_digit())
+        .map(|(index, _)| index)
+    else {
+        return event_name.to_owned();
+    };
+    let width = event_name[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .count();
+    let end = start + width;
+    let current: u64 = event_name[start..end].parse().unwrap_or(0);
+    let next = format!("{:0width$}", current.saturating_add(1), width = width);
+    format!("{}{}{}", &event_name[..start], next, &event_name[end..])
 }
 
 /// Plain two-decimal figure — the tables in the reference never show a currency
@@ -21465,5 +21629,53 @@ mod redeem_detail_tests {
         assert_eq!(tickets, vec!["*20*|5", "*16*|5", "*81*|5"]);
         // 20 / 16 / 81 都不在开奖尾号 24 / 77 / 35 之列：未中奖。
         assert_eq!(order_winnings_for(&rules, order), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod period_tests {
+    use super::*;
+
+    #[test]
+    fn next_period_name_increments_first_digit_group() {
+        assert_eq!(next_period_name("第 127 期"), "第 128 期");
+        assert_eq!(next_period_name("第127期"), "第128期");
+        assert_eq!(next_period_name("第 099 期"), "第 100 期");
+        assert_eq!(next_period_name("Sorteo 9"), "Sorteo 10");
+        assert_eq!(next_period_name("没有数字"), "没有数字");
+    }
+
+    #[test]
+    fn advance_period_starts_new_period_with_blank_numbers() {
+        let mut rules = Rules {
+            event_name: "第 127 期".to_owned(),
+            drawn_first: "7124".to_owned(),
+            drawn_second: "3577".to_owned(),
+            drawn_third: "4935".to_owned(),
+            ..Rules::default()
+        };
+        assert_eq!(current_period_label(&rules), "第127期");
+        advance_period(&mut rules);
+        assert_eq!(rules.event_name, "第 128 期");
+        assert_eq!(current_period_label(&rules), "第128期");
+        assert!(rules.drawn_first.is_empty());
+        assert!(rules.drawn_second.is_empty());
+        assert!(rules.drawn_third.is_empty());
+    }
+
+    #[test]
+    fn lock_starts_new_period_only_when_it_really_locks() {
+        let schedule = LockAction::Save("2026-12-19 15:00:00".to_owned());
+        // 未锁单：保存锁单时间只是给当期开窗/改时间，不换期。
+        assert!(!lock_starts_new_period(&schedule, false));
+        // 已锁单：保存新的锁单时间 = 为下一期开窗，换期。
+        assert!(lock_starts_new_period(&schedule, true));
+        // 未锁单时立即锁单 = 锁单即开新一期。
+        assert!(lock_starts_new_period(&LockAction::LockNow, false));
+        // 已锁单时重复立即锁单不再换期。
+        assert!(!lock_starts_new_period(&LockAction::LockNow, true));
+        // 解除锁单不换期。
+        assert!(!lock_starts_new_period(&LockAction::Unlock, true));
+        assert!(!lock_starts_new_period(&LockAction::Unlock, false));
     }
 }
