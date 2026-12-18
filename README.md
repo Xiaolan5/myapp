@@ -75,6 +75,7 @@ powershell -ExecutionPolicy Bypass -File .\build-rust-apk.ps1 -Release
 
 | 版本 | versionCode | 内容 |
 | --- | --- | --- |
+| 0.11.18 | 83 | 中奖单子页单条记录详情弹窗：点未兑奖/已兑奖列表任意一行弹出白色详情卡（中奖号码表、日期、订单号、落单号码胶囊（中奖票粉底紫字）、合计、四位数「中奖情况」逐级明细、2位数中奖情况、得奖金额、是否兑奖、兑奖时间）；「赎回」仍把订单标记为已兑奖并记下兑奖时间（`orders.redeemed_at`，schema 7，云同步 + D1 加列并部署 Worker），订单随即移入已兑奖列表；新增 6 项单测，156 项全过 |
 | 0.11.17 | 82 | 导航抽屉菜单顺序调整：汇总 → 中奖单子 → 月度总结 → 落单 → 输入全单 → 落单记录 → 兑奖 → 中奖信息录入 → 个人销售 → 用户管理，蓝牙打印与规则设置排在最后；员工端仍按角色过滤掉管理/月度/开奖录入页；新增菜单顺序断言测试，150 项全过 |
 | 0.11.16 | 81 | `printer_device` 从云同步的 `rules` 拆出，改为按设备独立的本地配置：移除 `Rules.printer_device` 字段与 `rules_json` 字段、`sync::RULE_KEYS` 白名单去掉该键（云端旧 rules 里带来的值不再覆盖本地）；App 新增本机 `printer_device` 字段，读写本机 `settings.printer_device` 并纳入 `PersistedState` 变更检测（连接/断开即落盘，但不入 `sync_outbox`）；蓝牙页、打印重连、`request_print` 全部改读本机字段；清理云端 D1 `settings.rules` 中遗留的 `printer_device` 键；新增/更新 3 项单测，150 项全过 |
 | 0.11.15 | 80 | 云同步绑定核查与两处修复：`archive_draw` 归档往期开奖改用服务端校准时钟 `stamp_ms` 并在归档后主动 `sync.wake()`（同期号覆盖时 rules 未变也不会延迟推送）；登录后 `adopt_remote_account` 补的展示占位账号同步写入 `account_baseline`，避免下一次账号保存把它当新账号用空密码推上云覆盖真实密码；新增同步载荷全列覆盖测试（orders/tickets/sellers/stores/accounts/manage_users/user_limits/settings 与 rules 全字段），149 项测试全过 |

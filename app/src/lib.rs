@@ -59,6 +59,15 @@ const WIN_MUTED: Color32 = Color32::from_rgb(150, 150, 150);
 const WIN_RED: Color32 = Color32::from_rgb(217, 80, 72);
 const WIN_ROW_LINE: Color32 = Color32::from_rgb(226, 226, 226);
 
+/// 中奖单子详情弹窗配色（对照参考截图取色）。
+const WD_BORDER: Color32 = Color32::from_rgb(158, 158, 158);
+const WD_PEACH: Color32 = Color32::from_rgb(255, 224, 178);
+const WD_GREEN: Color32 = Color32::from_rgb(165, 214, 167);
+const WD_RED: Color32 = Color32::from_rgb(194, 48, 48);
+const WD_PURPLE: Color32 = Color32::from_rgb(151, 39, 168);
+const WD_PINK: Color32 = Color32::from_rgb(248, 200, 208);
+const WD_DIVIDER: Color32 = Color32::from_rgb(224, 224, 224);
+
 /// 可选的蓝牙打印设备（界面演示列表；真实配对在系统蓝牙里完成）。
 const BLUETOOTH_PRINTERS: &[&str] = &[
     "POS-58 蓝牙打印机",
@@ -1405,6 +1414,16 @@ fn restore_text_argument() -> Option<String> {
         .map(|pair| pair[1].trim().to_owned())
 }
 
+/// Dev-only: `--winning-detail <单号>` opens the winning-ticket detail modal
+/// for that order (matched by order id or display ticket number).
+#[cfg(not(target_os = "android"))]
+fn winning_detail_argument() -> Option<String> {
+    let args: Vec<String> = std::env::args().collect();
+    args.windows(2)
+        .find(|pair| pair[0] == "--winning-detail")
+        .map(|pair| pair[1].trim().to_owned())
+}
+
 /// Dev-only: `--scan-result <payload>` feeds a fake camera scan result through
 /// the same queue the Android scanner uses, for desktop screenshot checks.
 fn scan_result_argument() -> Option<String> {
@@ -1599,6 +1618,9 @@ struct Order {
     /// 删除（作废）时间，格式 `MM/DD HH:MM`（如 `12/18 15:35`）；未删除为空串。
     /// 落单记录里在销售员下方显示红色「次单已删除 …」，随订单云同步。
     voided_at: String,
+    /// 兑奖时间，格式 `YYYY-MM-DD HH:MM:SS.mmm`（如 `2026-12-17 04:52:40.824`）；
+    /// 未兑奖为空串。中奖单子详情弹窗显示，随订单云同步。
+    redeemed_at: String,
 }
 
 #[derive(Clone, PartialEq)]
@@ -2126,6 +2148,8 @@ struct App {
     winning_store: String,
     winning_scope: String,
     winning_redeemed: bool,
+    /// 中奖单子详情弹窗正在查看的订单 id（`None` 表示弹窗关闭）。
+    winning_detail: Option<String>,
     redeem_search: String,
     selected_order: Option<usize>,
     print_order: Option<usize>,
@@ -2902,6 +2926,7 @@ impl App {
             winning_store: "所有店铺".to_owned(),
             winning_scope: "团体汇总".to_owned(),
             winning_redeemed: std::env::args().any(|arg| arg == "--winning-redeemed"),
+            winning_detail: None,
             redeem_search: String::new(),
             selected_order: order_detail_argument(),
             print_order: None,
@@ -3067,6 +3092,39 @@ impl App {
                 stores: app.stores.clone(),
                 printer_device: app.printer_device.clone(),
             });
+        }
+        // 桌面截图验证用：`--demo-winning-ref` 铺一组与中奖单子详情参考图一致的
+        // 演示数据（开奖号码 7124/3577/4935，一标 14 / 三标 2），配合
+        // `--winning-detail <单号>` 打开对应订单的详情弹窗。
+        #[cfg(not(target_os = "android"))]
+        if std::env::args().any(|arg| arg == "--demo-winning-ref") {
+            app.rules.drawn_first = "7124".to_owned();
+            app.rules.drawn_second = "3577".to_owned();
+            app.rules.drawn_third = "4935".to_owned();
+            app.rules.chance_first = 14.0;
+            app.rules.chance_third = 2.0;
+            app.orders = demo_winning_ref_rows();
+            app.persisted = Some(PersistedState {
+                rules: app.rules.clone(),
+                orders: app.orders.clone(),
+                sellers: app.sellers.clone(),
+                stores: app.stores.clone(),
+                printer_device: app.printer_device.clone(),
+            });
+        }
+        #[cfg(not(target_os = "android"))]
+        if let Some(query) = winning_detail_argument() {
+            let found = app
+                .orders
+                .iter()
+                .find(|order| {
+                    order.id == query || order_no(order).eq_ignore_ascii_case(&query)
+                })
+                .map(|order| (order.id.clone(), order.redeemed));
+            if let Some((id, redeemed)) = found {
+                app.winning_detail = Some(id);
+                app.winning_redeemed = redeemed;
+            }
         }
         // 桌面验证用：`--restore-apply` 模拟在 TT 弹窗里输入 `--restore-text`
         // 的单号并确认，直接走恢复路径（配合 --demo-orders 拍恢复后的落单页）。
@@ -3274,6 +3332,7 @@ impl App {
         self.slip_share_waiting = false;
         self.paste_open = false;
         self.restore_open = false;
+        self.winning_detail = None;
         // 删除确认绑在当时的列表下标上，切页后必须作废，免得删错行。
         self.order_delete_confirm = None;
     }
@@ -7950,6 +8009,7 @@ impl App {
             ticket_no,
             voided: false,
             voided_at: String::new(),
+            redeemed_at: String::new(),
         };
         // 落单成功后为新一单预生成下一个编号，落单页顶部立即展示。
         self.draft_ticket_no = new_ticket_no();
@@ -8447,10 +8507,25 @@ impl App {
 
         // ---- 中奖单子列表 ----------------------------------------------
         let mut redeem_target: Option<usize> = None;
+        let mut detail_target: Option<String> = None;
         for (row, &index) in indices.iter().enumerate() {
             let order = &self.orders[index];
             let row_top = rows_top + row as f32 * row_h;
             let center_y = row_top + row_h * 0.5;
+            // 整行可点开中奖详情；未兑奖页避开右侧「赎回」按钮区域，免得点按钮也弹详情。
+            let row_w = if redeemed_tab { 368.0 } else { 294.0 };
+            let row_rect = rect_at(16.0, row_top, row_w, row_h);
+            let row_resp = ui.interact(
+                row_rect,
+                ui.id().with(("winning_row", index)),
+                Sense::click(),
+            );
+            if row_resp.hovered() {
+                painter.rect_filled(row_rect, 0.0, Color32::from_rgb(248, 248, 248));
+            }
+            if row_resp.clicked() {
+                detail_target = Some(order.id.clone());
+            }
             painter.text(
                 at(30.0, row_top + 24.0),
                 Align2::LEFT_CENTER,
@@ -8524,10 +8599,404 @@ impl App {
         }
         if let Some(index) = redeem_target {
             if let Some(order) = self.orders.get_mut(index) {
-                order.redeemed = true;
+                let timestamp = now_local_timestamp();
+                mark_order_redeemed(order, timestamp);
                 let label = order_no(order);
                 self.toast = Some(crate::tf!("订单 {} 已完成兑奖", label));
             }
+        }
+        if let Some(id) = detail_target {
+            self.winning_detail = Some(id);
+        }
+    }
+
+    /// 中奖单子详情弹窗：点未兑奖/已兑奖列表的任意一行打开，按参考图显示
+    /// 中奖号码、日期、订单号、落单号码、四位数与两位数中奖明细、得奖金额、
+    /// 是否兑奖与兑奖时间。点遮罩或按 Esc 关闭。
+    fn winning_detail_window(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.winning_detail.clone() else {
+            return;
+        };
+        let Some(order) = self.orders.iter().find(|order| order.id == id).cloned() else {
+            self.winning_detail = None;
+            return;
+        };
+        let detail = order_winning_detail(&self.rules, &order);
+        let ticket_wins: Vec<bool> = order
+            .tickets
+            .iter()
+            .map(|ticket| self.ticket_winnings(ticket) > 0.0)
+            .collect();
+        let winning_amount = self.order_winnings(&order);
+
+        let screen = ctx.screen_rect();
+        let dlg_w = (screen.width() - 78.0).clamp(270.0, 400.0);
+        let pad = 17.0_f32;
+        let inner_w = dlg_w - pad * 2.0;
+        let s = inner_w / 300.0;
+
+        // 落单号码胶囊每行两个（与参考图一致），多出来的自动换行。
+        let pill_rows = order.tickets.len().div_ceil(2);
+        let pills_h = if pill_rows == 0 {
+            0.0_f32
+        } else {
+            pill_rows as f32 * 28.0 + (pill_rows as f32 - 1.0) * 8.0
+        };
+
+        // 设计稿坐标（内容宽 300）逐行排布，先算出总高再决定弹窗高度。
+        // 顶部留白比左右略大（参考图标题上方约 33dp）。
+        let mut y = 12.0_f32;
+        let title_cy = y + 11.0;
+        y += 22.0 + 8.0;
+        let t1_top = y;
+        y += 117.0;
+        y += 20.0;
+        let date_cy = y + 11.0;
+        y += 22.0;
+        y += 14.0;
+        let no_cy = y + 11.0;
+        y += 22.0;
+        y += 14.0;
+        let tickets_cy = y + 11.0;
+        y += 22.0;
+        y += 6.0;
+        let divider_y = y;
+        y += 1.0;
+        y += 18.0;
+        let pills_top = y;
+        y += pills_h;
+        y += 20.0;
+        let total_cy = y + 11.0;
+        y += 22.0;
+        y += 14.0;
+        let label_cy = y + 11.0;
+        y += 22.0;
+        y += 10.0;
+        let t2_top = y;
+        y += 240.0;
+        y += 16.0;
+        let t3_top = y;
+        y += 200.0;
+        y += 22.0;
+        let prize_cy = y + 11.0;
+        y += 22.0;
+        y += 14.0;
+        let redeemed_cy = y + 11.0;
+        y += 22.0;
+        y += 14.0;
+        let time_cy = y + 11.0;
+        y += 22.0;
+        let content_h_design = y + 4.0;
+        let content_h = content_h_design * s;
+        let dlg_h = (content_h + pad * 2.0).min(screen.height() - 36.0);
+
+        // 半透明遮罩：压暗底下的列表并吞掉点击，点空白处关闭弹窗。
+        let mut scrim_clicked = false;
+        egui::Area::new(egui::Id::new("winning_detail_scrim"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let (rect, response) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(140));
+                scrim_clicked = response.clicked();
+            });
+
+        egui::Window::new("winning_detail")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            // fixed_size 约束的是 Frame 内的内容区，外边距由 inner_margin 另加，
+            // 所以这里传去掉左右内边距后的宽度，弹窗外宽才正好是 dlg_w。
+            .fixed_size(Vec2::new(inner_w, (dlg_h - pad * 2.0).max(40.0)))
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .order(egui::Order::Debug)
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::WHITE)
+                    .corner_radius(6.0)
+                    .inner_margin(Margin::same(pad as i8))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 4],
+                        blur: 18,
+                        spread: 0,
+                        color: Color32::from_black_alpha(70),
+                    }),
+            )
+            .show(ctx, |ui| {
+                let inner_h = (dlg_h - pad * 2.0).max(40.0);
+                egui::ScrollArea::vertical()
+                    .max_height(inner_h)
+                    .auto_shrink([false, false])
+                    .scroll_bar_visibility(
+                        egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                    )
+                    .show(ui, |ui| {
+                        let (canvas, _) =
+                            ui.allocate_exact_size(Vec2::new(inner_w, content_h), Sense::hover());
+                        let painter = ui.painter().clone();
+                        let x0 = canvas.left();
+                        let y0 = canvas.top();
+                        let at = |x: f32, y: f32| Pos2::new(x0 + x * s, y0 + y * s);
+
+                        // ---- 中奖号码 ------------------------------------
+                        paint_detail_line(
+                            ui,
+                            &painter,
+                            at(0.0, title_cy),
+                            s,
+                            t("中奖号码:"),
+                            "",
+                            false,
+                        );
+                        let mut t1_rows: Vec<(f32, Vec<DetailCell>)> = Vec::new();
+                        t1_rows.push((
+                            39.0,
+                            [t("一标"), t("二标"), t("三标")]
+                                .iter()
+                                .map(|label| DetailCell::new(*label, Color32::BLACK))
+                                .collect(),
+                        ));
+                        let short: Vec<DetailCell> = detail
+                            .four_rows
+                            .iter()
+                            .map(|row| {
+                                let shown = if row.drawn.trim().is_empty() {
+                                    "null".to_owned()
+                                } else {
+                                    suffix(&row.drawn, 2)
+                                };
+                                DetailCell::new(shown, WD_RED)
+                            })
+                            .collect();
+                        t1_rows.push((39.0, short));
+                        let full: Vec<DetailCell> = detail
+                            .four_rows
+                            .iter()
+                            .map(|row| {
+                                let shown = if row.drawn.trim().is_empty() {
+                                    "null".to_owned()
+                                } else {
+                                    row.drawn.clone()
+                                };
+                                DetailCell::new(shown, WD_RED)
+                            })
+                            .collect();
+                        t1_rows.push((39.0, full));
+                        paint_detail_table(
+                            ui,
+                            &painter,
+                            at(0.0, t1_top),
+                            s,
+                            &[100.0, 100.0, 100.0],
+                            &t1_rows,
+                        );
+
+                        // ---- 日期 / 订单号 / 落单号码 --------------------
+                        paint_detail_line(
+                            ui,
+                            &painter,
+                            at(0.0, date_cy),
+                            s,
+                            &format!("{} ", t("日期:")),
+                            order.date.get(..10).unwrap_or(&order.date),
+                            false,
+                        );
+                        paint_detail_line(
+                            ui,
+                            &painter,
+                            at(0.0, no_cy),
+                            s,
+                            t("订单号: :"),
+                            &order_no(&order),
+                            false,
+                        );
+                        paint_detail_line(
+                            ui,
+                            &painter,
+                            at(0.0, tickets_cy),
+                            s,
+                            t("落单号码:"),
+                            "",
+                            false,
+                        );
+                        painter.hline(
+                            x0..=(x0 + inner_w),
+                            y0 + divider_y * s,
+                            Stroke::new(1.0_f32, WD_DIVIDER),
+                        );
+                        for (index, ticket) in order.tickets.iter().enumerate() {
+                            let row = index / 2;
+                            let col = index % 2;
+                            let pill_x = 10.0 + col as f32 * 119.0;
+                            let pill_y = pills_top + row as f32 * 36.0;
+                            let pill = Rect::from_min_size(
+                                at(pill_x, pill_y),
+                                Vec2::new(100.0 * s, 28.0 * s),
+                            );
+                            if ticket_wins.get(index).copied().unwrap_or(false) {
+                                painter.rect_filled(pill, 2.0 * s, WD_PINK);
+                            }
+                            let text = format!("*{}*|{}", ticket.number, ticket.quantity);
+                            let font = FontId::proportional(15.0 * s);
+                            let galley =
+                                ui.fonts(|f| f.layout_no_wrap(text, font, WD_PURPLE));
+                            let pos = Pos2::new(
+                                pill.center().x - galley.size().x * 0.5,
+                                pill.center().y - galley.size().y * 0.5,
+                            );
+                            painter.galley(pos, galley.clone(), WD_PURPLE);
+                            painter.galley(pos + Vec2::new(0.6 * s, 0.0), galley, WD_PURPLE);
+                        }
+                        paint_detail_line(
+                            ui,
+                            &painter,
+                            at(0.0, total_cy),
+                            s,
+                            &format!("{}  ", t("合计:")),
+                            &detail_number(order.total),
+                            false,
+                        );
+                        paint_detail_line(
+                            ui,
+                            &painter,
+                            at(0.0, label_cy),
+                            s,
+                            t("落款金额:"),
+                            "",
+                            false,
+                        );
+
+                        // ---- 中奖情况（4 位数逐级） ----------------------
+                        let mut t2_rows: Vec<(f32, Vec<DetailCell>)> = Vec::new();
+                        t2_rows.push((
+                            40.0,
+                            vec![DetailCell::new(t("中奖情况"), Color32::BLACK)
+                                .span(5)
+                                .bg(WD_PEACH)],
+                        ));
+                        t2_rows.push((
+                            40.0,
+                            [t("号码"), t("中4位"), t("中3位"), t("中2位"), t("中1位")]
+                                .iter()
+                                .map(|label| DetailCell::new(*label, Color32::BLACK))
+                                .collect(),
+                        ));
+                        for row in &detail.four_rows {
+                            let shown = if row.drawn.trim().is_empty() {
+                                "null".to_owned()
+                            } else {
+                                row.drawn.clone()
+                            };
+                            let mut cells = vec![DetailCell::new(shown, WD_RED)];
+                            // levels 下标 0..3 对应中1位..中4位，表格从左到右是中4位..中1位。
+                            for level in row.levels.iter().rev() {
+                                match level {
+                                    Some((qty, amount)) => cells.push(DetailCell::new(
+                                        format!("{qty}|{}", num(*amount)),
+                                        Color32::BLACK,
+                                    )),
+                                    None => cells.push(DetailCell::new("", Color32::BLACK)),
+                                }
+                            }
+                            t2_rows.push((40.0, cells));
+                        }
+                        t2_rows.push((
+                            40.0,
+                            vec![
+                                DetailCell::new(t("中奖金额合计"), Color32::BLACK)
+                                    .span(4)
+                                    .bg(WD_GREEN),
+                                DetailCell::new(num(detail.four_total), Color32::BLACK)
+                                    .bg(WD_GREEN),
+                            ],
+                        ));
+                        paint_detail_table(
+                            ui,
+                            &painter,
+                            at(0.0, t2_top),
+                            s,
+                            &[60.0, 60.0, 60.0, 60.0, 60.0],
+                            &t2_rows,
+                        );
+
+                        // ---- 2位数中奖情况 ------------------------------
+                        let mut t3_rows: Vec<(f32, Vec<DetailCell>)> = Vec::new();
+                        t3_rows.push((
+                            40.0,
+                            vec![
+                                DetailCell::new(t("2位数中奖情况"), Color32::BLACK),
+                                DetailCell::new(t("中奖节数"), Color32::BLACK),
+                                DetailCell::new(t("得奖金额"), Color32::BLACK),
+                            ],
+                        ));
+                        for (place, row) in detail.two_rows.iter().enumerate() {
+                            let label = [t("一标"), t("二标"), t("三标")][place];
+                            t3_rows.push((
+                                40.0,
+                                vec![
+                                    DetailCell::new(label, Color32::BLACK),
+                                    DetailCell::new(row.quantity.to_string(), Color32::BLACK),
+                                    DetailCell::new(num(row.amount), Color32::BLACK),
+                                ],
+                            ));
+                        }
+                        t3_rows.push((
+                            40.0,
+                            vec![
+                                DetailCell::new(t("合计"), Color32::BLACK).span(2).bg(WD_GREEN),
+                                DetailCell::new(num(detail.two_total), Color32::BLACK)
+                                    .bg(WD_GREEN),
+                            ],
+                        ));
+                        paint_detail_table(
+                            ui,
+                            &painter,
+                            at(0.0, t3_top),
+                            s,
+                            &[128.0, 85.0, 87.0],
+                            &t3_rows,
+                        );
+
+                        // ---- 得奖金额 / 是否兑奖 / 兑奖时间 --------------
+                        paint_detail_line(
+                            ui,
+                            &painter,
+                            at(0.0, prize_cy),
+                            s,
+                            &format!("{} ", t("得奖金额:")),
+                            &format!("${}", num(winning_amount)),
+                            true,
+                        );
+                        let redeemed_text = if order.redeemed {
+                            t("已兑奖")
+                        } else {
+                            t("未兑奖")
+                        };
+                        paint_detail_line(
+                            ui,
+                            &painter,
+                            at(0.0, redeemed_cy),
+                            s,
+                            &format!("{} ", t("是否兑奖:")),
+                            redeemed_text,
+                            true,
+                        );
+                        paint_detail_line(
+                            ui,
+                            &painter,
+                            at(0.0, time_cy),
+                            s,
+                            &format!("{} ", t("兑奖时间:")),
+                            &order.redeemed_at,
+                            true,
+                        );
+                    });
+            });
+
+        if scrim_clicked || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.winning_detail = None;
         }
     }
 
@@ -8736,7 +9205,8 @@ impl App {
         }
         if let Some(index) = redeem_index {
             if let Some(order) = self.orders.get_mut(index) {
-                order.redeemed = true;
+                let timestamp = now_local_timestamp();
+                mark_order_redeemed(order, timestamp);
                 self.toast = Some(crate::tf!("订单 {} 已完成兑奖", order.id));
             }
         }
@@ -10794,8 +11264,8 @@ impl App {
         );
         for order in &self.orders {
             let _ = connection.execute(
-                "INSERT INTO orders(id, date, seller, customer, total, commission, redeemed, voided, qr_token, ticket_no, voided_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                "INSERT INTO orders(id, date, seller, customer, total, commission, redeemed, voided, qr_token, ticket_no, voided_at, redeemed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     order.id,
                     order.date,
@@ -10808,6 +11278,7 @@ impl App {
                     order.qr_token,
                     order.ticket_no,
                     order.voided_at,
+                    order.redeemed_at,
                 ],
             );
             for ticket in &order.tickets {
@@ -11215,6 +11686,7 @@ fn record_sync_changes(
                 "qr_token": order.qr_token,
                 "ticket_no": order.ticket_no,
                 "voided_at": order.voided_at,
+                "redeemed_at": order.redeemed_at,
                 "updated_at": now,
             }),
         );
@@ -11278,6 +11750,7 @@ fn record_sync_changes(
                 "qr_token": old.qr_token,
                 "ticket_no": old.ticket_no,
                 "voided_at": old.voided_at,
+                "redeemed_at": old.redeemed_at,
                 "updated_at": now,
                 "deleted": 1,
             }),
@@ -11587,7 +12060,8 @@ fn rules_json(rules: &Rules) -> String {
 /// 4: 落单二维码令牌（orders.qr_token），可扫码反查订单中奖情况
 /// 5: 随机订单编号（orders.ticket_no），落单时生成、展示并云同步
 /// 6: 删除时间（orders.voided_at），落单记录显示「次单已删除 MM/DD HH:MM」
-const SCHEMA_VERSION: i64 = 6;
+/// 7: 兑奖时间（orders.redeemed_at），中奖单子详情显示「兑奖时间」
+const SCHEMA_VERSION: i64 = 7;
 
 fn init_schema(connection: &Connection) {
     // WAL keeps the (now rare) rewrite off the render thread's critical path:
@@ -11609,7 +12083,8 @@ fn init_schema(connection: &Connection) {
             voided INTEGER NOT NULL DEFAULT 0,
             qr_token TEXT NOT NULL DEFAULT '',
             ticket_no TEXT NOT NULL DEFAULT '',
-            voided_at TEXT NOT NULL DEFAULT ''
+            voided_at TEXT NOT NULL DEFAULT '',
+            redeemed_at TEXT NOT NULL DEFAULT ''
         );
         CREATE TABLE IF NOT EXISTS tickets(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -11751,6 +12226,10 @@ fn migrate(connection: &Connection) {
     if from < 6 {
         // 删除时间：老作废单留空，界面只显示「已删除」不带时间。
         ensure_column(connection, "orders", "voided_at", "TEXT NOT NULL DEFAULT ''");
+    }
+    if from < 7 {
+        // 兑奖时间：老已兑奖单留空，详情弹窗只显示「已兑奖」不带时间。
+        ensure_column(connection, "orders", "redeemed_at", "TEXT NOT NULL DEFAULT ''");
     }
     let _ = connection.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"));
     let _ = connection.execute_batch("COMMIT");
@@ -12275,7 +12754,7 @@ fn load_rules(connection: &Connection, rules: &mut Rules) {
 }
 
 fn load_orders(connection: &Connection, orders: &mut Vec<Order>) {
-    // 老库可能缺后加的列（voided / qr_token / ticket_no / voided_at）：
+    // 老库可能缺后加的列（voided / qr_token / ticket_no / voided_at / redeemed_at）：
     // 缺哪列就用对应的默认值顶替，不必为每种组合写一条 SQL。
     let col = |name: &str, fallback: &str| -> String {
         if table_has_column(connection, "orders", name) {
@@ -12285,12 +12764,13 @@ fn load_orders(connection: &Connection, orders: &mut Vec<Order>) {
         }
     };
     let select = format!(
-        "SELECT id, date, seller, customer, total, commission, redeemed, {}, {}, {}, {}
+        "SELECT id, date, seller, customer, total, commission, redeemed, {}, {}, {}, {}, {}
          FROM orders ORDER BY rowid DESC",
         col("voided", "0"),
         col("qr_token", "''"),
         col("ticket_no", "''"),
         col("voided_at", "''"),
+        col("redeemed_at", "''"),
     );
     let mut statement = connection.prepare(&select).ok();
     let Some(statement) = statement.as_mut() else {
@@ -12310,6 +12790,7 @@ fn load_orders(connection: &Connection, orders: &mut Vec<Order>) {
                 row.get::<_, String>(8).unwrap_or_default(),
                 row.get::<_, String>(9).unwrap_or_default(),
                 row.get::<_, String>(10).unwrap_or_default(),
+                row.get::<_, String>(11).unwrap_or_default(),
             ))
         })
         .ok();
@@ -12328,6 +12809,7 @@ fn load_orders(connection: &Connection, orders: &mut Vec<Order>) {
             qr_token,
             ticket_no,
             voided_at,
+            redeemed_at,
         ) = row;
         let tickets = load_tickets(connection, &id);
         loaded.push(Order {
@@ -12343,6 +12825,7 @@ fn load_orders(connection: &Connection, orders: &mut Vec<Order>) {
             ticket_no,
             voided,
             voided_at,
+            redeemed_at,
         });
     }
     if !loaded.is_empty() {
@@ -12979,6 +13462,7 @@ impl eframe::App for App {
             self.print_preview_window(ctx);
             self.edit_order_window(ctx);
             self.user_edit_window(ctx);
+            self.winning_detail_window(ctx);
             // 往期开奖详情只读抽屉（需要 Page::Winners 下点击「查看」打开）。
             if let Some(id) = self.winners_detail.clone() {
                 if let Some(draw) = self.draws.iter().find(|d| d.id == id).cloned() {
@@ -13062,6 +13546,11 @@ fn demo_winning_rows() -> Vec<Order> {
             ticket_no: ticket_no.to_owned(),
             voided: false,
             voided_at: String::new(),
+            redeemed_at: if redeemed {
+                "2026-12-17 04:52:40.824".to_owned()
+            } else {
+                String::new()
+            },
         }
     };
     vec![
@@ -13079,6 +13568,59 @@ fn demo_winning_rows() -> Vec<Order> {
         mk(10, "a797448582785", "2026-12-16 17:42:03", 15.0, vec![two("24", 1)], true),
         mk(11, "M797447420099", "2026-12-16 16:55:01", 7.0, vec![two("24", 1)], true),
         mk(12, "m797443623397", "2026-12-16 15:50:44", 13.0, vec![two("24", 1)], true),
+    ]
+}
+
+/// 中奖单子详情参考图演示数据：开奖号码 7124/3577/4935（一标 24、二标 77、
+/// 三标 35），未兑奖 L797449780187（*24*|2 + *22*|1，得奖 $28）与已兑奖
+/// X797441975844（*15*|10 + *35*|6，得奖 $12，兑奖时间 2026-12-17 04:52:40.824）。
+#[cfg(not(target_os = "android"))]
+fn demo_winning_ref_rows() -> Vec<Order> {
+    let two = |number: &str, quantity: u32| Ticket {
+        kind: TicketKind::TwoDigit,
+        number: number.to_owned(),
+        quantity,
+    };
+    let mk = |id: &str,
+              ticket_no: &str,
+              date: &str,
+              total: f64,
+              tickets: Vec<Ticket>,
+              redeemed_at: &str|
+     -> Order {
+        Order {
+            id: id.to_owned(),
+            date: date.to_owned(),
+            seller: "主号 管理员三标".to_owned(),
+            customer: "散客".to_owned(),
+            tickets,
+            total,
+            commission: total * 0.05,
+            redeemed: !redeemed_at.is_empty(),
+            qr_token: String::new(),
+            ticket_no: ticket_no.to_owned(),
+            voided: false,
+            voided_at: String::new(),
+            redeemed_at: redeemed_at.to_owned(),
+        }
+    };
+    vec![
+        mk(
+            "demo-ref-unredeemed",
+            "L797449780187",
+            "2026-12-16 18:05:11",
+            0.75,
+            vec![two("24", 2), two("22", 1)],
+            "",
+        ),
+        mk(
+            "demo-ref-redeemed",
+            "X797441975844",
+            "2026-12-16 17:42:03",
+            4.0,
+            vec![two("15", 10), two("35", 6)],
+            "2026-12-17 04:52:40.824",
+        ),
     ]
 }
 
@@ -13103,6 +13645,7 @@ fn demo_order_rows() -> Vec<Order> {
             ticket_no: ticket_no.to_owned(),
             voided: !voided_at.is_empty(),
             voided_at: voided_at.to_owned(),
+            redeemed_at: String::new(),
         }
     };
     let two = |number: &str, quantity: u32| Ticket {
@@ -13268,6 +13811,7 @@ fn seed_orders(rules: &Rules) -> Vec<Order> {
             ticket_no: String::new(),
             voided: false,
             voided_at: String::new(),
+            redeemed_at: String::new(),
         });
     }
     orders
@@ -15438,6 +15982,17 @@ fn num(value: f64) -> String {
     }
 }
 
+/// 中奖单子详情里「合计」的金额：保留至少一位小数（0.75 → `0.75`，4.0 → `4.0`）。
+fn detail_number(value: f64) -> String {
+    let text = format!("{value:.2}");
+    let trimmed = text.trim_end_matches('0');
+    if let Some(stem) = trimmed.strip_suffix('.') {
+        format!("{stem}.0")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 thread_local! {
     // `Context::load_texture` allocates a fresh texture id on every call, so
     // decoding inside update() would leak one 128x128 texture per frame.
@@ -15667,6 +16222,216 @@ fn winning_sort_key(order: &Order) -> String {
         .chars()
         .skip_while(|c| !c.is_ascii_digit())
         .collect()
+}
+
+/// 中奖单子详情弹窗「中奖情况」表的一行：一个开奖号码（一标/二标/三标）。
+struct WinningDetailFourRow {
+    drawn: String,
+    /// 中4位 / 中3位 / 中2位 / 中1位 的（中奖节数, 得奖金额）；`None` 表示该标
+    /// 不设这一级别（二标/三标没有中1位），界面留空。
+    levels: [Option<(u32, f64)>; 4],
+}
+
+/// 中奖单子详情弹窗「2位数中奖情况」表的一行。
+struct WinningDetailTwoRow {
+    quantity: u32,
+    amount: f64,
+}
+
+/// 一笔订单的中奖明细（按开奖号码逐级统计，与汇总页同一套口径）。
+struct OrderWinningDetail {
+    four_rows: Vec<WinningDetailFourRow>,
+    two_rows: Vec<WinningDetailTwoRow>,
+    four_total: f64,
+    two_total: f64,
+}
+
+fn order_winning_detail(rules: &Rules, order: &Order) -> OrderWinningDetail {
+    let mut four_rows = Vec::with_capacity(3);
+    let mut four_total = 0.0_f64;
+    for place in 0..3 {
+        let drawn = match place {
+            0 => rules.drawn_first.clone(),
+            1 => rules.drawn_second.clone(),
+            _ => rules.drawn_third.clone(),
+        };
+        let mut levels: [Option<(u32, f64)>; 4] = [None, None, None, None];
+        for level in 1..=4 {
+            // 中1位只对一标有效；二标/三标该列在参考图里是空白。
+            if level == 1 && place != 0 {
+                continue;
+            }
+            let mut quantity = 0_u32;
+            let mut amount = 0.0_f64;
+            for ticket in &order.tickets {
+                if ticket.kind != TicketKind::FourDigit {
+                    continue;
+                }
+                let number = ticket.number.trim();
+                if billete_level(number, &drawn, place) == Some(level) {
+                    quantity += ticket.quantity;
+                    amount += ticket.quantity as f64
+                        * billete_place_prize_for(rules, number, &drawn, place);
+                }
+            }
+            four_total += amount;
+            levels[level - 1] = Some((quantity, amount));
+        }
+        four_rows.push(WinningDetailFourRow { drawn, levels });
+    }
+    let mut two_rows = Vec::with_capacity(3);
+    let mut two_total = 0.0_f64;
+    for place in 0..3 {
+        let drawn = match place {
+            0 => &rules.drawn_first,
+            1 => &rules.drawn_second,
+            _ => &rules.drawn_third,
+        };
+        let number = suffix(drawn, 2);
+        let mut quantity = 0_u32;
+        let mut amount = 0.0_f64;
+        for ticket in &order.tickets {
+            if ticket.kind != TicketKind::TwoDigit {
+                continue;
+            }
+            if ticket.number.trim() != number {
+                continue;
+            }
+            let prize = chance_place_prize(rules, ticket.number.trim(), ticket.quantity, place);
+            if prize > 0.0 {
+                quantity += ticket.quantity;
+                amount += prize;
+            }
+        }
+        two_total += amount;
+        two_rows.push(WinningDetailTwoRow { quantity, amount });
+    }
+    OrderWinningDetail {
+        four_rows,
+        two_rows,
+        four_total,
+        two_total,
+    }
+}
+
+/// 详情弹窗表格里的一个单元格。
+struct DetailCell {
+    /// 横跨的列数（合并单元格用）。
+    span: usize,
+    text: String,
+    color: Color32,
+    bg: Option<Color32>,
+    bold: bool,
+}
+
+impl DetailCell {
+    fn new(text: impl Into<String>, color: Color32) -> Self {
+        Self {
+            span: 1,
+            text: text.into(),
+            color,
+            bg: None,
+            bold: false,
+        }
+    }
+    fn span(mut self, span: usize) -> Self {
+        self.span = span;
+        self
+    }
+    fn bg(mut self, bg: Color32) -> Self {
+        self.bg = Some(bg);
+        self
+    }
+    fn bold(mut self) -> Self {
+        self.bold = true;
+        self
+    }
+}
+
+/// 在画布上画一张带细灰边框的表格：`origin` 为左上角，`col_widths` 与
+/// `rows`（行高、单元格）都是 300 宽设计稿坐标，按 `s` 缩放。返回表格高度
+/// （设计稿单位）。
+fn paint_detail_table(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    origin: Pos2,
+    s: f32,
+    col_widths: &[f32],
+    rows: &[(f32, Vec<DetailCell>)],
+) -> f32 {
+    let mut y = origin.y;
+    let mut total = 0.0_f32;
+    let font = FontId::proportional(15.0 * s);
+    for (row_h, cells) in rows {
+        let h = row_h * s;
+        let mut x = origin.x;
+        let mut col = 0_usize;
+        for cell in cells {
+            let span = cell.span.max(1);
+            let end = (col + span).min(col_widths.len());
+            let w: f32 = col_widths[col.min(col_widths.len())..end].iter().sum::<f32>() * s;
+            let rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h));
+            if let Some(bg) = cell.bg {
+                painter.rect_filled(rect, 0.0, bg);
+            }
+            painter.rect_stroke(
+                rect,
+                0.0,
+                Stroke::new(1.0_f32, WD_BORDER),
+                egui::StrokeKind::Inside,
+            );
+            let galley = ui.fonts(|f| f.layout_no_wrap(cell.text.clone(), font.clone(), cell.color));
+            let pos = Pos2::new(
+                rect.center().x - galley.size().x * 0.5,
+                rect.center().y - galley.size().y * 0.5,
+            );
+            painter.galley(pos, galley.clone(), cell.color);
+            if cell.bold {
+                painter.galley(pos + Vec2::new(0.6 * s, 0.0), galley, cell.color);
+            }
+            x += w;
+            col += span;
+        }
+        y += h;
+        total += *row_h;
+    }
+    total
+}
+
+/// 画一行「标签: 值」：标签常规字重，值可选加粗（双描偏移模拟粗体）。
+/// 返回占用的宽度。
+fn paint_detail_line(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    left_center: Pos2,
+    s: f32,
+    label: &str,
+    value: &str,
+    value_bold: bool,
+) -> f32 {
+    let font = FontId::proportional(15.0 * s);
+    let mut cursor = left_center.x;
+    let label_galley =
+        ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font.clone(), Color32::BLACK));
+    let label_w = label_galley.size().x;
+    painter.galley(
+        Pos2::new(cursor, left_center.y - label_galley.size().y * 0.5),
+        label_galley,
+        Color32::BLACK,
+    );
+    cursor += label_w;
+    if !value.is_empty() {
+        let value_galley =
+            ui.fonts(|f| f.layout_no_wrap(value.to_owned(), font, Color32::BLACK));
+        let value_w = value_galley.size().x;
+        let pos = Pos2::new(cursor, left_center.y - value_galley.size().y * 0.5);
+        painter.galley(pos, value_galley.clone(), Color32::BLACK);
+        if value_bold {
+            painter.galley(pos + Vec2::new(0.6 * s, 0.0), value_galley, Color32::BLACK);
+        }
+        cursor += value_w;
+    }
+    cursor - left_center.x
 }
 
 fn order_visible(scope: &Option<String>, order: &Order) -> bool {
@@ -16147,6 +16912,34 @@ fn local_month_day_time(seconds: i64) -> String {
 fn mark_order_voided(order: &mut Order, now_seconds: i64) {
     order.voided = true;
     order.voided_at = local_month_day_time(now_seconds);
+}
+
+/// 兑奖时间：本地时间 `YYYY-MM-DD HH:MM:SS.mmm`（参考图格式，如
+/// `2026-12-17 04:52:40.824`），纯函数便于测试。
+fn local_full_timestamp_from(seconds: i64, millis: u32) -> String {
+    let days = seconds.div_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let within = seconds.rem_euclid(86_400);
+    let hour = within / 3_600;
+    let minute = (within % 3_600) / 60;
+    let second = within % 60;
+    format!(
+        "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{:03}",
+        millis % 1_000
+    )
+}
+
+fn now_local_timestamp() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    local_full_timestamp_from(now_local_seconds(), now.subsec_millis())
+}
+
+/// 标记一笔订单已兑奖并记下兑奖时刻（已兑奖状态与时间随订单一起云同步）。
+fn mark_order_redeemed(order: &mut Order, timestamp: String) {
+    order.redeemed = true;
+    order.redeemed_at = timestamp;
 }
 
 fn now_local_seconds() -> i64 {
@@ -17910,6 +18703,7 @@ mod persist_tests {
             ticket_no: String::new(),
             voided: false,
             voided_at: String::new(),
+            redeemed_at: String::new(),
         }
     }
 
@@ -18296,7 +19090,7 @@ mod persist_tests {
             "orders",
             &[
                 "id", "date", "seller", "customer", "total", "commission", "redeemed",
-                "voided", "qr_token", "ticket_no", "voided_at", "updated_at",
+                "voided", "qr_token", "ticket_no", "voided_at", "redeemed_at", "updated_at",
             ],
         );
         check("tickets", &["order_id", "kind", "number", "quantity", "updated_at"]);
@@ -18552,6 +19346,7 @@ mod receipt_tests {
             ticket_no: String::new(),
             voided: false,
             voided_at: String::new(),
+            redeemed_at: String::new(),
         }
     }
 
@@ -19519,6 +20314,7 @@ mod people_sales_tests {
             ticket_no: String::new(),
             voided: false,
             voided_at: String::new(),
+            redeemed_at: String::new(),
         }
     }
 
@@ -19637,6 +20433,7 @@ mod voided_order_tests {
             ticket_no: String::new(),
             voided,
             voided_at: String::new(),
+            redeemed_at: String::new(),
         }
     }
 
@@ -19689,6 +20486,23 @@ mod voided_order_tests {
         assert_eq!(loaded[0].voided_at, "12/18 15:35");
         assert_eq!(loaded[0].ticket_no, "Y797579333034");
         assert_eq!(loaded[0].qr_token, "tok");
+    }
+
+    #[test]
+    fn redeemed_at_round_trips_through_sqlite() {
+        let connection = mem_db();
+        connection
+            .execute(
+                "INSERT INTO orders(id, date, seller, customer, total, commission, redeemed, voided, qr_token, ticket_no, voided_at, redeemed_at)
+                 VALUES ('127-3','2026-12-16 17:42:03','主号 管理员三标','散客',4.0,0.2,1,0,'','X797441975844','','2026-12-17 04:52:40.824')",
+                [],
+            )
+            .unwrap();
+        let mut loaded = Vec::new();
+        load_orders(&connection, &mut loaded);
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded[0].redeemed);
+        assert_eq!(loaded[0].redeemed_at, "2026-12-17 04:52:40.824");
     }
 
     #[test]
@@ -19856,6 +20670,7 @@ mod winning_tickets_tests {
             ticket_no: ticket_no.to_owned(),
             voided: false,
             voided_at: String::new(),
+            redeemed_at: String::new(),
         }
     }
 
@@ -19948,6 +20763,111 @@ mod winning_tickets_tests {
         assert!(store_matches_order(&sellers, &order, &seller.store));
         assert!(!store_matches_order(&sellers, &order, "不存在的店"));
     }
+
+    #[test]
+    fn detail_rows_match_reference_orders() {
+        let mut rules = Rules::default();
+        rules.drawn_first = "7124".to_owned();
+        rules.drawn_second = "3577".to_owned();
+        rules.drawn_third = "4935".to_owned();
+        rules.chance_first = 14.0;
+        rules.chance_third = 2.0;
+        let two = |number: &str, quantity: u32| Ticket {
+            kind: TicketKind::TwoDigit,
+            number: number.to_owned(),
+            quantity,
+        };
+        let unredeemed = win_order(
+            "L797449780187",
+            "2026-12-16 18:05:11",
+            "主号",
+            vec![two("24", 2), two("22", 1)],
+            false,
+        );
+        let detail = order_winning_detail(&rules, &unredeemed);
+        assert_eq!(detail.two_rows[0].quantity, 2);
+        assert!((detail.two_rows[0].amount - 28.0).abs() < 1e-9);
+        assert_eq!(detail.two_rows[1].quantity, 0);
+        assert_eq!(detail.two_rows[2].quantity, 0);
+        assert!((detail.two_total - 28.0).abs() < 1e-9);
+        assert!((detail.four_total - 0.0).abs() < 1e-9);
+        assert!((order_winnings_for(&rules, &unredeemed) - 28.0).abs() < 1e-9);
+
+        let redeemed = win_order(
+            "X797441975844",
+            "2026-12-16 17:42:03",
+            "主号",
+            vec![two("15", 10), two("35", 6)],
+            true,
+        );
+        let detail = order_winning_detail(&rules, &redeemed);
+        assert_eq!(detail.two_rows[2].quantity, 6);
+        assert!((detail.two_rows[2].amount - 12.0).abs() < 1e-9);
+        assert!((detail.two_total - 12.0).abs() < 1e-9);
+        assert!((order_winnings_for(&rules, &redeemed) - 12.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn detail_four_digit_levels_follow_reference_columns() {
+        let rules = Rules::default(); // 1024 / 8308 / 2451
+        let order = win_order(
+            "a797448582785",
+            "2026-12-16 10:00",
+            "陈晨",
+            vec![
+                Ticket {
+                    kind: TicketKind::FourDigit,
+                    number: "1024".to_owned(),
+                    quantity: 1,
+                },
+                Ticket {
+                    kind: TicketKind::FourDigit,
+                    number: "1025".to_owned(),
+                    quantity: 2,
+                },
+            ],
+            false,
+        );
+        let detail = order_winning_detail(&rules, &order);
+        // levels 下标：0 中1位 / 1 中2位 / 2 中3位 / 3 中4位
+        assert_eq!(detail.four_rows[0].levels[3], Some((1, 2000.0)));
+        assert_eq!(detail.four_rows[0].levels[2], Some((2, 100.0)));
+        assert_eq!(detail.four_rows[0].levels[1], Some((0, 0.0)));
+        assert_eq!(detail.four_rows[0].levels[0], Some((0, 0.0)));
+        // 二标/三标没有中1位这一列（参考图里该格留空）。
+        assert_eq!(detail.four_rows[1].levels[0], None);
+        assert_eq!(detail.four_rows[2].levels[0], None);
+        assert!((detail.four_total - 2100.0).abs() < 1e-9);
+        assert!((order_winnings_for(&rules, &order) - 2100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn redeem_timestamp_uses_reference_format_and_marks_order() {
+        // UTC 2026-12-16 20:52:40 = 本地(UTC+8) 2026-12-17 04:52:40；
+        // 函数入参与 now_local_seconds() 一致，已是本地秒（+8h）。
+        assert_eq!(
+            local_full_timestamp_from(1_797_483_160, 824),
+            "2026-12-17 04:52:40.824"
+        );
+        let mut order = win_order(
+            "L797449780187",
+            "2026-12-16 18:05:11",
+            "主号",
+            vec![],
+            false,
+        );
+        mark_order_redeemed(&mut order, "2026-12-17 04:52:40.824".to_owned());
+        assert!(order.redeemed);
+        assert_eq!(order.redeemed_at, "2026-12-17 04:52:40.824");
+    }
+
+    #[test]
+    fn detail_number_keeps_one_decimal_like_reference() {
+        assert_eq!(detail_number(0.75), "0.75");
+        assert_eq!(detail_number(4.0), "4.0");
+        assert_eq!(detail_number(37.5), "37.5");
+        assert_eq!(detail_number(0.0), "0.0");
+    }
 }
 
 #[cfg(test)]
@@ -19972,6 +20892,7 @@ mod restore_order_tests {
             } else {
                 String::new()
             },
+            redeemed_at: String::new(),
         }
     }
 

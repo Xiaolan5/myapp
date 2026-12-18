@@ -720,14 +720,14 @@ fn upsert_row(connection: &Connection, table: &str, row: &Value) -> rusqlite::Re
     };
     match table {
         "orders" => connection.execute(
-            "INSERT INTO orders(id, date, seller, customer, total, commission, redeemed, voided, qr_token, ticket_no, voided_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            "INSERT INTO orders(id, date, seller, customer, total, commission, redeemed, voided, qr_token, ticket_no, voided_at, redeemed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(id) DO UPDATE SET
                 date = excluded.date, seller = excluded.seller, customer = excluded.customer,
                 total = excluded.total, commission = excluded.commission,
                 redeemed = excluded.redeemed, voided = excluded.voided,
                 qr_token = excluded.qr_token, ticket_no = excluded.ticket_no,
-                voided_at = excluded.voided_at",
+                voided_at = excluded.voided_at, redeemed_at = excluded.redeemed_at",
             params![
                 s("id"),
                 s("date"),
@@ -739,7 +739,8 @@ fn upsert_row(connection: &Connection, table: &str, row: &Value) -> rusqlite::Re
                 i("voided"),
                 s("qr_token"),
                 s("ticket_no"),
-                s("voided_at")
+                s("voided_at"),
+                s("redeemed_at")
             ],
         ),
         "tickets" => {
@@ -1825,7 +1826,7 @@ mod tests {
                     customer TEXT NOT NULL, total REAL NOT NULL, commission REAL NOT NULL,
                     redeemed INTEGER NOT NULL, voided INTEGER NOT NULL DEFAULT 0,
                     qr_token TEXT NOT NULL DEFAULT '', ticket_no TEXT NOT NULL DEFAULT '',
-                    voided_at TEXT NOT NULL DEFAULT '');
+                    voided_at TEXT NOT NULL DEFAULT '', redeemed_at TEXT NOT NULL DEFAULT '');
                  CREATE TABLE tickets(id INTEGER PRIMARY KEY AUTOINCREMENT, order_id TEXT NOT NULL,
                     kind TEXT NOT NULL, number TEXT NOT NULL, quantity INTEGER NOT NULL);
                  CREATE TABLE sellers(name TEXT PRIMARY KEY, store TEXT NOT NULL,
@@ -1898,6 +1899,28 @@ mod tests {
         assert_eq!(voided_at, "12/18 15:35", "删除时间要随云同步落到本地");
         assert_eq!(ticket_no, "Y797579333034");
         assert_eq!(qr_token, "tok");
+    }
+
+    #[test]
+    fn pull_applies_redeemed_timestamp() {
+        let connection = sync_db();
+        let row = json!({
+            "id": "127-10", "date": "2026-12-16 18:05:11", "seller": "tommy", "customer": "散客",
+            "total": 0.75, "commission": 0.0375, "redeemed": 1, "voided": 0,
+            "qr_token": "", "ticket_no": "L797449780187",
+            "voided_at": "", "redeemed_at": "2026-12-17 04:52:40.824",
+            "updated_at": 1_000,
+        });
+        apply_changes(&connection, &changes(json!([row]))).expect("apply");
+        let (redeemed, redeemed_at): (i64, String) = connection
+            .query_row(
+                "SELECT redeemed, redeemed_at FROM orders WHERE id='127-10'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("row");
+        assert_eq!(redeemed, 1);
+        assert_eq!(redeemed_at, "2026-12-17 04:52:40.824", "兑奖时间要随云同步落到本地");
     }
 
     #[test]
