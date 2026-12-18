@@ -9413,24 +9413,23 @@ impl App {
             .corner_radius(8.0)
             .inner_margin(Margin::same(16))
             .show(ui, |ui| {
-                section_heading(ui, t("锁单设置"), if locked_now { t("已锁单") } else { t("可落单") });
-                ui.add_space(12.0);
-                // 当前期数居中展示：锁单即开始新的一期，期号在这里最显眼。
-                ui.vertical_centered(|ui| {
+                // 标题行右上角显示当前期数（小号字），不再单占一块。
+                ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(t("当前期数"))
-                            .size(10.5)
-                            .color(MUTED),
-                    );
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new(&period_label)
-                            .size(26.0)
+                        RichText::new(t("锁单设置"))
+                            .size(14.0)
                             .strong()
-                            .color(BLUE),
+                            .color(INK),
                     );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(&period_label)
+                                .size(11.5)
+                                .strong()
+                                .color(BLUE),
+                        );
+                    });
                 });
-                ui.add_space(12.0);
                 ui.add_space(10.0);
                 let status = if let Some(reason) = order_lock_reason(&self.rules, now) {
                     crate::tf!("● {reason}，不能落单", reason)
@@ -16047,12 +16046,12 @@ fn current_period_label(rules: &Rules) -> String {
     crate::tf!("第{}期", period_number(&rules.event_name))
 }
 
-/// 锁单确认后是否开始新的一期：已锁单后再保存新的锁单时间（为下一期开窗），
-/// 或未锁单时立即锁单（锁单即开新一期），都会归档上一期并把期号 +1；
-/// 未锁单时改锁单时间、已锁单时重复立即锁单、解除锁单都不换期。
+/// 锁单确认后是否开始新的一期：保存新的锁单时间、或未锁单时立即锁单，
+/// 都会归档上一期并把期号 +1（「更新开奖号码」右上角期数同步跟随）；
+/// 已锁单时重复立即锁单、解除锁单不换期。
 fn lock_starts_new_period(action: &LockAction, locked_now: bool) -> bool {
     match action {
-        LockAction::Save(_) => locked_now,
+        LockAction::Save(_) => true,
         LockAction::LockNow => !locked_now,
         LockAction::Unlock => false,
     }
@@ -21664,11 +21663,10 @@ mod period_tests {
     }
 
     #[test]
-    fn lock_starts_new_period_only_when_it_really_locks() {
+    fn lock_starts_new_period_when_saving_lock_time_or_first_lock() {
         let schedule = LockAction::Save("2026-12-19 15:00:00".to_owned());
-        // 未锁单：保存锁单时间只是给当期开窗/改时间，不换期。
-        assert!(!lock_starts_new_period(&schedule, false));
-        // 已锁单：保存新的锁单时间 = 为下一期开窗，换期。
+        // 保存新的锁单时间无论当前是否已锁单，都开始新的一期。
+        assert!(lock_starts_new_period(&schedule, false));
         assert!(lock_starts_new_period(&schedule, true));
         // 未锁单时立即锁单 = 锁单即开新一期。
         assert!(lock_starts_new_period(&LockAction::LockNow, false));
