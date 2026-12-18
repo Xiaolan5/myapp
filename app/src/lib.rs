@@ -1433,6 +1433,17 @@ struct App {
     language: Language,
     /// 语言切换弹窗是否打开（导航栏「语言」入口触发）。
     language_dialog: bool,
+    /// 修改密码弹窗是否打开（导航栏「修改密码」入口触发）。
+    password_dialog: bool,
+    /// 改密表单：旧密码 / 新密码 / 确认新密码。
+    pwd_old: String,
+    pwd_new: String,
+    pwd_confirm: String,
+    pwd_error: Option<String>,
+    /// 正在等服务器返回改密结果；期间禁用提交，避免重复请求。
+    pwd_pending: bool,
+    /// 改密后台线程结果接收端（ureq 阻塞，不能在 UI 线程调用）。
+    pwd_rx: Option<Receiver<sync::ChangePasswordOutcome>>,
 }
 
 /// Touch inertia bookkeeping for the scrollable content.
@@ -1889,6 +1900,8 @@ impl App {
             summary_seller: "全部销售员".to_owned(),
             summary_sort_by_number: true,
             drawer_open: std::env::args().any(|arg| arg == "--drawer"),
+            // 截图 harness：直接打开改密弹窗验证布局（不影响正常用户）。
+            password_dialog: std::env::args().any(|arg| arg == "--password-dialog"),
             // --login 只预填表单；校验仍走服务器，和真人点登录完全同一条路。
             auth_username: harness_login.as_ref().map(|(u, _)| u.clone()).unwrap_or_default(),
             auth_password: harness_login.as_ref().map(|(_, p)| p.clone()).unwrap_or_default(),
@@ -1927,6 +1940,12 @@ impl App {
             sync_revision,
             language,
             language_dialog: false,
+            pwd_old: String::new(),
+            pwd_new: String::new(),
+            pwd_confirm: String::new(),
+            pwd_error: None,
+            pwd_pending: false,
+            pwd_rx: None,
         };
         // 把启动读到的语言写入线程局部，首帧绘制前所有 t() 调用就已是正确语言。
         i18n::set_current(language);
@@ -2441,6 +2460,100 @@ impl App {
         self.auth_password.clear();
     }
 
+    /// 提交改密：服务器 D1 裁决旧密码，ureq 阻塞放到后台线程。
+    fn submit_password_change(&mut self) {
+        if self.pwd_pending {
+            return;
+        }
+        let old_password = self.pwd_old.clone();
+        let new_password = self.pwd_new.clone();
+        let confirm = self.pwd_confirm.clone();
+        let username = self.current_user.clone().unwrap_or_default();
+        if username.is_empty() || old_password.is_empty() {
+            return;
+        }
+        if new_password.len() < 4 || new_password.len() > 64 {
+            self.pwd_error = Some(t("新密码长度需在 4 到 64 位之间").to_owned());
+            return;
+        }
+        if new_password != confirm {
+            self.pwd_error = Some(t("两次输入的新密码不一致").to_owned());
+            return;
+        }
+        if new_password == old_password {
+            self.pwd_error = Some(t("新密码不能与旧密码相同").to_owned());
+            return;
+        }
+        self.pwd_pending = true;
+        self.pwd_error = None;
+        self.pwd_rx = Some(sync::change_password_async(
+            &self.sync_url,
+            &self.sync_token,
+            &username,
+            &old_password,
+            &new_password,
+        ));
+    }
+
+    /// 取回改密结果。成功后更新本地 accounts 密码与基线（否则下次账号
+    /// 体系 diff 会把旧密码推回云端覆盖），并清空表单、关闭弹窗。
+    fn poll_password_change(&mut self) {
+        let Some(rx) = self.pwd_rx.as_ref() else {
+            return;
+        };
+        let outcome = match rx.try_recv() {
+            Ok(outcome) => outcome,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.pwd_rx = None;
+                self.pwd_pending = false;
+                self.pwd_error = Some(t("改密线程异常退出，请重试").to_owned());
+                return;
+            }
+        };
+        self.pwd_rx = None;
+        self.pwd_pending = false;
+        match outcome {
+            sync::ChangePasswordOutcome::Ok { server_time } => {
+                let new_password = self.pwd_new.clone();
+                let username = self.current_user.clone().unwrap_or_default();
+                // 校准时间。
+                if server_time > 0 {
+                    if let Some(db) = self.db.as_ref() {
+                        sync::note_server_time(db, server_time);
+                    }
+                }
+                // 同步内存 + 磁盘 + 基线，避免旧密码被 diff 推回。
+                if let Some(account) = self.accounts.iter_mut().find(|a| a.username == username) {
+                    account.password = new_password.clone();
+                }
+                if let Some(baseline) = self.account_baseline.as_mut() {
+                    if let Some(account) = baseline.accounts.iter_mut().find(|a| a.username == username) {
+                        account.password = new_password.clone();
+                    }
+                }
+                if let Some(db) = self.db.as_ref() {
+                    let _ = db.execute(
+                        "UPDATE accounts SET password = ?1 WHERE username = ?2",
+                        rusqlite::params![new_password, username],
+                    );
+                }
+                self.pwd_old.clear();
+                self.pwd_new.clear();
+                self.pwd_confirm.clear();
+                self.pwd_error = None;
+                self.password_dialog = false;
+                self.toast = Some(t("密码已修改，请用新密码登录").to_owned());
+            }
+            sync::ChangePasswordOutcome::Rejected(reason) => {
+                self.pwd_error = Some(reason);
+            }
+            sync::ChangePasswordOutcome::Error(reason) => {
+                self.pwd_error = Some(reason);
+            }
+        }
+    }
+
     fn logout(&mut self) {
         self.current_user = None;
         self.current_store.clear();
@@ -2575,6 +2688,125 @@ impl App {
             self.language_dialog = false;
         } else if !open {
             self.language_dialog = false;
+        }
+    }
+
+    /// 导航栏「修改密码」弹窗：校验旧密码，两次输入新密码一致后提交服务器。
+    /// 密码的权威在云端 D1，与登录同源；成功后同步本地副本，避免旧密码被
+    /// 账号体系 diff 推回云端覆盖。
+    fn password_window(&mut self, ctx: &egui::Context) {
+        if !self.password_dialog {
+            return;
+        }
+        let old_id = egui::Id::new("pwd-old");
+        let new_id = egui::Id::new("pwd-new");
+        let confirm_id = egui::Id::new("pwd-confirm");
+        let mut open = true;
+        let mut submit = false;
+        let mut cancel = false;
+        dialog_window(t("修改密码"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(320.0);
+                ui.label(RichText::new(t("修改密码")).size(16.0).strong().color(INK));
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(t("修改后需用新密码登录"))
+                        .size(11.0)
+                        .color(MUTED),
+                );
+                ui.add_space(12.0);
+
+                auth_field_label(ui, t("旧密码"));
+                ui.add_space(4.0);
+                let old_field = soft_text_field(
+                    ui,
+                    old_id,
+                    &mut self.pwd_old,
+                    t("请输入旧密码"),
+                    true,
+                    42.0,
+                );
+                ui.add_space(10.0);
+
+                auth_field_label(ui, t("新密码"));
+                ui.add_space(4.0);
+                let new_field = soft_text_field(
+                    ui,
+                    new_id,
+                    &mut self.pwd_new,
+                    t("请输入新密码"),
+                    true,
+                    42.0,
+                );
+                ui.add_space(10.0);
+
+                auth_field_label(ui, t("确认新密码"));
+                ui.add_space(4.0);
+                let confirm_field = soft_text_field(
+                    ui,
+                    confirm_id,
+                    &mut self.pwd_confirm,
+                    t("请再次输入新密码"),
+                    true,
+                    42.0,
+                );
+                ui.add_space(10.0);
+
+                if let Some(error) = &self.pwd_error {
+                    ui.label(RichText::new(error).size(11.0).color(CORAL));
+                } else {
+                    ui.label(RichText::new(t("新密码长度 4 到 64 位")).size(11.0).color(MUTED));
+                }
+                ui.add_space(10.0);
+
+                let ready = self.pwd_old.len() >= 4
+                    && self.pwd_new.len() >= 4
+                    && self.pwd_confirm == self.pwd_new
+                    && !self.pwd_pending;
+                let submit_label = if self.pwd_pending {
+                    t("修改中")
+                } else {
+                    t("确认修改")
+                };
+                let submit_button = egui::Button::new(
+                    RichText::new(submit_label).size(14.0).strong().color(Color32::WHITE),
+                )
+                .fill(if ready { TEAL } else { Color32::from_rgb(176, 186, 199) })
+                .corner_radius(9.0);
+                if ui
+                    .add_sized([ui.available_width(), 42.0], submit_button)
+                    .clicked()
+                {
+                    submit = true;
+                }
+                ui.add_space(6.0);
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 36.0],
+                        egui::Button::new(RichText::new(t("取消")).size(13.0).color(INK))
+                            .fill(Color32::from_rgb(242, 242, 237))
+                            .corner_radius(9.0),
+                    )
+                    .clicked()
+                {
+                    cancel = true;
+                }
+                // 输入框回车也提交。
+                if old_field.submitted || new_field.submitted || confirm_field.submitted {
+                    submit = true;
+                }
+            });
+
+        if cancel || !open {
+            self.password_dialog = false;
+            self.pwd_error = None;
+        }
+        if submit {
+            self.submit_password_change();
         }
     }
 
@@ -2930,7 +3162,7 @@ impl App {
         y += item_h + 8.0;
 
         // 四个功能入口：店铺信息修改 / 修改密码 / 二维码 / 断开打印机。
-        // 目前只做入口占位，点击给「功能开发中」提示，不实现具体功能。
+        // 「修改密码」已实现，其余仍是入口占位，点击给「功能开发中」提示。
         // 用 2×2 紧凑网格，避免手机抽屉纵向空间不足、与底部退出登录重叠。
         let grid_top = y + 2.0;
         let grid_gap = 8.0;
@@ -2974,7 +3206,16 @@ impl App {
             );
             if resp.clicked() {
                 self.drawer_open = false;
-                self.toast = Some(t("功能开发中").to_owned());
+                if index == 1 {
+                    // 修改密码：清空旧表单并打开弹窗。
+                    self.pwd_old.clear();
+                    self.pwd_new.clear();
+                    self.pwd_confirm.clear();
+                    self.pwd_error = None;
+                    self.password_dialog = true;
+                } else {
+                    self.toast = Some(t("功能开发中").to_owned());
+                }
             }
         }
 
@@ -9935,6 +10176,11 @@ impl eframe::App for App {
             // 等网络期间保持出帧，否则结果回来了界面也不刷新。
             ctx.request_repaint_after(Duration::from_millis(50));
         }
+        // 改密结果：与登录一样保持出帧，避免静止界面收不到后台响应。
+        if self.pwd_pending || self.pwd_rx.is_some() {
+            self.poll_password_change();
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
         // 后台同步线程的结果：成功只更新状态，失败提示一次（同一错误不重复弹）。
         for event in self.sync.poll() {
             match event {
@@ -10134,6 +10380,7 @@ impl eframe::App for App {
         self.print_connect_window(ctx);
         self.lock_confirm_window(ctx);
         self.language_window(ctx);
+        self.password_window(ctx);
         self.handle_screenshot(ctx);
 
         #[cfg(target_os = "android")]

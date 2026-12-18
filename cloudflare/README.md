@@ -65,10 +65,19 @@ App 自动保存到本地并开启同步，新设备不用再手工放 `sync.jso
 ```
 GET  /                       概览页（各表行数）
 GET  /v1/health              健康检查
+POST /v1/auth/login          登录校验（免令牌，成功带回 sync_token）
+POST /v1/auth/change-password  修改密码（需令牌 + 旧密码相符，新密码 4~64 位）
 POST /v1/push                推送变更
 GET  /v1/pull?since=<ms>     拉取增量
 POST /v1/devices/register    登记设备
 ```
+
+改密接口 body：`{ "username", "old_password", "new_password" }`。旧密码须与 D1
+`accounts.password` 相符；新密码 4~64 位且不得与旧密码相同。成功后 `UPDATE
+accounts SET password=?, updated_at=now`，用当前时间作最新版本，避免被后台
+较早的一次账号下发覆盖。改完 App 会同步本地 accounts 密码与基线，防止旧
+密码又通过增量推送写回云端。注意密码仍是明文比对（与登录同源），后台
+管理系统里也要同步改成新密码，否则后台编辑该会员时可能下发回旧密码。
 
 推送体：
 

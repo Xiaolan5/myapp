@@ -13,6 +13,7 @@
  *   GET  /                      概览页（各表行数）
  *   GET  /v1/health             健康检查
  *   POST /v1/auth/login         登录校验（账号/密码必须与后台同步的 accounts 一致）
+ *   POST /v1/auth/change-password  修改当前账号密码（需 Bearer，旧密码相符才改）
  *   POST /v1/push               推送变更
  *   GET  /v1/pull?since=<ms>    拉取增量
  *   POST /v1/devices/register   登记设备
@@ -191,6 +192,55 @@ async function authLogin(req: Request, env: Env): Promise<Response> {
     // 这样新装设备不用预先放 sync.json，登录成功即自动具备同步能力。
     sync_token: env.SYNC_TOKEN ?? '',
   });
+}
+
+/**
+ * 修改密码：App 端「导航栏 → 修改密码」调用。必须带 Bearer 令牌，并提供
+ * 当前账号与旧密码；只有旧密码与 D1 accounts 表相符才改成新密码。
+ *
+ * 密码的权威在 D1（登录就是明文比对这张表）。改完把 updated_at 设成当前
+ * 时间，确保这次改动是最新版本，不会被后台较早的一次下发覆盖回去。
+ * 新密码长度限制 4~64，避免空密码或超长串。
+ */
+async function changePassword(req: Request, env: Env): Promise<Response> {
+  let body: any;
+  try {
+    body = await req.json();
+  } catch {
+    return json({ ok: false, error: '请求体不是合法 JSON' }, 400);
+  }
+  const username = String(body?.username || '').trim().slice(0, 64);
+  const oldPassword = String(body?.old_password ?? '');
+  const newPassword = String(body?.new_password ?? '');
+  if (!username) return json({ ok: false, error: '缺少账号' }, 400);
+  if (newPassword.length < 4 || newPassword.length > 64) {
+    return json({ ok: false, error: '新密码长度需在 4 到 64 位之间' }, 400);
+  }
+
+  const row = await env.DB.prepare(
+    `SELECT password FROM accounts WHERE username = ?1 AND deleted = 0 LIMIT 1`,
+  )
+    .bind(username)
+    .first();
+  if (!row) {
+    return json({ ok: false, error: '账号不存在或已停用' }, 404);
+  }
+  if (String(row.password ?? '') !== oldPassword) {
+    return json({ ok: false, error: '旧密码不正确' }, 401);
+  }
+  if (newPassword === oldPassword) {
+    return json({ ok: false, error: '新密码不能与旧密码相同' }, 400);
+  }
+
+  const now = Date.now();
+  await env.DB.prepare(
+    `UPDATE accounts SET password = ?1, updated_at = ?2
+     WHERE username = ?3 AND deleted = 0`,
+  )
+    .bind(newPassword, now, username)
+    .run();
+
+  return json({ ok: true, server_time: now });
 }
 
 async function push(req: Request, env: Env): Promise<Response> {
@@ -402,6 +452,9 @@ export default {
     }
     if (!authorized(req, env)) {
       return json({ ok: false, error: '未授权：缺少或错误的 Bearer token' }, 401);
+    }
+    if (req.method === 'POST' && url.pathname === '/v1/auth/change-password') {
+      return changePassword(req, env);
     }
     if (req.method === 'POST' && url.pathname === '/v1/push') {
       return push(req, env);

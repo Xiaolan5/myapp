@@ -1361,6 +1361,110 @@ fn parse_login_response(text: &str) -> LoginOutcome {
     }
 }
 
+/* ------------------------------------------------------------------ 修改密码 */
+
+/// 改密结果（后台线程 → UI）。与登录一样，密码由服务器 D1 裁决。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChangePasswordOutcome {
+    /// 改密成功，带回服务器时间用于校准。
+    Ok { server_time: i64 },
+    /// 旧密码不符 / 账号不存在 / 新密码不合规（服务器明确拒绝）。
+    Rejected(String),
+    /// 断网 / 令牌错误 / 服务器异常。
+    Error(String),
+}
+
+/// 向服务器发起一次改密请求。ureq 阻塞，放到专用后台线程；
+/// 调用方在渲染循环里 `try_recv` 取结果。
+pub fn change_password_async(
+    base_url: &str,
+    token: &str,
+    username: &str,
+    old_password: &str,
+    new_password: &str,
+) -> Receiver<ChangePasswordOutcome> {
+    let (tx, rx) = channel();
+    let url = format!("{}/v1/auth/change-password", base_url.trim_end_matches('/'));
+    let token = token.to_owned();
+    let username = username.to_owned();
+    let old_password = old_password.to_owned();
+    let new_password = new_password.to_owned();
+    let spawned = std::thread::Builder::new()
+        .name("sanbiao-change-pwd".to_owned())
+        .spawn(move || {
+            let outcome = change_password_once(
+                &url,
+                &token,
+                &username,
+                &old_password,
+                &new_password,
+            );
+            let _ = tx.send(outcome);
+        });
+    if spawned.is_err() {
+        let (tx2, rx2) = channel();
+        let _ = tx2.send(ChangePasswordOutcome::Error("无法启动改密线程".to_owned()));
+        return rx2;
+    }
+    rx
+}
+
+fn change_password_once(
+    url: &str,
+    token: &str,
+    username: &str,
+    old_password: &str,
+    new_password: &str,
+) -> ChangePasswordOutcome {
+    let body = json!({
+        "username": username,
+        "old_password": old_password,
+        "new_password": new_password,
+    })
+    .to_string();
+    let (status, text) = match http_post_login(url, token, &body) {
+        Ok(response) => response,
+        Err(err) => {
+            return ChangePasswordOutcome::Error(format!("无法连接服务器：{err}"));
+        }
+    };
+    parse_change_password_response(status, &text)
+}
+
+/// 纯解析：结合 HTTP 状态与响应体判断改密结果，抽出来单独测试。
+/// 401 里若带令牌字样说明是令牌错误（Error），否则是旧密码不符（Rejected）。
+fn parse_change_password_response(status: u16, text: &str) -> ChangePasswordOutcome {
+    let reason = response_error_reason(text);
+    if status == 401 {
+        let lower = reason.to_ascii_lowercase();
+        if lower.contains("bearer") || lower.contains("token") || reason.contains("未授权") {
+            return ChangePasswordOutcome::Error("服务器令牌校验失败，请联系管理员".to_owned());
+        }
+        return ChangePasswordOutcome::Rejected(reason);
+    }
+    if !(200..300).contains(&status) {
+        return ChangePasswordOutcome::Error(if reason.is_empty() {
+            format!("服务器改密失败（HTTP {status}）")
+        } else {
+            reason
+        });
+    }
+    let value: Value = match serde_json::from_str(text) {
+        Ok(value) => value,
+        Err(_) => return ChangePasswordOutcome::Error("服务器返回异常，请稍后重试".to_owned()),
+    };
+    match value.get("ok").and_then(|v| v.as_bool()) {
+        Some(true) => ChangePasswordOutcome::Ok {
+            server_time: value.get("server_time").and_then(|v| v.as_i64()).unwrap_or(0),
+        },
+        _ => ChangePasswordOutcome::Rejected(if reason.is_empty() {
+            "改密失败，请重试".to_owned()
+        } else {
+            reason
+        }),
+    }
+}
+
 /// 同步日志：桌面走 stderr，Android 额外写 logcat（tag `sanbiao`）。
 ///
 /// 手机上没有终端，出问题时只能靠 `adb logcat -s sanbiao` 看失败原因。
@@ -1966,4 +2070,50 @@ mod tests {
             .expect("count");
         assert_eq!(left, 0);
     }
+
+
+    #[test]
+    fn change_password_response_ok_carries_server_time() {
+        let text = r#"{"ok":true,"server_time":12345}"#;
+        assert_eq!(
+            parse_change_password_response(200, text),
+            ChangePasswordOutcome::Ok { server_time: 12345 }
+        );
+    }
+
+    #[test]
+    fn change_password_401_bad_old_password_is_rejected() {
+        let text = r#"{"ok":false,"error":"旧密码不正确"}"#;
+        match parse_change_password_response(401, text) {
+            ChangePasswordOutcome::Rejected(reason) => assert!(reason.contains("旧密码")),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn change_password_401_token_failure_is_error() {
+        let text = r#"{"ok":false,"error":"未授权：缺少或错误的 Bearer token"}"#;
+        match parse_change_password_response(401, text) {
+            ChangePasswordOutcome::Error(reason) => assert!(reason.contains("令牌")),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn change_password_server_reason_is_kept() {
+        let text = r#"{"ok":false,"error":"新密码长度需在 4 到 64 位之间"}"#;
+        match parse_change_password_response(400, text) {
+            ChangePasswordOutcome::Error(reason) => assert!(reason.contains("4")),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn change_password_garbage_is_error_not_ok() {
+        assert!(matches!(
+            parse_change_password_response(200, "not json"),
+            ChangePasswordOutcome::Error(_)
+        ));
+    }
+
 }
