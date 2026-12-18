@@ -13902,8 +13902,8 @@ fn seed_orders(rules: &Rules) -> Vec<Order> {
 fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     for path in [
-        r"C:\Windows\Fonts\Deng.ttf",
-        r"C:\Windows\Fonts\simhei.ttf",
+        r"C:/Windows/Fonts/Deng.ttf",
+        r"C:/Windows/Fonts/simhei.ttf",
         "/System/Library/Fonts/PingFang.ttc",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/system/fonts/NotoSansCJK-Regular.ttc",
@@ -13912,9 +13912,13 @@ fn configure_fonts(ctx: &egui::Context) {
         "/system/fonts/DroidSansFallback.ttf",
     ] {
         if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert("cjk".to_owned(), FontData::from_owned(bytes).into());
+            // TTC 字体集合（如 Android 的 NotoSansCJK-Regular.ttc、macOS 的 PingFang.ttc）
+            // 第 0 个 face 往往是日文，直接用会按日文字形渲染汉字——「门」会变成日式略字
+            // （冂 中间一竖）。这里按 name 表挑出简体中文（SC）face 再交给 egui。
+            let index = cjk_face_index(&bytes);
+            let mut data = FontData::from_owned(bytes);
+            data.index = index;
+            fonts.font_data.insert("cjk".to_owned(), data.into());
             fonts
                 .families
                 .entry(FontFamily::Proportional)
@@ -13929,6 +13933,89 @@ fn configure_fonts(ctx: &egui::Context) {
         }
     }
     ctx.set_fonts(fonts);
+}
+
+/// 返回字体文件里简体中文（SC）face 的索引：TTF/OTF 单字体恒为 0；
+/// TTC 集合按 name 表里的家族名找 SC / Simplified 那个 face，
+/// 找不到时退回第 0 个 face。
+fn cjk_face_index(bytes: &[u8]) -> u32 {
+    fn u16_be(bytes: &[u8], at: usize) -> Option<u16> {
+        let b = bytes.get(at..at + 2)?;
+        Some(u16::from_be_bytes([b[0], b[1]]))
+    }
+    fn u32_be(bytes: &[u8], at: usize) -> Option<u32> {
+        let b = bytes.get(at..at + 4)?;
+        Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    if bytes.get(0..4) != Some(b"ttcf") {
+        return 0;
+    }
+    let faces = u32_be(bytes, 8).unwrap_or(0) as usize;
+    for i in 0..faces.min(64) {
+        let Some(face) = u32_be(bytes, 12 + i * 4).map(|v| v as usize) else {
+            break;
+        };
+        let Some(table_count) = u16_be(bytes, face + 4) else {
+            continue;
+        };
+        let mut name_table = None;
+        for t in 0..table_count as usize {
+            let rec = face + 12 + t * 16;
+            if bytes.get(rec..rec + 4) == Some(b"name") {
+                name_table = u32_be(bytes, rec + 8).map(|v| v as usize);
+                break;
+            }
+        }
+        let Some(name) = name_table else { continue };
+        let Some(count) = u16_be(bytes, name + 2) else {
+            continue;
+        };
+        let Some(strings) = u16_be(bytes, name + 4).map(|v| v as usize) else {
+            continue;
+        };
+        let mut family = String::new();
+        let mut full = String::new();
+        for r in 0..count as usize {
+            let rec = name + 6 + r * 12;
+            let (Some(platform), Some(encoding), Some(name_id), Some(len), Some(offset)) = (
+                u16_be(bytes, rec),
+                u16_be(bytes, rec + 2),
+                u16_be(bytes, rec + 6),
+                u16_be(bytes, rec + 8),
+                u16_be(bytes, rec + 10),
+            ) else {
+                continue;
+            };
+            if platform != 3
+                || (encoding != 1 && encoding != 10)
+                || (name_id != 1 && name_id != 4)
+            {
+                continue;
+            }
+            let start = name + strings + offset as usize;
+            let Some(raw) = bytes.get(start..start + len as usize) else {
+                continue;
+            };
+            let units: Vec<u16> = raw
+                .chunks_exact(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .collect();
+            let text = String::from_utf16_lossy(&units);
+            if name_id == 1 {
+                family = text;
+            } else {
+                full = text;
+            }
+        }
+        let label = format!("{family} {full}");
+        let is_sc = label
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| word == "SC" || word == "Simplified");
+        if is_sc {
+            return i as u32;
+        }
+    }
+    0
 }
 
 fn configure_style(ctx: &egui::Context) {
@@ -21681,5 +21768,92 @@ mod period_tests {
         // 解除锁单不换期。
         assert!(!lock_starts_new_period(&LockAction::Unlock, true));
         assert!(!lock_starts_new_period(&LockAction::Unlock, false));
+    }
+}
+
+#[cfg(test)]
+mod cjk_font_tests {
+    use super::*;
+
+    /// 造一个最小 TTC：每个 face 只有一张 name 表（Windows UTF-16BE 的 family 名）。
+    fn build_ttc(families: &[&str]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"ttcf");
+        out.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
+        out.extend_from_slice(&(families.len() as u32).to_be_bytes());
+        for _ in families {
+            out.extend_from_slice(&0_u32.to_be_bytes());
+        }
+        for (i, family) in families.iter().enumerate() {
+            let face = out.len();
+            out[12 + i * 4..12 + i * 4 + 4].copy_from_slice(&(face as u32).to_be_bytes());
+            // sfnt header：version + numTables=1 + searchRange/entrySelector/rangeShift
+            out.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
+            out.extend_from_slice(&1_u16.to_be_bytes());
+            out.extend_from_slice(&[0_u8; 6]);
+            // 表目录：tag=name，offset 指向文件绝对偏移
+            let rec = out.len();
+            out.extend_from_slice(b"name");
+            out.extend_from_slice(&0_u32.to_be_bytes());
+            out.extend_from_slice(&0_u32.to_be_bytes());
+            out.extend_from_slice(&0_u32.to_be_bytes());
+            let name_at = out.len();
+            out[rec + 8..rec + 12].copy_from_slice(&(name_at as u32).to_be_bytes());
+            // name 表：format=0, count=1, stringOffset=18
+            let utf16: Vec<u8> = family
+                .encode_utf16()
+                .flat_map(|u| u.to_be_bytes())
+                .collect();
+            out.extend_from_slice(&0_u16.to_be_bytes());
+            out.extend_from_slice(&1_u16.to_be_bytes());
+            out.extend_from_slice(&18_u16.to_be_bytes());
+            // 记录：platform=3, encoding=1, language=0x0409, nameID=1, len, offset=0
+            out.extend_from_slice(&3_u16.to_be_bytes());
+            out.extend_from_slice(&1_u16.to_be_bytes());
+            out.extend_from_slice(&0x0409_u16.to_be_bytes());
+            out.extend_from_slice(&1_u16.to_be_bytes());
+            out.extend_from_slice(&(utf16.len() as u16).to_be_bytes());
+            out.extend_from_slice(&0_u16.to_be_bytes());
+            out.extend_from_slice(&utf16);
+            let len = (out.len() - name_at) as u32;
+            out[rec + 12..rec + 16].copy_from_slice(&len.to_be_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn ttc_picks_simplified_chinese_face_not_japanese() {
+        // Android 的 NotoSansCJK-Regular.ttc 顺序：JP / KR / SC / TC / HK
+        let ttc = build_ttc(&[
+            "Noto Sans CJK JP",
+            "Noto Sans CJK KR",
+            "Noto Sans CJK SC",
+            "Noto Sans CJK TC",
+            "Noto Sans CJK HK",
+        ]);
+        assert_eq!(cjk_face_index(&ttc), 2);
+        // macOS PingFang.ttc：SC 不在第 0 个时同样能挑出来
+        let pingfang = build_ttc(&["PingFang TC", "PingFang SC"]);
+        assert_eq!(cjk_face_index(&pingfang), 1);
+    }
+
+    #[test]
+    fn non_ttc_and_missing_sc_fall_back_to_face_zero() {
+        // 单字体 TTF/OTF（如桌面 Deng.ttf、DroidSansFallback.ttf）恒取 0。
+        assert_eq!(cjk_face_index(&[0, 1, 0, 0, 9, 9, 9, 9]), 0);
+        // 没有 SC 的集合退回第 0 个 face，不越界不崩溃。
+        let jp_only = build_ttc(&["Noto Sans CJK JP", "Noto Sans CJK KR"]);
+        assert_eq!(cjk_face_index(&jp_only), 0);
+        // 截断/损坏的 TTC 数据也只退回 0。
+        assert_eq!(cjk_face_index(b"ttcf"), 0);
+        assert_eq!(cjk_face_index(&ttc_header_only(3)), 0);
+    }
+
+    fn ttc_header_only(faces: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"ttcf");
+        out.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
+        out.extend_from_slice(&faces.to_be_bytes());
+        out
     }
 }
