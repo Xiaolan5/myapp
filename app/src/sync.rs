@@ -721,13 +721,27 @@ fn upsert_row(connection: &Connection, table: &str, row: &Value) -> rusqlite::Re
     };
     match table {
         "orders" => connection.execute(
-            "INSERT INTO orders(id, date, seller, customer, total, commission, redeemed, voided)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO orders(id, date, seller, customer, total, commission, redeemed, voided, qr_token, ticket_no, voided_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(id) DO UPDATE SET
                 date = excluded.date, seller = excluded.seller, customer = excluded.customer,
                 total = excluded.total, commission = excluded.commission,
-                redeemed = excluded.redeemed, voided = excluded.voided",
-            params![s("id"), s("date"), s("seller"), s("customer"), f("total"), f("commission"), i("redeemed"), i("voided")],
+                redeemed = excluded.redeemed, voided = excluded.voided,
+                qr_token = excluded.qr_token, ticket_no = excluded.ticket_no,
+                voided_at = excluded.voided_at",
+            params![
+                s("id"),
+                s("date"),
+                s("seller"),
+                s("customer"),
+                f("total"),
+                f("commission"),
+                i("redeemed"),
+                i("voided"),
+                s("qr_token"),
+                s("ticket_no"),
+                s("voided_at")
+            ],
         ),
         "tickets" => {
             // 本地 tickets 的自增 id 没有业务含义，先删同号再插，避免重复行。
@@ -1810,7 +1824,9 @@ mod tests {
             .execute_batch(
                 "CREATE TABLE orders(id TEXT PRIMARY KEY, date TEXT NOT NULL, seller TEXT NOT NULL,
                     customer TEXT NOT NULL, total REAL NOT NULL, commission REAL NOT NULL,
-                    redeemed INTEGER NOT NULL, voided INTEGER NOT NULL DEFAULT 0);
+                    redeemed INTEGER NOT NULL, voided INTEGER NOT NULL DEFAULT 0,
+                    qr_token TEXT NOT NULL DEFAULT '', ticket_no TEXT NOT NULL DEFAULT '',
+                    voided_at TEXT NOT NULL DEFAULT '');
                  CREATE TABLE tickets(id INTEGER PRIMARY KEY AUTOINCREMENT, order_id TEXT NOT NULL,
                     kind TEXT NOT NULL, number TEXT NOT NULL, quantity INTEGER NOT NULL);
                  CREATE TABLE sellers(name TEXT PRIMARY KEY, store TEXT NOT NULL,
@@ -1867,13 +1883,22 @@ mod tests {
         let connection = sync_db();
         let row = json!({
             "id": "127-9", "date": "2026-12-18 01:04:12", "seller": "tommy", "customer": "散客",
-            "total": 3.75, "commission": 0.375, "redeemed": 0, "voided": 1, "updated_at": 1_000,
+            "total": 3.75, "commission": 0.375, "redeemed": 0, "voided": 1,
+            "qr_token": "tok", "ticket_no": "Y797579333034", "voided_at": "12/18 15:35",
+            "updated_at": 1_000,
         });
         apply_changes(&connection, &changes(json!([row]))).expect("apply");
-        let voided: i64 = connection
-            .query_row("SELECT voided FROM orders WHERE id='127-9'", [], |r| r.get(0))
+        let (voided, voided_at, ticket_no, qr_token): (i64, String, String, String) = connection
+            .query_row(
+                "SELECT voided, voided_at, ticket_no, qr_token FROM orders WHERE id='127-9'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
             .expect("row");
         assert_eq!(voided, 1, "作废标记要随云同步落到本地");
+        assert_eq!(voided_at, "12/18 15:35", "删除时间要随云同步落到本地");
+        assert_eq!(ticket_no, "Y797579333034");
+        assert_eq!(qr_token, "tok");
     }
 
     #[test]
@@ -1881,7 +1906,8 @@ mod tests {
         let connection = sync_db();
         connection
             .execute(
-                "INSERT INTO orders VALUES ('127-1','2026-12-14 10:00','陈晨','散客',2.5,0.25,0,0)",
+                "INSERT INTO orders(id, date, seller, customer, total, commission, redeemed, voided)
+                 VALUES ('127-1','2026-12-14 10:00','陈晨','散客',2.5,0.25,0,0)",
                 [],
             )
             .expect("seed");
@@ -1915,7 +1941,8 @@ mod tests {
         let connection = sync_db();
         connection
             .execute(
-                "INSERT INTO orders VALUES ('127-1','2026-12-14 10:00','陈晨','散客',2.5,0.25,0,0)",
+                "INSERT INTO orders(id, date, seller, customer, total, commission, redeemed, voided)
+                 VALUES ('127-1','2026-12-14 10:00','陈晨','散客',2.5,0.25,0,0)",
                 [],
             )
             .expect("seed");

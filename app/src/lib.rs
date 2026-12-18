@@ -40,6 +40,16 @@ const CORAL_SOFT: Color32 = Color32::from_rgb(251, 234, 232);
 const BLUE: Color32 = Color32::from_rgb(56, 116, 204);
 const BLUE_SOFT: Color32 = Color32::from_rgb(230, 238, 250);
 
+/// 落单记录行内按钮与文字配色（对照参考截图）。
+const ORDER_BTN_BLUE: Color32 = Color32::from_rgb(74, 144, 226);
+const ORDER_BTN_ORANGE: Color32 = Color32::from_rgb(240, 160, 48);
+const ORDER_BTN_GREEN: Color32 = Color32::from_rgb(92, 184, 92);
+const ORDER_BTN_RED: Color32 = Color32::from_rgb(224, 80, 74);
+const ORDER_SELLER_GREEN: Color32 = Color32::from_rgb(76, 160, 80);
+const ORDER_AMOUNT_ORANGE: Color32 = Color32::from_rgb(230, 162, 60);
+const ORDER_DELETED_RED: Color32 = Color32::from_rgb(224, 80, 74);
+const ORDER_ROW_LINE: Color32 = Color32::from_rgb(226, 229, 233);
+
 /// 可选的蓝牙打印设备（界面演示列表；真实配对在系统蓝牙里完成）。
 const BLUETOOTH_PRINTERS: &[&str] = &[
     "POS-58 蓝牙打印机",
@@ -1131,6 +1141,15 @@ fn order_detail_argument() -> Option<usize> {
         .and_then(|pair| pair[1].trim().parse().ok())
 }
 
+/// Dev-only: `--order-delete-confirm <index>` opens the single-order delete
+/// confirmation dialog for screenshots.
+fn order_delete_confirm_argument() -> Option<usize> {
+    let args: Vec<String> = std::env::args().collect();
+    args.windows(2)
+        .find(|pair| pair[0] == "--order-delete-confirm")
+        .and_then(|pair| pair[1].trim().parse().ok())
+}
+
 /// Dev-only: `--win-detail <period>` opens the read-only history drawer for screenshots.
 fn win_detail_argument() -> Option<String> {
     let args: Vec<String> = std::env::args().collect();
@@ -1185,7 +1204,7 @@ impl Page {
             Self::Summary => t("汇总"),
             Self::NewOrder => t("落单"),
             Self::FullEntry => t("输入全单"),
-            Self::Orders => t("落单记录"),
+            Self::Orders => t("落单记录››"),
             Self::Redeem => t("兑奖"),
             Self::Winners => t("中奖信息录入››"),
             Self::People => t("个人销售"),
@@ -1208,6 +1227,7 @@ impl Page {
             Self::UserManagement => t("用户管理"),
             // 顶部标题保留参考图的 ›› 装饰；导航抽屉里只留干净的文字。
             Self::Winners => t("中奖信息录入"),
+            Self::Orders => t("落单记录"),
             _ => self.title(),
         }
     }
@@ -1315,6 +1335,9 @@ struct Order {
     /// 软删除（作废）标记：删掉的单仍留在列表里显示「已删除」，但不计入
     /// 销售额 / 佣金 / 中奖 / 汇总统计。与同步层的硬删除墓碑 `deleted` 不同。
     voided: bool,
+    /// 删除（作废）时间，格式 `MM/DD HH:MM`（如 `12/18 15:35`）；未删除为空串。
+    /// 落单记录里在销售员下方显示红色「次单已删除 …」，随订单云同步。
+    voided_at: String,
 }
 
 #[derive(Clone, PartialEq)]
@@ -1868,14 +1891,8 @@ struct App {
     frame_count: u64,
     screenshot_requested: bool,
     screenshot_saved: bool,
-    /// Batch-delete mode for the orders page: every row grows a checkbox and the
-    /// per-row trash button is gone, so a mis-tap can no longer wipe an order.
-    batch_mode: bool,
-    /// Ticked order indices while `batch_mode` is on. Indices stay valid because
-    /// the list is not mutated until the batch is confirmed.
-    batch_selected: std::collections::BTreeSet<usize>,
-    /// Set when the user asks to delete the ticked rows.
-    batch_confirm: bool,
+    /// 落单记录里点了「删除」等待二次确认的订单下标。
+    order_delete_confirm: Option<usize>,
     /// Set by either 退出登录 button; the dialog confirms before wiping the session.
     logout_confirm: bool,
     /// Bumped on every page change: text fields compare it against the epoch
@@ -2514,9 +2531,7 @@ impl App {
             frame_count: 0,
             screenshot_requested: false,
             screenshot_saved: false,
-            batch_mode: false,
-            batch_selected: std::collections::BTreeSet::new(),
-            batch_confirm: false,
+            order_delete_confirm: order_delete_confirm_argument(),
             logout_confirm: std::env::args().any(|arg| arg == "--logout-confirm"),
             focus_epoch: 0,
             pending_focus_reset: false,
@@ -2621,6 +2636,18 @@ impl App {
                 app.rules.order_lock_at = format!("{} 23:59:59", local_date_string());
             }
             app.open_draft_slip();
+        }
+        // 桌面截图验证用：`--demo-orders` 铺一组与落单记录参考图一致的演示订单
+        // （含已删除、带删除时间的行），只在内存里，不落库也不入同步队列。
+        #[cfg(not(target_os = "android"))]
+        if std::env::args().any(|arg| arg == "--demo-orders") {
+            app.orders = demo_order_rows();
+            app.persisted = Some(PersistedState {
+                rules: app.rules.clone(),
+                orders: app.orders.clone(),
+                sellers: app.sellers.clone(),
+                stores: app.stores.clone(),
+            });
         }
         app
     }
@@ -2799,11 +2826,8 @@ impl App {
         self.slip_share_pending = false;
         self.slip_share_waiting = false;
         self.paste_open = false;
-        // Batch ticks are tied to a visible list, so they must not survive a page
-        // change — stale indices could delete the wrong rows.
-        self.batch_mode = false;
-        self.batch_selected.clear();
-        self.batch_confirm = false;
+        // 删除确认绑在当时的列表下标上，切页后必须作废，免得删错行。
+        self.order_delete_confirm = None;
     }
 
     /// Sample the finger while it is down and convert the release into a scroll
@@ -3628,7 +3652,7 @@ impl App {
             if self.current_user.is_some() && self.readonly_reason.is_some() {
                 self.user_edit = None;
                 self.editing_order = None;
-                self.batch_confirm = false;
+                self.order_delete_confirm = None;
             }
         }
     }
@@ -4034,13 +4058,13 @@ impl App {
                         );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        // 退出登录做成淡红胶囊，取代突兀的红字。
+                        // 参考图：退出登录是纯红字，没有胶囊底色。
                         let logout = egui::Button::new(
-                            RichText::new(t("退出登录")).size(12.0).color(CORAL),
+                            RichText::new(t("退出登录"))
+                                .size(if mobile { 13.5 } else { 12.5 })
+                                .color(CORAL),
                         )
-                        .fill(CORAL_SOFT)
-                        .stroke(Stroke::new(0.0, CORAL_SOFT))
-                        .corner_radius(14.0);
+                        .frame(false);
                         if ui.add(logout).clicked() {
                             self.logout_confirm = true;
                         }
@@ -4052,13 +4076,16 @@ impl App {
                 });
             });
         // 顶栏与内容之间的一条极淡分隔线，给页面一个清晰的视觉起点。
-        ui.painter().line_segment(
-            [
-                Pos2::new(full.left(), full.bottom()),
-                Pos2::new(full.right(), full.bottom()),
-            ],
-            Stroke::new(1.0, Color32::from_rgb(236, 240, 244)),
-        );
+        // 落单记录参考图是整页纯白、没有这条线。
+        if self.page != Page::Orders {
+            ui.painter().line_segment(
+                [
+                    Pos2::new(full.left(), full.bottom()),
+                    Pos2::new(full.right(), full.bottom()),
+                ],
+                Stroke::new(1.0, Color32::from_rgb(236, 240, 244)),
+            );
+        }
         ui.add_space(if mobile { 10.0 } else { 14.0 });
     }
 
@@ -7264,6 +7291,7 @@ impl App {
             qr_token,
             ticket_no,
             voided: false,
+            voided_at: String::new(),
         };
         // 落单成功后为新一单预生成下一个编号，落单页顶部立即展示。
         self.draft_ticket_no = new_ticket_no();
@@ -7276,354 +7304,76 @@ impl App {
     }
 
     fn orders_page(&mut self, ui: &mut egui::Ui) {
+        // 参考图：整页纯白。顶部是带灰色下划线与放大镜的「输入单号」搜索栏，
+        // 下面是落单列表：左侧编号 / 时间 / 销售员（绿色）/ 删除时间（红色，仅已删除）/
+        // 金额（橙色），右侧 2×2 彩色按钮（查看 / 修改 / 打印 / 删除）；
+        // 已删除的单只剩一个「查看」按钮。
+        let pad_x = if ui.available_width() < 620.0 { 14.0 } else { 20.0 };
+        ui.add_space(6.0);
         Frame::new()
             .fill(SURFACE)
-            .stroke(Stroke::new(1.0_f32, BORDER))
-            .corner_radius(8.0)
-            .inner_margin(Margin::same(16))
+            .inner_margin(Margin {
+                left: pad_x as i8,
+                right: pad_x as i8,
+                top: 0,
+                bottom: 0,
+            })
             .show(ui, |ui| {
-                if ui.available_width() < 620.0 {
+                // ---- 搜索栏（下划线 + 右侧放大镜） -------------------------
+                let row_h = 44.0_f32;
+                let total_w = ui.available_width();
+                let (row, _) = ui.allocate_exact_size(Vec2::new(total_w, row_h), Sense::hover());
+                let painter = ui.painter().clone();
+                let field_rect = Rect::from_min_size(row.min, Vec2::new(total_w - 30.0, row_h));
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(field_rect), |ui| {
                     soft_text_field_styled(
                         ui,
                         egui::Id::new("order_search"),
                         &mut self.order_search,
-                        t("搜索单号、销售人员或号码"),
+                        t("输入单号"),
                         false,
-                        FieldStyle::new(),
+                        FieldStyle::new().height(row_h).underline(),
                     );
-                    ui.horizontal(|ui| {
-                        filter_button(ui, &mut self.order_filter, OrderFilter::All, t("全部"));
-                        filter_button(ui, &mut self.order_filter, OrderFilter::Open, t("未兑奖"));
-                        filter_button(ui, &mut self.order_filter, OrderFilter::Redeemed, t("已兑奖"));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(crate::tf!("共 {} 笔", self.filtered_orders().len()))
-                                    .size(11.5)
-                                    .color(MUTED),
-                            );
-                        });
-                    });
-                } else {
-                    ui.horizontal(|ui| {
-                        soft_text_field_styled(
-                            ui,
-                            egui::Id::new("order_search"),
-                            &mut self.order_search,
-                            t("搜索单号、销售人员或号码"),
-                            false,
-                            FieldStyle::new().width(320.0),
-                        );
-                        ui.add_space(4.0);
-                        filter_button(ui, &mut self.order_filter, OrderFilter::All, t("全部"));
-                        filter_button(ui, &mut self.order_filter, OrderFilter::Open, t("未兑奖"));
-                        filter_button(ui, &mut self.order_filter, OrderFilter::Redeemed, t("已兑奖"));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(crate::tf!("共 {} 笔", self.filtered_orders().len()))
-                                    .size(11.5)
-                                    .color(MUTED),
-                            );
-                        });
-                    });
-                }
-                ui.add_space(12.0);
+                });
+                painter.line_segment(
+                    [
+                        Pos2::new(row.min.x, row.min.y + row_h - 0.5),
+                        Pos2::new(row.max.x, row.min.y + row_h - 0.5),
+                    ],
+                    Stroke::new(1.2_f32, Color32::from_rgb(190, 195, 202)),
+                );
+                paint_search_icon(
+                    &painter,
+                    Pos2::new(row.max.x - 15.0, row.min.y + row_h * 0.5 - 1.0),
+                    Color32::from_rgb(146, 152, 160),
+                    8.0,
+                );
+                ui.add_space(4.0);
+
+                // ---- 订单列表 ---------------------------------------------
                 let indices = self.filtered_order_indices();
-                // Snapshot the batch state: the row widgets below need it while
-                // the surrounding closure already holds `&mut self`.
-                let batch_mode = self.batch_mode;
-                let batch_selected = self.batch_selected.clone();
-                let mut toggle_all = false;
-                let mut leave_batch = false;
-                let mut ask_delete = false;
-                let mut enter_batch = false;
-                let mut all_ticked = false;
-                if batch_mode {
-                    let total = indices.len();
-                    let ticked_any = indices
-                        .iter()
-                        .filter(|index| batch_selected.contains(*index))
-                        .count();
-                    all_ticked = total > 0 && ticked_any == total;
-                    ui.horizontal(|ui| {
-                        if batch_check(ui, all_ticked) {
-                            toggle_all = true;
-                        }
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(if all_ticked { t("取消全选") } else { t("全选") })
-                                        .size(11.5)
-                                        .strong()
-                                        .color(INK),
-                                )
-                                .frame(false),
-                            )
-                            .clicked()
-                        {
-                            toggle_all = true;
-                        }
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(crate::tf!("已选 {ticked_any} 笔", ticked_any))
-                                .size(11.0)
-                                .color(MUTED),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let ready = ticked_any > 0;
-                            let delete_button = ui.add(
-                                egui::Button::new(
-                                    RichText::new(crate::tf!("删除 {ticked_any} 笔", ticked_any))
-                                        .size(11.5)
-                                        .strong()
-                                        .color(if ready { Color32::WHITE } else { MUTED }),
-                                )
-                                .fill(if ready {
-                                    CORAL
-                                } else {
-                                    Color32::from_rgb(238, 236, 230)
-                                })
-                                .corner_radius(7.0)
-                                .min_size(Vec2::new(88.0, 30.0)),
-                            );
-                            if ready && delete_button.clicked() {
-                                ask_delete = true;
-                            }
-                            if ui
-                                .add(
-                                    egui::Button::new(RichText::new(t("取消")).size(11.5).color(INK))
-                                        .fill(Color32::from_rgb(240, 239, 233))
-                                        .corner_radius(7.0)
-                                        .min_size(Vec2::new(58.0, 30.0)),
-                                )
-                                .clicked()
-                            {
-                                leave_batch = true;
-                            }
-                        });
-                    });
-                } else {
-                    ui.horizontal(|ui| {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(t("删除订单")).size(11.0).color(CORAL),
-                                    )
-                                    .fill(SURFACE)
-                                    .stroke(Stroke::new(1.0_f32, CORAL.gamma_multiply(0.45)))
-                                    .corner_radius(7.0)
-                                    .min_size(Vec2::new(74.0, 28.0)),
-                                )
-                                .clicked()
-                            {
-                                enter_batch = true;
-                            }
-                        });
-                    });
-                }
-                if toggle_all {
-                    for index in &indices {
-                        if all_ticked {
-                            self.batch_selected.remove(index);
-                        } else {
-                            self.batch_selected.insert(*index);
-                        }
-                    }
-                }
-                if enter_batch {
-                    self.batch_mode = true;
-                    self.batch_selected.clear();
-                }
-                if leave_batch {
-                    self.batch_mode = false;
-                    self.batch_selected.clear();
-                }
-                if ask_delete {
-                    self.batch_confirm = true;
-                }
-                ui.add_space(10.0);
+                let mut view_index = None;
                 let mut edit_index = None;
                 let mut print_index = None;
-                if ui.available_width() < 620.0 {
-                    for index in indices {
-                        let order = &self.orders[index];
-                        let mut tick = false;
-                        let ticked_row = batch_mode && batch_selected.contains(&index);
-                        Frame::new()
-                            .fill(if ticked_row {
-                                Color32::from_rgb(252, 241, 236)
-                            } else {
-                                Color32::from_rgb(250, 249, 244)
-                            })
-                            .stroke(if ticked_row {
-                                Stroke::new(1.0_f32, CORAL.gamma_multiply(0.45))
-                            } else {
-                                Stroke::new(1.0_f32, BORDER)
-                            })
-                            .corner_radius(7.0)
-                            .inner_margin(Margin::symmetric(12, 10))
-                            .show(ui, |ui| {
-                                // 第一行：单号（左）+ 金额（右）。分开摆放，避免和状态、
-                                // 操作按钮挤在一行把销售员/日期压住、时间被截断。
-                                ui.horizontal(|ui| {
-                                    if batch_mode && batch_check(ui, batch_selected.contains(&index)) {
-                                        tick = true;
-                                    }
-                                    ui.label(
-                                        RichText::new(&order.id).size(12.5).strong().color(INK),
-                                    );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.label(
-                                            RichText::new(money(order.total))
-                                                .size(12.0)
-                                                .strong()
-                                                .color(if order.voided { MUTED } else { INK }),
-                                        );
-                                    });
-                                });
-                                // 第二行：销售员 · 落单时间，独占整行完整显示。
-                                ui.label(
-                                    RichText::new(format!("{} · {}", order.seller, order.date))
-                                        .size(10.5)
-                                        .color(MUTED),
-                                );
-                                // 第三行：号码（左）+ 状态与操作（右）。
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(
-                                            order
-                                                .tickets
-                                                .iter()
-                                                .map(|ticket| ticket.number.as_str())
-                                                .collect::<Vec<_>>()
-                                                .join(" · "),
-                                        )
-                                        .size(11.0)
-                                        .monospace()
-                                        .color(MUTED),
-                                    );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if !batch_mode {
-                                            if row_action(ui, t("查看"), BLUE) {
-                                                self.selected_order = Some(index);
-                                            }
-                                            if !order.voided {
-                                                if row_action(ui, t("修改"), TEAL) {
-                                                    edit_index = Some(index);
-                                                }
-                                                if row_action(ui, t("打印"), GOLD) {
-                                                    print_index = Some(index);
-                                                }
-                                            }
-                                        }
-                                        if order.voided {
-                                            voided_pill(ui);
-                                        } else {
-                                            status_pill(ui, order.redeemed);
-                                        }
-                                    });
-                                });
-                            });
-                        if tick {
-                            if batch_selected.contains(&index) {
-                                self.batch_selected.remove(&index);
-                            } else {
-                                self.batch_selected.insert(index);
-                            }
-                        }
-                        ui.add_space(8.0);
+                let mut delete_index = None;
+                for index in indices {
+                    let action = order_row_widget(ui, &self.orders[index]);
+                    match action {
+                        OrderRowAction::View => view_index = Some(index),
+                        OrderRowAction::Edit => edit_index = Some(index),
+                        OrderRowAction::Print => print_index = Some(index),
+                        OrderRowAction::Delete => delete_index = Some(index),
+                        OrderRowAction::None => {}
                     }
-                } else {
-                    // The checkbox column only exists in batch mode, and a grid's
-                    // column widths are cached under its id — hence the two ids.
-                    Grid::new(if batch_mode {
-                        "orders_table_batch"
-                    } else {
-                        "orders_table"
-                    })
-                        .num_columns(if batch_mode { 7 } else { 6 })
-                        .spacing([18.0, 12.0])
-                        .striped(true)
-                        .show(ui, |ui| {
-                            if batch_mode {
-                                table_header(ui, "");
-                            }
-                            table_header(ui, t("单号"));
-                            table_header(ui, t("销售人员"));
-                            table_header(ui, t("号码"));
-                            table_header(ui, t("金额"));
-                            table_header(ui, t("状态"));
-                            table_header(ui, t("操作"));
-                            ui.end_row();
-                            for index in indices {
-                                let order = &self.orders[index];
-                                if batch_mode {
-                                    if batch_check(ui, batch_selected.contains(&index)) {
-                                        if batch_selected.contains(&index) {
-                                            self.batch_selected.remove(&index);
-                                        } else {
-                                            self.batch_selected.insert(index);
-                                        }
-                                    }
-                                }
-                                ui.label(RichText::new(&order.id).size(12.0).strong().color(INK));
-                                ui.vertical(|ui| {
-                                    ui.label(RichText::new(&order.seller).size(11.5).color(INK));
-                                    ui.label(RichText::new(&order.date).size(10.0).color(MUTED));
-                                });
-                                ui.label(
-                                    RichText::new(
-                                        order
-                                            .tickets
-                                            .iter()
-                                            .map(|ticket| ticket.number.as_str())
-                                            .collect::<Vec<_>>()
-                                            .join(" · "),
-                                    )
-                                    .size(11.0)
-                                    .monospace(),
-                                );
-                                ui.label(
-                                    RichText::new(money(order.total))
-                                        .size(11.5)
-                                        .color(if order.voided { MUTED } else { INK }),
-                                );
-                                if order.voided {
-                                    voided_pill(ui);
-                                } else {
-                                    status_pill(ui, order.redeemed);
-                                }
-                                if batch_mode {
-                                    if batch_selected.contains(&index) {
-                                        ui.label(
-                                            RichText::new(t("已选中"))
-                                                .size(10.0)
-                                                .strong()
-                                                .color(CORAL),
-                                        );
-                                    } else {
-                                        // Empty cell keeps the column width stable.
-                                        ui.label(RichText::new(" ").size(10.0));
-                                    }
-                                } else {
-                                    if row_action(ui, t("查看"), BLUE) {
-                                        self.selected_order = Some(index);
-                                    }
-                                    if !order.voided {
-                                        if row_action(ui, t("修改"), TEAL) {
-                                            edit_index = Some(index);
-                                        }
-                                        if row_action(ui, t("打印"), GOLD) {
-                                            print_index = Some(index);
-                                        }
-                                    }
-                                }
-                                ui.end_row();
-                            }
-                        });
+                    // 行与行之间的细分隔线。
+                    let y = ui.cursor().top();
+                    let left = ui.max_rect().left();
+                    let right = ui.max_rect().right();
+                    ui.painter()
+                        .hline(left..=right, y, Stroke::new(1.0_f32, ORDER_ROW_LINE));
                 }
-                if let Some(index) = print_index {
-                    self.request_print(index);
+                if let Some(index) = view_index {
+                    self.selected_order = Some(index);
                 }
                 if let Some(index) = edit_index {
                     if let Some(order) = self.orders.get(index) {
@@ -7631,51 +7381,42 @@ impl App {
                         self.editing_order = Some(index);
                     }
                 }
+                if let Some(index) = print_index {
+                    self.request_print(index);
+                }
+                if let Some(index) = delete_index {
+                    self.order_delete_confirm = Some(index);
+                }
                 if self.filtered_orders().is_empty() {
-                    ui.add_space(30.0);
+                    ui.add_space(40.0);
                     ui.vertical_centered(|ui| {
-                        ui.label(RichText::new(t("没有找到符合条件的订单")).color(MUTED));
+                        ui.label(
+                            RichText::new(t("没有找到符合条件的订单"))
+                                .size(13.0)
+                                .color(MUTED),
+                        );
                     });
+                    ui.add_space(20.0);
                 }
             });
-        self.batch_delete_window(ui.ctx());
+        self.order_delete_window(ui.ctx());
         ui.add_space(20.0);
     }
 
-    /// Guarded batch delete: the toolbar only opens this dialog, and nothing is
-    /// removed until the user confirms. Only rows visible under the current
-    /// filter are counted, so ticks made before a filter change cannot sneak in.
-    fn batch_delete_window(&mut self, ctx: &egui::Context) {
-        if !self.batch_confirm {
+    /// 单笔删除的二次确认：与旧批量删除共用同一套软删除规则（标 voided 留痕、
+    /// 记删除时间、不计入统计、随云同步），但只作用于这一笔订单。
+    fn order_delete_window(&mut self, ctx: &egui::Context) {
+        let Some(index) = self.order_delete_confirm else {
+            return;
+        };
+        let Some(order) = self.orders.get(index).cloned() else {
+            self.order_delete_confirm = None;
+            return;
+        };
+        if order.voided {
+            self.order_delete_confirm = None;
             return;
         }
-        let mut picked: Vec<usize> = self
-            .filtered_order_indices()
-            .into_iter()
-            .filter(|index| self.batch_selected.contains(index) && !self.orders[*index].voided)
-            .collect();
-        if picked.is_empty() {
-            self.batch_confirm = false;
-            return;
-        }
-        picked.sort_unstable();
-        let count = picked.len();
-        let amount: f64 = picked.iter().map(|index| self.orders[*index].total).sum();
-        let preview: Vec<String> = picked
-            .iter()
-            .take(3)
-            .map(|index| {
-                let order = &self.orders[*index];
-                crate::tf!(
-                    "{} · {} 项 · {}",
-                    order.id,
-                    order.tickets.len(),
-                    money(order.total)
-                )
-            })
-            .collect();
-        let rest = count.saturating_sub(preview.len());
-
         let mut open = true;
         let mut confirmed = false;
         let mut cancelled = false;
@@ -7687,16 +7428,10 @@ impl App {
             .show(ctx, |ui| {
                 ui.set_width(300.0);
                 ui.label(
-                    RichText::new(crate::tf!("确定删除选中的 {count} 笔落单？", count))
+                    RichText::new(t("确定删除这笔落单？"))
                         .size(14.5)
                         .strong()
                         .color(INK),
-                );
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(t("删除后订单仍留在列表里显示「已删除」，但不计入销售额、佣金与汇总。"))
-                        .size(10.5)
-                        .color(MUTED),
                 );
                 ui.add_space(8.0);
                 Frame::new()
@@ -7704,25 +7439,27 @@ impl App {
                     .corner_radius(7.0)
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
-                        for line in &preview {
-                            ui.label(RichText::new(line).size(11.5).monospace().color(INK));
-                        }
-                        if rest > 0 {
-                            ui.label(
-                                RichText::new(crate::tf!("… 等共 {count} 笔", count))
-                                    .size(11.0)
-                                    .color(MUTED),
-                            );
-                        }
-                        ui.add_space(4.0);
                         ui.label(
-                            RichText::new(crate::tf!("合计金额 {}", money(amount)))
-                                .size(11.5)
-                                .strong()
-                                .color(INK),
+                            RichText::new(crate::tf!(
+                                "{} · {} 项 · {}",
+                                order_no(&order),
+                                order.tickets.len(),
+                                money(order.total)
+                            ))
+                            .size(11.5)
+                            .monospace()
+                            .color(INK),
                         );
+                        ui.add_space(2.0);
+                        ui.label(RichText::new(&order.date).size(11.0).color(MUTED));
                     });
                 ui.add_space(8.0);
+                ui.label(
+                    RichText::new(t("删除后订单仍留在列表里显示「已删除」，但不计入销售额、佣金与汇总。"))
+                        .size(10.5)
+                        .color(MUTED),
+                );
+                ui.add_space(6.0);
                 ui.label(
                     RichText::new(t("已删除的订单会留在列表留痕，不计入统计且不能恢复。"))
                         .size(11.0)
@@ -7746,7 +7483,7 @@ impl App {
                         .add_sized(
                             [button_width, 34.0],
                             egui::Button::new(
-                                RichText::new(crate::tf!("确认删除 {count} 笔", count))
+                                RichText::new(t("确认删除"))
                                     .size(12.5)
                                     .strong()
                                     .color(Color32::WHITE),
@@ -7760,22 +7497,22 @@ impl App {
                     }
                 });
             });
-
         if confirmed {
-            // 软删除：订单留在列表里留痕，标 voided，不计入统计且不推硬删除墓碑。
-            for index in &picked {
-                if let Some(order) = self.orders.get_mut(*index) {
-                    order.voided = true;
-                }
+            // 软删除：订单留在列表里留痕，标 voided 并记下删除时刻，
+            // 不计入统计且不推硬删除墓碑。
+            if let Some(order) = self.orders.get_mut(index) {
+                mark_order_voided(order, now_local_seconds());
             }
-            self.toast = Some(crate::tf!("已删除 {count} 笔落单（可在列表中查看）", count));
-            self.selected_order = None;
-            self.editing_order = None;
-            self.batch_selected.clear();
-            self.batch_mode = false;
-            self.batch_confirm = false;
+            self.toast = Some(t("已删除落单（可在列表中查看）").to_owned());
+            if self.selected_order == Some(index) {
+                self.selected_order = None;
+            }
+            if self.editing_order == Some(index) {
+                self.editing_order = None;
+            }
+            self.order_delete_confirm = None;
         } else if cancelled || !open {
-            self.batch_confirm = false;
+            self.order_delete_confirm = None;
         }
     }
 
@@ -10009,8 +9746,8 @@ impl App {
         );
         for order in &self.orders {
             let _ = connection.execute(
-                "INSERT INTO orders(id, date, seller, customer, total, commission, redeemed, voided, qr_token, ticket_no)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                "INSERT INTO orders(id, date, seller, customer, total, commission, redeemed, voided, qr_token, ticket_no, voided_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     order.id,
                     order.date,
@@ -10022,6 +9759,7 @@ impl App {
                     order.voided as i64,
                     order.qr_token,
                     order.ticket_no,
+                    order.voided_at,
                 ],
             );
             for ticket in &order.tickets {
@@ -10385,6 +10123,7 @@ fn record_sync_changes(
                 "voided": order.voided as i64,
                 "qr_token": order.qr_token,
                 "ticket_no": order.ticket_no,
+                "voided_at": order.voided_at,
                 "updated_at": now,
             }),
         );
@@ -10447,6 +10186,7 @@ fn record_sync_changes(
                 "voided": old.voided as i64,
                 "qr_token": old.qr_token,
                 "ticket_no": old.ticket_no,
+                "voided_at": old.voided_at,
                 "updated_at": now,
                 "deleted": 1,
             }),
@@ -10756,7 +10496,8 @@ fn rules_json(rules: &Rules) -> String {
 /// 3: 软删除（orders.voided）
 /// 4: 落单二维码令牌（orders.qr_token），可扫码反查订单中奖情况
 /// 5: 随机订单编号（orders.ticket_no），落单时生成、展示并云同步
-const SCHEMA_VERSION: i64 = 5;
+/// 6: 删除时间（orders.voided_at），落单记录显示「次单已删除 MM/DD HH:MM」
+const SCHEMA_VERSION: i64 = 6;
 
 fn init_schema(connection: &Connection) {
     // WAL keeps the (now rare) rewrite off the render thread's critical path:
@@ -10777,7 +10518,8 @@ fn init_schema(connection: &Connection) {
             redeemed INTEGER NOT NULL,
             voided INTEGER NOT NULL DEFAULT 0,
             qr_token TEXT NOT NULL DEFAULT '',
-            ticket_no TEXT NOT NULL DEFAULT ''
+            ticket_no TEXT NOT NULL DEFAULT '',
+            voided_at TEXT NOT NULL DEFAULT ''
         );
         CREATE TABLE IF NOT EXISTS tickets(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -10915,6 +10657,10 @@ fn migrate(connection: &Connection) {
     if from < 5 {
         // 随机订单编号：老订单留空，展示时 order_no() 回退到派生值。
         ensure_column(connection, "orders", "ticket_no", "TEXT NOT NULL DEFAULT ''");
+    }
+    if from < 6 {
+        // 删除时间：老作废单留空，界面只显示「已删除」不带时间。
+        ensure_column(connection, "orders", "voided_at", "TEXT NOT NULL DEFAULT ''");
     }
     let _ = connection.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"));
     let _ = connection.execute_batch("COMMIT");
@@ -11321,9 +11067,7 @@ impl App {
         self.editing_order = None;
         self.print_order = None;
         self.user_edit = None;
-        self.batch_mode = false;
-        self.batch_selected.clear();
-        self.batch_confirm = false;
+        self.order_delete_confirm = None;
     }
 }
 
@@ -11442,44 +11186,24 @@ fn load_rules(connection: &Connection, rules: &mut Rules) {
 }
 
 fn load_orders(connection: &Connection, orders: &mut Vec<Order>) {
-    let has_voided = table_has_column(connection, "orders", "voided");
-    let has_token = table_has_column(connection, "orders", "qr_token");
-    let has_ticket = table_has_column(connection, "orders", "ticket_no");
-    let select = match (has_voided, has_token, has_ticket) {
-        (true, true, true) => {
-            "SELECT id, date, seller, customer, total, commission, redeemed, voided, qr_token, ticket_no
-             FROM orders ORDER BY rowid DESC"
-        }
-        (true, true, false) => {
-            "SELECT id, date, seller, customer, total, commission, redeemed, voided, qr_token, ''
-             FROM orders ORDER BY rowid DESC"
-        }
-        (true, false, true) => {
-            "SELECT id, date, seller, customer, total, commission, redeemed, voided, '', ticket_no
-             FROM orders ORDER BY rowid DESC"
-        }
-        (true, false, false) => {
-            "SELECT id, date, seller, customer, total, commission, redeemed, voided, '', ''
-             FROM orders ORDER BY rowid DESC"
-        }
-        (false, true, true) => {
-            "SELECT id, date, seller, customer, total, commission, redeemed, 0, qr_token, ticket_no
-             FROM orders ORDER BY rowid DESC"
-        }
-        (false, true, false) => {
-            "SELECT id, date, seller, customer, total, commission, redeemed, 0, qr_token, ''
-             FROM orders ORDER BY rowid DESC"
-        }
-        (false, false, true) => {
-            "SELECT id, date, seller, customer, total, commission, redeemed, 0, '', ticket_no
-             FROM orders ORDER BY rowid DESC"
-        }
-        (false, false, false) => {
-            "SELECT id, date, seller, customer, total, commission, redeemed, 0, '', ''
-             FROM orders ORDER BY rowid DESC"
+    // 老库可能缺后加的列（voided / qr_token / ticket_no / voided_at）：
+    // 缺哪列就用对应的默认值顶替，不必为每种组合写一条 SQL。
+    let col = |name: &str, fallback: &str| -> String {
+        if table_has_column(connection, "orders", name) {
+            name.to_owned()
+        } else {
+            fallback.to_owned()
         }
     };
-    let mut statement = connection.prepare(select).ok();
+    let select = format!(
+        "SELECT id, date, seller, customer, total, commission, redeemed, {}, {}, {}, {}
+         FROM orders ORDER BY rowid DESC",
+        col("voided", "0"),
+        col("qr_token", "''"),
+        col("ticket_no", "''"),
+        col("voided_at", "''"),
+    );
+    let mut statement = connection.prepare(&select).ok();
     let Some(statement) = statement.as_mut() else {
         return;
     };
@@ -11496,13 +11220,26 @@ fn load_orders(connection: &Connection, orders: &mut Vec<Order>) {
                 row.get::<_, i64>(7)? != 0,
                 row.get::<_, String>(8).unwrap_or_default(),
                 row.get::<_, String>(9).unwrap_or_default(),
+                row.get::<_, String>(10).unwrap_or_default(),
             ))
         })
         .ok();
     let Some(rows) = rows else { return };
     let mut loaded = Vec::new();
     for row in rows.flatten() {
-        let (id, date, seller, customer, total, commission, redeemed, voided, qr_token, ticket_no) = row;
+        let (
+            id,
+            date,
+            seller,
+            customer,
+            total,
+            commission,
+            redeemed,
+            voided,
+            qr_token,
+            ticket_no,
+            voided_at,
+        ) = row;
         let tickets = load_tickets(connection, &id);
         loaded.push(Order {
             id,
@@ -11516,6 +11253,7 @@ fn load_orders(connection: &Connection, orders: &mut Vec<Order>) {
             qr_token,
             ticket_no,
             voided,
+            voided_at,
         });
     }
     if !loaded.is_empty() {
@@ -12059,12 +11797,20 @@ impl eframe::App for App {
                     .show(ctx, |ui| self.sidebar(ui));
             }
 
+            // 落单记录参考图是整页纯白无外边距：中央面板直接铺白，由页面自己留边。
+            let orders_full_bleed = self.page == Page::Orders;
             egui::CentralPanel::default()
-                .frame(Frame::new().fill(BG).inner_margin(if mobile {
-                    Margin::symmetric(14, 10)
-                } else {
-                    Margin::symmetric(22, 18)
-                }))
+                .frame(
+                    Frame::new()
+                        .fill(if orders_full_bleed { SURFACE } else { BG })
+                        .inner_margin(if orders_full_bleed {
+                            Margin::same(0)
+                        } else if mobile {
+                            Margin::symmetric(14, 10)
+                        } else {
+                            Margin::symmetric(22, 18)
+                        }),
+                )
                 .show(ctx, |ui| {
                     self.top_bar(ui);
                     self.toast(ui);
@@ -12174,6 +11920,44 @@ impl eframe::App for App {
     }
 }
 
+/// Dev-only 截图素材：与落单记录参考图一致的 6 笔演示订单。
+#[cfg(not(target_os = "android"))]
+fn demo_order_rows() -> Vec<Order> {
+    let mk = |ticket_no: &str,
+              date: &str,
+              seller: &str,
+              total: f64,
+              voided_at: &str|
+     -> Order {
+        Order {
+            id: format!("demo-{ticket_no}"),
+            date: date.to_owned(),
+            seller: seller.to_owned(),
+            customer: "散客".to_owned(),
+            tickets: vec![Ticket {
+                kind: TicketKind::TwoDigit,
+                number: "13".to_owned(),
+                quantity: 2,
+            }],
+            total,
+            commission: total * 0.05,
+            redeemed: false,
+            qr_token: String::new(),
+            ticket_no: ticket_no.to_owned(),
+            voided: !voided_at.is_empty(),
+            voided_at: voided_at.to_owned(),
+        }
+    };
+    vec![
+        mk("e797579680141", "2026-12-18 15:41:20", "主号 管理员三标", 131.0, ""),
+        mk("Y797579333034", "2026-12-18 15:35:32", "主号 管理员三标", 0.75, "12/18 15:35"),
+        mk("v797526945353", "2026-12-18 01:02:25", "主号 管理员三标", 0.75, "12/18 01:03"),
+        mk("X797526599848", "2026-12-18 00:56:39", "主号 管理员三标", 2.0, "12/18 00:58"),
+        mk("z797450903327", "2026-12-17 03:55:02", "鸿哥", 37.5, ""),
+        mk("q797450863344", "2026-12-17 03:54:22", "鸿哥", 8.0, ""),
+    ]
+}
+
 fn seed_orders(rules: &Rules) -> Vec<Order> {
     let mut orders = Vec::new();
     let seeds = vec![
@@ -12279,6 +12063,7 @@ fn seed_orders(rules: &Rules) -> Vec<Order> {
             qr_token: String::new(),
             ticket_no: String::new(),
             voided: false,
+            voided_at: String::new(),
         });
     }
     orders
@@ -12661,55 +12446,175 @@ fn avatar(ui: &mut egui::Ui, name: &str, color: Color32) {
     );
 }
 
-/// A 17 pt square tick box with a 30 pt hit area, drawn by hand: the stock
-/// `Checkbox` is too small to hit reliably on a phone.
-/// 表格行内的文字动作（查看 / 修改 / 打印）。
-///
-/// 纯文字链接在手机上只有十来像素高，手指和 `input tap` 都常常打不中。这里
-/// 画一个不可见的 34×30 命中区、文字照旧居中，视觉没变但点得准。
-fn row_action(ui: &mut egui::Ui, label: &str, color: Color32) -> bool {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(34.0, 30.0), Sense::click());
-    let text_color = if response.hovered() { color.gamma_multiply(0.8) } else { color };
-    ui.painter().text(
+/// 落单记录行内按钮触发的动作。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OrderRowAction {
+    None,
+    View,
+    Edit,
+    Print,
+    Delete,
+}
+
+/// 落单记录的一行：左侧编号 / 时间 / 销售员（绿色）/ 删除时间（红色，仅已删除）/
+/// 金额（橙色），右侧 2×2 彩色按钮（查看 / 修改 / 打印 / 删除）；已删除的单只在
+/// 右列留一个「查看」按钮。整行白底，行间用细线分隔。
+fn order_row_widget(ui: &mut egui::Ui, order: &Order) -> OrderRowAction {
+    let mut action = OrderRowAction::None;
+    let btn_w = 86.0_f32;
+    let btn_h = 34.0_f32;
+    let gap = 8.0_f32;
+    let grid_w = btn_w * 2.0 + gap;
+    let grid_h = btn_h * 2.0 + gap;
+    Frame::new()
+        .fill(SURFACE)
+        .inner_margin(Margin {
+            left: 0,
+            right: 0,
+            top: 14,
+            bottom: 14,
+        })
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.label(
+                        RichText::new(order_no(order))
+                            .size(16.0)
+                            .strong()
+                            .color(INK),
+                    );
+                    ui.label(RichText::new(&order.date).size(12.5).color(INK));
+                    ui.label(
+                        RichText::new(&order.seller)
+                            .size(12.5)
+                            .color(ORDER_SELLER_GREEN),
+                    );
+                    if order.voided {
+                        let line = if order.voided_at.is_empty() {
+                            t("已删除").to_owned()
+                        } else {
+                            crate::tf!("次单已删除 {}", order.voided_at)
+                        };
+                        ui.label(RichText::new(line).size(12.5).color(ORDER_DELETED_RED));
+                    }
+                    ui.add_space(1.0);
+                    ui.label(
+                        RichText::new(format!("$ {:.2}", order.total))
+                            .size(17.0)
+                            .color(ORDER_AMOUNT_ORANGE),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(grid_w, grid_h),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(gap, gap);
+                            if order.voided {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(btn_w + gap);
+                                    if order_action_button(
+                                        ui,
+                                        t("查看"),
+                                        ORDER_BTN_BLUE,
+                                        btn_w,
+                                        btn_h,
+                                    ) {
+                                        action = OrderRowAction::View;
+                                    }
+                                });
+                            } else {
+                                ui.horizontal(|ui| {
+                                    if order_action_button(
+                                        ui,
+                                        t("查看"),
+                                        ORDER_BTN_BLUE,
+                                        btn_w,
+                                        btn_h,
+                                    ) {
+                                        action = OrderRowAction::View;
+                                    }
+                                    if order_action_button(
+                                        ui,
+                                        t("修改"),
+                                        ORDER_BTN_ORANGE,
+                                        btn_w,
+                                        btn_h,
+                                    ) {
+                                        action = OrderRowAction::Edit;
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    if order_action_button(
+                                        ui,
+                                        t("打印"),
+                                        ORDER_BTN_GREEN,
+                                        btn_w,
+                                        btn_h,
+                                    ) {
+                                        action = OrderRowAction::Print;
+                                    }
+                                    if order_action_button(
+                                        ui,
+                                        t("删除"),
+                                        ORDER_BTN_RED,
+                                        btn_w,
+                                        btn_h,
+                                    ) {
+                                        action = OrderRowAction::Delete;
+                                    }
+                                });
+                            }
+                        },
+                    );
+                });
+            });
+        });
+    action
+}
+
+/// 落单记录行内的彩色圆角按钮（白字、轻微底部投影，对照参考截图）。
+fn order_action_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    color: Color32,
+    width: f32,
+    height: f32,
+) -> bool {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let fill = if response.hovered() {
+        color.gamma_multiply(0.88)
+    } else {
+        color
+    };
+    let painter = ui.painter();
+    let shadow = Rect::from_min_size(rect.min + Vec2::new(0.0, 1.5), rect.size());
+    painter.rect_filled(shadow, 5.0, Color32::from_rgba_unmultiplied(0, 0, 0, 26));
+    painter.rect_filled(rect, 5.0, fill);
+    painter.text(
         rect.center(),
         Align2::CENTER_CENTER,
         label,
-        FontId::proportional(10.5),
-        text_color,
+        FontId::proportional(13.5),
+        Color32::WHITE,
     );
     response.clicked()
 }
 
-fn batch_check(ui: &mut egui::Ui, checked: bool) -> bool {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
-    let box_rect = Rect::from_center_size(rect.center(), Vec2::splat(17.0));
-    let fill = if checked { CORAL } else { Color32::WHITE };
-    let stroke = if checked {
-        Stroke::new(1.4_f32, CORAL)
-    } else {
-        Stroke::new(1.2_f32, BORDER.gamma_multiply(1.15))
-    };
-    ui.painter()
-        .rect(box_rect, 4.0, fill, stroke, egui::StrokeKind::Inside);
-    if checked {
-        let painter = ui.painter();
-        let center = box_rect.center();
-        painter.line_segment(
-            [
-                center + Vec2::new(-4.2, 0.2),
-                center + Vec2::new(-1.2, 3.2),
-            ],
-            Stroke::new(1.9_f32, Color32::WHITE),
-        );
-        painter.line_segment(
-            [
-                center + Vec2::new(-1.2, 3.2),
-                center + Vec2::new(4.4, -3.2),
-            ],
-            Stroke::new(1.9_f32, Color32::WHITE),
-        );
-    }
-    response.clicked()
+/// 落单记录搜索栏右侧的放大镜图标。
+fn paint_search_icon(painter: &egui::Painter, center: Pos2, color: Color32, size: f32) {
+    let r = size * 0.62;
+    let lens = center + Vec2::new(-size * 0.14, -size * 0.14);
+    painter.circle_stroke(lens, r, Stroke::new(1.7_f32, color));
+    let dir = Vec2::new(0.7071, 0.7071);
+    painter.line_segment(
+        [
+            lens + dir * (r * 0.78),
+            lens + dir * (r + size * 0.55),
+        ],
+        Stroke::new(2.0_f32, color),
+    );
 }
 
 fn status_pill(ui: &mut egui::Ui, redeemed: bool) {
@@ -12725,26 +12630,6 @@ fn status_pill(ui: &mut egui::Ui, redeemed: bool) {
         .show(ui, |ui| {
             ui.label(RichText::new(text).size(9.5).strong().color(color));
         });
-}
-
-/// 作废单的「已删除」状态：留在列表留痕，灰底红字，和兑奖状态并列显示。
-fn voided_pill(ui: &mut egui::Ui) {
-    Frame::new()
-        .fill(Color32::from_rgb(232, 232, 232))
-        .corner_radius(10.0)
-        .inner_margin(Margin::symmetric(8, 3))
-        .show(ui, |ui| {
-            ui.label(RichText::new(t("已删除")).size(9.5).strong().color(Color32::from_rgb(120, 120, 120)));
-        });
-}
-
-fn filter_button(ui: &mut egui::Ui, current: &mut OrderFilter, value: OrderFilter, label: &str) {
-    if ui
-        .selectable_label(*current == value, RichText::new(label).size(11.0))
-        .clicked()
-    {
-        *current = value;
-    }
 }
 
 fn field_label(ui: &mut egui::Ui, text: &str) {
@@ -14808,6 +14693,23 @@ fn local_time_secs_string() -> String {
     local_time_secs_from_seconds(now_local_seconds())
 }
 
+/// 落单记录里「次单已删除」用的短时间：`MM/DD HH:MM`（如 `12/18 15:35`）。
+fn local_month_day_time(seconds: i64) -> String {
+    let days = seconds.div_euclid(86_400);
+    let (_, month, day) = civil_from_days(days);
+    let within = seconds.rem_euclid(86_400);
+    let hour = within / 3_600;
+    let minute = (within % 3_600) / 60;
+    format!("{month:02}/{day:02} {hour:02}:{minute:02}")
+}
+
+/// 软删除一笔订单：标作废并记下删除时刻（`MM/DD HH:MM`），列表里据此显示
+/// 「次单已删除 …」。
+fn mark_order_voided(order: &mut Order, now_seconds: i64) {
+    order.voided = true;
+    order.voided_at = local_month_day_time(now_seconds);
+}
+
 fn now_local_seconds() -> i64 {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -16568,6 +16470,7 @@ mod persist_tests {
             qr_token: String::new(),
             ticket_no: String::new(),
             voided: false,
+            voided_at: String::new(),
         }
     }
 
@@ -17070,6 +16973,7 @@ mod receipt_tests {
             qr_token: String::new(),
             ticket_no: String::new(),
             voided: false,
+            voided_at: String::new(),
         }
     }
 
@@ -18024,6 +17928,7 @@ mod people_sales_tests {
             qr_token: String::new(),
             ticket_no: String::new(),
             voided: false,
+            voided_at: String::new(),
         }
     }
 
@@ -18141,6 +18046,7 @@ mod voided_order_tests {
             qr_token: String::new(),
             ticket_no: String::new(),
             voided,
+            voided_at: String::new(),
         }
     }
 
@@ -18174,6 +18080,44 @@ mod voided_order_tests {
         load_orders(&connection, &mut loaded);
         assert_eq!(loaded.len(), 1);
         assert!(loaded[0].voided, "作废标记要能从本地库读回来");
+    }
+
+    #[test]
+    fn voided_at_and_ticket_no_round_trip_through_sqlite() {
+        let connection = mem_db();
+        connection
+            .execute(
+                "INSERT INTO orders(id, date, seller, customer, total, commission, redeemed, voided, qr_token, ticket_no, voided_at)
+                 VALUES ('127-2','2026-12-18 15:35:32','主号 管理员三标','散客',0.75,0.04,0,1,'tok','Y797579333034','12/18 15:35')",
+                [],
+            )
+            .unwrap();
+        let mut loaded = Vec::new();
+        load_orders(&connection, &mut loaded);
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded[0].voided);
+        assert_eq!(loaded[0].voided_at, "12/18 15:35");
+        assert_eq!(loaded[0].ticket_no, "Y797579333034");
+        assert_eq!(loaded[0].qr_token, "tok");
+    }
+
+    #[test]
+    fn local_month_day_time_formats_like_reference() {
+        // 2026-12-18 15:35:00（UTC+8，函数入参为本地秒）
+        assert_eq!(local_month_day_time(1_797_608_100), "12/18 15:35");
+        // 2026-12-18 01:03:00（UTC+8）
+        assert_eq!(local_month_day_time(1_797_555_780), "12/18 01:03");
+    }
+
+    #[test]
+    fn marking_an_order_voided_records_the_delete_stamp() {
+        let mut order = order("127-0193", 2.5, false);
+        mark_order_voided(&mut order, 1_797_608_100);
+        assert!(order.voided);
+        assert_eq!(order.voided_at, "12/18 15:35");
+        // 再次标记会刷新时间，但始终保持 MM/DD HH:MM 格式。
+        mark_order_voided(&mut order, 1_797_555_780);
+        assert_eq!(order.voided_at, "12/18 01:03");
     }
 
     #[test]

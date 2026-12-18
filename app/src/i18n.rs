@@ -109,6 +109,12 @@ macro_rules! tf {
 
 fn table(zh: &str) -> Option<(&'static str, &'static str)> {
     match zh {
+        "落单记录››" => Some(("Orders››", "Registros››")),
+        "输入单号" => Some(("Enter order no.", "Ingrese n.º de pedido")),
+        "次单已删除 {}" => Some(("Sub-order deleted {}", "Subpedido eliminado {}")),
+        "确认删除" => Some(("Confirm Delete", "Confirmar eliminación")),
+        "确定删除这笔落单？" => Some(("Delete this order?", "¿Eliminar este pedido?")),
+        "已删除落单（可在列表中查看）" => Some(("Order deleted (see list)", "Pedido eliminado (ver lista)")),
         "粘贴号码" => Some(("Paste numbers", "Pegar números")),
         "号码 - 数量" => Some(("Number - Qty", "Número - Cantidad")),
         "数量 - 号码" => Some(("Qty - Number", "Cantidad - Número")),
@@ -1005,4 +1011,10 @@ const ALL_KEYS: &[&str] = &[
     "剪贴板为空",
     "没有可识别的号码",
     "{} 个号码 · {} 张",
+    "落单记录››",
+    "输入单号",
+    "次单已删除 {}",
+    "确认删除",
+    "确定删除这笔落单？",
+    "已删除落单（可在列表中查看）",
 ];
