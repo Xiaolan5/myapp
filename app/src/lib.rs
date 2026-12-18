@@ -1766,6 +1766,16 @@ fn persisted_state_unchanged(
         && last.stores.as_slice() == stores
 }
 
+/// 电子单预览要显示的已保存订单快照：点电子单会先完成落单，再把这张单的
+/// 编号、时间、二维码载荷与号码列表定格到预览页上。
+#[derive(Clone)]
+struct SlipData {
+    number: String,
+    pedido: String,
+    payload: String,
+    tickets: Vec<Ticket>,
+}
+
 struct App {
     page: Page,
     rules: Rules,
@@ -1794,8 +1804,8 @@ struct App {
     remark_open: bool,
     /// 「电子单」整页预览：打开后盖住整个界面，顶部有返回与分享。
     draft_slip_open: bool,
-    /// 电子单上的落单时间（Pedido），打开预览时定格，避免每秒跳变。
-    slip_pedido: String,
+    /// 电子单展示的订单内容（点电子单时先落单再定格）。
+    slip_data: Option<SlipData>,
     /// 分享电子单：请求截屏 → 裁出票据区域 → 保存 PNG → 调系统分享。
     slip_share_pending: bool,
     slip_share_waiting: bool,
@@ -2452,7 +2462,7 @@ impl App {
             order_remark: String::new(),
             remark_open: false,
             draft_slip_open: std::env::args().any(|arg| arg == "--slip-open"),
-            slip_pedido: format!("{} {}", local_date_string(), local_time_secs_string()),
+            slip_data: None,
             slip_share_pending: std::env::args().any(|arg| arg == "--slip-share"),
             slip_share_waiting: false,
             slip_receipt_rect: None,
@@ -2545,6 +2555,21 @@ impl App {
         if app.page == Page::NewOrder && app.draft_ticket_no.is_empty() {
             app.draft_ticket_no = new_ticket_no();
         }
+        // 截图 harness 的 --slip-open：用草稿直接铺一张电子单预览（不走落单写库）。
+        if app.draft_slip_open {
+            let number = app.draft_ticket_no.clone();
+            let pedido = format!("{} {}", local_date_string(), local_time_secs_string());
+            let payload = format!(
+                "SANBIAO:{number}:{:016x}",
+                fnv64(format!("draft|{number}|{pedido}").as_bytes())
+            );
+            app.slip_data = Some(SlipData {
+                number,
+                pedido,
+                payload,
+                tickets: app.draft_tickets.clone(),
+            });
+        }
         // 把启动读到的语言写入线程局部，首帧绘制前所有 t() 调用就已是正确语言。
         i18n::set_current(language);
         // 启动时先预热一条到云端的 TLS 连接：用户填账号密码的几秒里
@@ -2583,6 +2608,19 @@ impl App {
                 app.readonly_reason = readonly;
                 app.harness_page = None;
             }
+        }
+        // 桌面验证用：模拟点击「电子单」——先落单保存，再打开预览。
+        // 本机未设锁单时间时临时设一个今晚的期限，让落单窗口处于开放状态。
+        #[cfg(not(target_os = "android"))]
+        if app.current_user.is_some()
+            && app.page == Page::NewOrder
+            && std::env::args().any(|arg| arg == "--slip-save")
+            && !app.draft_tickets.is_empty()
+        {
+            if app.rules.order_lock_at.is_empty() {
+                app.rules.order_lock_at = format!("{} 23:59:59", local_date_string());
+            }
+            app.open_draft_slip();
         }
         app
     }
@@ -2757,6 +2795,7 @@ impl App {
         self.drawer_open = false;
         self.remark_open = false;
         self.draft_slip_open = false;
+        self.slip_data = None;
         self.slip_share_pending = false;
         self.slip_share_waiting = false;
         self.paste_open = false;
@@ -5510,7 +5549,7 @@ impl App {
             } else if self.draft_tickets.is_empty() {
                 self.toast = Some(t("请先添加号码").to_owned());
             } else {
-                self.save_order();
+                let _ = self.save_order();
             }
         }
         if ui
@@ -5658,14 +5697,22 @@ impl App {
         }
     }
 
-    /// 打开「电子单」整页预览：定格落单时间、收起键盘，并给本单生成一个
-    /// 预览用二维码载荷（单号 + 由单号派生的令牌，落单前不落库）。
+    /// 打开「电子单」整页预览：先按落单按钮同一条路径保存订单（落单记录
+    /// 里立刻能查到），再把这张已落库订单的编号/时间/二维码定格到预览页。
     fn open_draft_slip(&mut self) {
         if self.draft_tickets.is_empty() {
             self.toast = Some(t("本单还没有号码").to_owned());
             return;
         }
-        self.slip_pedido = format!("{} {}", local_date_string(), local_time_secs_string());
+        let Some(order) = self.save_order() else {
+            return;
+        };
+        self.slip_data = Some(SlipData {
+            number: order_no(&order),
+            pedido: order.date.clone(),
+            payload: order_qr_payload(&order),
+            tickets: order.tickets.clone(),
+        });
         self.draft_slip_open = true;
         self.slip_share_pending = false;
         self.slip_share_waiting = false;
@@ -5673,19 +5720,12 @@ impl App {
         self.focus_epoch = self.focus_epoch.wrapping_add(1);
     }
 
-    /// 电子单预览里的二维码内容：与正式票据同格式，单号取当前草稿编号。
-    fn draft_slip_payload(&self) -> String {
-        let no = if self.draft_ticket_no.is_empty() {
-            "DRAFT".to_owned()
-        } else {
-            self.draft_ticket_no.clone()
-        };
-        let token = format!("{:016x}", fnv64(format!("draft|{no}|{}", self.slip_pedido).as_bytes()));
-        format!("SANBIAO:{no}:{token}")
-    }
-
     /// 电子单整页：蓝色顶栏（返回 / 分享）+ 白底 + 居中票据，1:1 还原参考图。
     fn draft_slip_page(&mut self, ctx: &egui::Context) {
+        let Some(slip) = self.slip_data.clone() else {
+            self.draft_slip_open = false;
+            return;
+        };
         let screen = ctx.screen_rect();
         egui::CentralPanel::default()
             .frame(Frame::new().fill(Color32::WHITE).inner_margin(Margin::same(0)))
@@ -5704,6 +5744,7 @@ impl App {
                     .clicked()
                 {
                     self.draft_slip_open = false;
+                    self.slip_data = None;
                     self.slip_share_pending = false;
                     self.slip_share_waiting = false;
                 }
@@ -5740,7 +5781,7 @@ impl App {
                 let body_top = bar.bottom();
                 let body_h = rect.bottom() - body_top;
                 let base_w = 341.0_f32;
-                let row_count = self.draft_tickets.len().max(1) as f32;
+                let row_count = slip.tickets.len().max(1) as f32;
                 let last_row_y = 293.0 + (row_count - 1.0) * 30.0;
                 let base_h = last_row_y + 535.0;
                 let width_scale = (avail_w * 0.66).min(360.0) / base_w;
@@ -5810,10 +5851,10 @@ impl App {
                     INK,
                     Align2::CENTER_CENTER,
                 );
-                let number = if self.draft_ticket_no.is_empty() {
+                let number = if slip.number.is_empty() {
                     "—".to_owned()
                 } else {
-                    self.draft_ticket_no.clone()
+                    slip.number.clone()
                 };
                 text(
                     20.0,
@@ -5826,7 +5867,7 @@ impl App {
                 text(
                     20.0,
                     176.0,
-                    &format!("Pedido: {}", self.slip_pedido),
+                    &format!("Pedido: {}", slip.pedido),
                     19.0,
                     INK,
                     Align2::LEFT_CENTER,
@@ -5850,7 +5891,7 @@ impl App {
                 let mut total_qty = 0u32;
                 let mut total_money = 0.0_f64;
                 let mut row_y = 293.0;
-                for ticket in &self.draft_tickets {
+                for ticket in &slip.tickets {
                     let price = match ticket.kind {
                         TicketKind::TwoDigit => self.rules.price_two,
                         TicketKind::FourDigit => self.rules.price_four,
@@ -5915,7 +5956,7 @@ impl App {
                     paint_receipt_qr(
                         &p,
                         Rect::from_min_size(at(122.0, last_y + 121.0), Vec2::splat(px(96.0))),
-                        &self.draft_slip_payload(),
+                        &slip.payload,
                     );
                 }
                 let aviso_y = last_y + 95.0 + 152.0;
@@ -7024,7 +7065,7 @@ impl App {
             } else if self.draft_tickets.is_empty() {
                 self.toast = Some(t("请先添加号码").to_owned());
             } else {
-                self.save_order();
+                let _ = self.save_order();
             }
         }
 
@@ -7171,22 +7212,22 @@ impl App {
         sync_ime_host("");
     }
 
-    fn save_order(&mut self) {
+    fn save_order(&mut self) -> Option<Order> {
         // 管理员到期只读：即使某个 UI 入口漏过了禁用，也不能真的落单。
         if self.readonly_reason.is_some() {
             self.toast = Some(t("账号已到期，当前为只读模式，不能落单").to_owned());
-            return;
+            return None;
         }
         // 管理员设置的锁单时刻是唯一权威：仅在开设的窗口内可落单。
         if let Some(reason) = ordering_block_reason(&self.rules, self.now_seconds()) {
             self.toast = Some(crate::tf!("{reason}，不能落单", reason));
-            return;
+            return None;
         }
         // 号码可能在锁单前已加入草稿，保存前再拦一道。
         if let Some(number) = first_locked_ticket(&self.rules, &self.draft_tickets) {
             let number = number.to_owned();
             self.toast = Some(crate::tf!("号码 {number} 已锁定，不能落单", number));
-            return;
+            return None;
         }
         let total_by_kind = |kind: TicketKind| -> u32 {
             self.draft_tickets
@@ -7199,7 +7240,7 @@ impl App {
             || total_by_kind(TicketKind::FourDigit) > self.rules.limit_four
         {
             self.toast = Some(t("订单数量超过设置中的限购数量").to_owned());
-            return;
+            return None;
         }
         let total = self.draft_total();
         let id = next_order_id(&self.orders);
@@ -7226,11 +7267,12 @@ impl App {
         };
         // 落单成功后为新一单预生成下一个编号，落单页顶部立即展示。
         self.draft_ticket_no = new_ticket_no();
-        self.orders.insert(0, order);
+        self.orders.insert(0, order.clone());
         for cell in &mut self.full_grid {
             cell.clear();
         }
         self.toast = Some(t("落单已保存").to_owned());
+        Some(order)
     }
 
     fn orders_page(&mut self, ui: &mut egui::Ui) {
