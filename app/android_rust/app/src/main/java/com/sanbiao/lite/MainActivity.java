@@ -517,6 +517,42 @@ public class MainActivity extends NativeActivity {
         });
     }
 
+    /**
+     * 把应用内生成的电子单 PNG 通过系统分享面板发给其他应用。
+     * 文件位于应用私有 files 目录，经 {@link ShareProvider} 以 content://
+     * 授权临时读取，避免 targetSdk 36 下 file:// 触发 FileUriExposedException。
+     */
+    public static void shareImage(String path) {
+        ui(() -> {
+            if (sActivity == null || path == null || path.isEmpty()) {
+                return;
+            }
+            try {
+                java.io.File base = sActivity.getFilesDir();
+                java.io.File file = new java.io.File(path);
+                String basePath = base.getCanonicalPath();
+                String full = file.getCanonicalPath();
+                if (!full.startsWith(basePath) || !file.isFile()) {
+                    Log.e(TAG, "shareImage: file outside app files dir: " + path);
+                    return;
+                }
+                String rel = full.substring(basePath.length());
+                android.net.Uri uri = android.net.Uri.parse(
+                        "content://com.sanbiao.lite.share" + rel);
+                Intent send = new Intent(Intent.ACTION_SEND);
+                send.setType("image/png");
+                send.putExtra(Intent.EXTRA_STREAM, uri);
+                send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                Intent chooser = Intent.createChooser(send, null);
+                chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                sActivity.startActivity(chooser);
+            } catch (Throwable t) {
+                Log.e(TAG, "shareImage failed", t);
+            }
+        });
+    }
+
     /** Called from the redeem page: open the camera scanner (after permission). */
     public static void startScanner(String lang) {
         sPendingLang = lang == null ? "" : lang;

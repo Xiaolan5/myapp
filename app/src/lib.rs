@@ -96,6 +96,8 @@ const USER_LIMIT_CAP_FOUR: u32 = 100;
 /// 落单查询票据弹窗：西语提示文字的蓝色与金色印章配色。
 const RECEIPT_BLUE: Color32 = Color32::from_rgb(52, 150, 224);
 const RECEIPT_BLUE_DEEP: Color32 = Color32::from_rgb(41, 132, 214);
+/// 电子单整页顶部栏的蓝色（取参考图顶栏）。
+const SLIP_BAR_BLUE: Color32 = Color32::from_rgb(74, 144, 216);
 const SEAL_GOLD: Color32 = Color32::from_rgb(234, 195, 91);
 const SEAL_GOLD_EDGE: Color32 = Color32::from_rgb(186, 142, 38);
 const SEAL_RED: Color32 = Color32::from_rgb(174, 46, 40);
@@ -571,6 +573,49 @@ mod ime {
         call_void("requestClipboard");
     }
 
+    /// 调系统分享面板把 PNG 分享到其他应用；`path` 是应用私有目录里的绝对路径。
+    pub fn share_image(path: &str) {
+        call_share_image(path);
+    }
+
+    /// `MainActivity.shareImage(String path)` — 通过 FileProvider 风格的
+    /// content:// URI 分享应用内生成的电子单图片。
+    fn call_share_image(path: &str) {
+        let Some((env, class)) = class_and_env() else {
+            crate::input_log("ime: shareImage before install");
+            return;
+        };
+        let Ok(name) = std::ffi::CString::new("shareImage") else {
+            return;
+        };
+        let Ok(value) = std::ffi::CString::new(path) else {
+            return;
+        };
+        let signature = c"(Ljava/lang/String;)V";
+        unsafe {
+            let (Some(get_id), Some(call_a), Some(new_string)) = (
+                (**env).GetStaticMethodID,
+                (**env).CallStaticVoidMethodA,
+                (**env).NewStringUTF,
+            ) else {
+                return;
+            };
+            let mid = get_id(env, class, name.as_ptr(), signature.as_ptr());
+            if mid.is_null() {
+                crate::input_log("ime: shareImage missing");
+                describe_exception(env, "shareImage");
+                return;
+            }
+            let arg = new_string(env, value.as_ptr());
+            if arg.is_null() {
+                return;
+            }
+            let args = [jvalue { l: arg }];
+            call_a(env, class, mid, args.as_ptr());
+            describe_exception(env, "shareImage");
+        }
+    }
+
     /// A text field is focused this frame. Rust never writes back into the IME
     /// host from here: the hidden EditText is the text authority while the
     /// keyboard is up, and any setText() tears down the IME's composing session
@@ -879,6 +924,32 @@ fn request_clipboard_text() {
     if let Ok(mut slot) = clipboard_inbox().lock() {
         *slot = Some(text);
     }
+}
+
+/// 把裁好的电子单 PNG 交给系统分享面板。Android 走 JNI；桌面没有分享面板，
+/// 文件已经落在磁盘上（截图 harness 用 `--slip-share-out` 指定路径）。
+#[cfg(target_os = "android")]
+fn share_slip_image(path: &Path) {
+    ime::share_image(&path.to_string_lossy());
+}
+
+#[cfg(not(target_os = "android"))]
+fn share_slip_image(_path: &Path) {}
+
+/// 电子单分享图片的落盘位置：桌面 harness 可指定输出路径，否则写应用数据目录。
+fn slip_share_path() -> PathBuf {
+    if let Some(path) = std::env::args()
+        .collect::<Vec<_>>()
+        .windows(2)
+        .find(|pair| pair[0] == "--slip-share-out")
+        .map(|pair| PathBuf::from(&pair[1]))
+    {
+        return path;
+    }
+    base_data_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("share")
+        .join("receipt.png")
 }
 
 /// NativeActivity entry point (called by `android-activity` on a dedicated thread).
@@ -1718,10 +1789,20 @@ struct App {
     full_grid: Vec<String>,
     /// 进入页面时从草稿回填一次号码表（另一张落单页也会改同一份草稿）。
     full_synced: bool,
-    /// 备注 / 电子单小窗口与备注内容（落单页）。
+    /// 备注弹窗与备注内容（落单页）。
     order_remark: String,
     remark_open: bool,
+    /// 「电子单」整页预览：打开后盖住整个界面，顶部有返回与分享。
     draft_slip_open: bool,
+    /// 电子单上的落单时间（Pedido），打开预览时定格，避免每秒跳变。
+    slip_pedido: String,
+    /// 分享电子单：请求截屏 → 裁出票据区域 → 保存 PNG → 调系统分享。
+    slip_share_pending: bool,
+    slip_share_waiting: bool,
+    /// 电子单票据框在屏幕上的位置（点），用于裁切分享图片。
+    slip_receipt_rect: Option<Rect>,
+    /// 仅截图 harness：点分享后把裁好的图片存到这个路径。
+    slip_share_out: Option<PathBuf>,
     /// 「粘贴号码」弹窗：从剪贴板粘贴多行号码，实时解析后并入当前订单。
     paste_open: bool,
     paste_mode: PasteMode,
@@ -2370,7 +2451,16 @@ impl App {
             full_synced: false,
             order_remark: String::new(),
             remark_open: false,
-            draft_slip_open: false,
+            draft_slip_open: std::env::args().any(|arg| arg == "--slip-open"),
+            slip_pedido: format!("{} {}", local_date_string(), local_time_secs_string()),
+            slip_share_pending: std::env::args().any(|arg| arg == "--slip-share"),
+            slip_share_waiting: false,
+            slip_receipt_rect: None,
+            slip_share_out: std::env::args()
+                .collect::<Vec<_>>()
+                .windows(2)
+                .find(|pair| pair[0] == "--slip-share-out")
+                .map(|pair| PathBuf::from(&pair[1])),
             paste_open: std::env::args().any(|arg| arg == "--paste-open"),
             paste_mode: if std::env::args().any(|arg| arg == "--paste-mode-qty") {
                 PasteMode::QtyNumber
@@ -2450,6 +2540,10 @@ impl App {
         if app.page == Page::StoreManage {
             app.store_draft = StoreDraft::from_rules(&app.rules);
             app.store_draft_ready = true;
+        }
+        // 启动即落在落单页（截图 harness）时也要有本单编号，电子单才能显示 orderNo。
+        if app.page == Page::NewOrder && app.draft_ticket_no.is_empty() {
+            app.draft_ticket_no = new_ticket_no();
         }
         // 把启动读到的语言写入线程局部，首帧绘制前所有 t() 调用就已是正确语言。
         i18n::set_current(language);
@@ -2663,6 +2757,8 @@ impl App {
         self.drawer_open = false;
         self.remark_open = false;
         self.draft_slip_open = false;
+        self.slip_share_pending = false;
+        self.slip_share_waiting = false;
         self.paste_open = false;
         // Batch ticks are tied to a visible list, so they must not survive a page
         // change — stale indices could delete the wrong rows.
@@ -5332,7 +5428,11 @@ impl App {
             .interact(r_slip, ui.id().with("slip_btn"), Sense::click())
             .clicked()
         {
-            self.draft_slip_open = true;
+            if self.draft_tickets.is_empty() {
+                self.toast = Some(t("本单还没有号码").to_owned());
+            } else {
+                self.open_draft_slip();
+            }
         }
 
         // ---- action pad -----------------------------------------------------
@@ -5551,57 +5651,331 @@ impl App {
             }
         }
         if self.draft_slip_open {
-            let mut visible = self.draft_slip_open;
-            let tickets = self.draft_tickets.clone();
-            let total = self.draft_total();
-            dialog_window(t("电子单"))
-                .open(&mut visible)
-                .collapsible(false)
-                .resizable(false)
-                .default_width(300.0)
-                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(&ctx, |ui| {
-                    ui.label(
-                        RichText::new(format!("{}  {}", spanish_weekday(), local_date_string()))
-                            .size(14.0)
-                            .color(ENTRY_RED),
-                    );
-                    ui.separator();
-                    if tickets.is_empty() {
-                        ui.label(RichText::new(t("本单还没有号码")).size(12.5).color(MUTED));
-                    } else {
-                        for ticket in &tickets {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "*{}*|{}",
-                                        ticket.number, ticket.quantity
-                                    ))
-                                    .size(14.0)
-                                    .color(ENTRY_PURPLE),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(
-                                        RichText::new(money(ticket_value(ticket, &self.rules)))
-                                            .size(12.5)
-                                            .color(MUTED),
-                                    );
-                                });
-                            });
-                        }
-                    }
-                    ui.separator();
-                    ui.label(
-                        RichText::new(crate::tf!("合计 {}", money(total)))
-                            .size(16.0)
-                            .color(ENTRY_AMOUNT_RED),
-                    );
-                });
-            self.draft_slip_open = visible;
+            // 电子单整页预览由 update() 里单独绘制（盖住整屏），这里不再画弹窗。
         }
         if self.paste_open {
             self.paste_dialog(&ctx);
         }
+    }
+
+    /// 打开「电子单」整页预览：定格落单时间、收起键盘，并给本单生成一个
+    /// 预览用二维码载荷（单号 + 由单号派生的令牌，落单前不落库）。
+    fn open_draft_slip(&mut self) {
+        if self.draft_tickets.is_empty() {
+            self.toast = Some(t("本单还没有号码").to_owned());
+            return;
+        }
+        self.slip_pedido = format!("{} {}", local_date_string(), local_time_secs_string());
+        self.draft_slip_open = true;
+        self.slip_share_pending = false;
+        self.slip_share_waiting = false;
+        self.pending_focus_reset = true;
+        self.focus_epoch = self.focus_epoch.wrapping_add(1);
+    }
+
+    /// 电子单预览里的二维码内容：与正式票据同格式，单号取当前草稿编号。
+    fn draft_slip_payload(&self) -> String {
+        let no = if self.draft_ticket_no.is_empty() {
+            "DRAFT".to_owned()
+        } else {
+            self.draft_ticket_no.clone()
+        };
+        let token = format!("{:016x}", fnv64(format!("draft|{no}|{}", self.slip_pedido).as_bytes()));
+        format!("SANBIAO:{no}:{token}")
+    }
+
+    /// 电子单整页：蓝色顶栏（返回 / 分享）+ 白底 + 居中票据，1:1 还原参考图。
+    fn draft_slip_page(&mut self, ctx: &egui::Context) {
+        let screen = ctx.screen_rect();
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(Color32::WHITE).inner_margin(Margin::same(0)))
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::hover());
+                let painter = ui.painter().clone();
+                painter.rect_filled(rect, 0.0, Color32::WHITE);
+
+                // ---- 蓝色顶栏 -------------------------------------------------
+                let bar_h = 56.0_f32.max(rect.width() * 0.115);
+                let bar = Rect::from_min_size(rect.min, Vec2::new(rect.width(), bar_h));
+                painter.rect_filled(bar, 0.0, SLIP_BAR_BLUE);
+                let back_rect = Rect::from_min_size(rect.min, Vec2::new(bar_h, bar_h));
+                if ui
+                    .interact(back_rect, ui.id().with("slip_back"), Sense::click())
+                    .clicked()
+                {
+                    self.draft_slip_open = false;
+                    self.slip_share_pending = false;
+                    self.slip_share_waiting = false;
+                }
+                let arrow_c = back_rect.center();
+                let arrow = Stroke::new(2.2_f32, Color32::WHITE);
+                painter.line_segment(
+                    [arrow_c + Vec2::new(8.0, 0.0), arrow_c + Vec2::new(-8.0, 0.0)],
+                    arrow,
+                );
+                painter.line_segment(
+                    [arrow_c + Vec2::new(-8.0, 0.0), arrow_c + Vec2::new(-1.5, -7.0)],
+                    arrow,
+                );
+                painter.line_segment(
+                    [arrow_c + Vec2::new(-8.0, 0.0), arrow_c + Vec2::new(-1.5, 7.0)],
+                    arrow,
+                );
+
+                let share_rect = Rect::from_min_size(
+                    Pos2::new(bar.right() - bar_h, bar.top()),
+                    Vec2::new(bar_h, bar_h),
+                );
+                if ui
+                    .interact(share_rect, ui.id().with("slip_share"), Sense::click())
+                    .clicked()
+                {
+                    self.slip_share_pending = true;
+                    ctx.request_repaint();
+                }
+                paint_share_icon(&painter, share_rect.center());
+
+                // ---- 票据 -----------------------------------------------------
+                let avail_w = rect.width();
+                let body_top = bar.bottom();
+                let body_h = rect.bottom() - body_top;
+                let base_w = 341.0_f32;
+                let row_count = self.draft_tickets.len().max(1) as f32;
+                let last_row_y = 293.0 + (row_count - 1.0) * 30.0;
+                let base_h = last_row_y + 535.0;
+                let width_scale = (avail_w * 0.66).min(360.0) / base_w;
+                let height_scale = (body_h - 48.0) / base_h;
+                let s = width_scale.min(height_scale.max(0.55));
+                let receipt_size = Vec2::new(base_w * s, base_h * s);
+                let top_gap = ((body_h - receipt_size.y) * 0.5).clamp(20.0, 96.0);
+                let origin = Pos2::new(
+                    rect.center().x - receipt_size.x * 0.5,
+                    body_top + top_gap,
+                );
+                // 记录票据框（含描边与少量白边）在屏幕上的位置，分享时按它裁图。
+                self.slip_receipt_rect = Some(Rect::from_min_size(
+                    origin - Vec2::splat(6.0),
+                    receipt_size + Vec2::splat(12.0),
+                ));
+
+                let p = ui.painter().with_clip_rect(Rect::from_min_max(
+                    Pos2::new(rect.left(), body_top),
+                    rect.max,
+                ));
+                let px = |v: f32| v * s;
+                let at = |x: f32, y: f32| Pos2::new(origin.x + px(x), origin.y + px(y));
+                let font = |size: f32| FontId::proportional(size * s);
+                let text = |x: f32,
+                            y: f32,
+                            value: &str,
+                            size: f32,
+                            color: Color32,
+                            align: Align2| {
+                    p.text(at(x, y), align, value, font(size), color);
+                };
+                let bold = |x: f32, y: f32, value: &str, size: f32, color: Color32| {
+                    p.text(at(x - 0.6, y), Align2::CENTER_CENTER, value, font(size), color);
+                    p.text(at(x + 0.6, y), Align2::CENTER_CENTER, value, font(size), color);
+                };
+                let hairline = |y: f32| {
+                    p.line_segment(
+                        [at(20.0, y), at(316.0, y)],
+                        Stroke::new(0.7 * s, Color32::from_rgb(215, 215, 215)),
+                    );
+                };
+
+                // 外框
+                p.rect_stroke(
+                    Rect::from_min_size(origin, receipt_size),
+                    0.0,
+                    Stroke::new(1.1 * s, INK),
+                    egui::StrokeKind::Inside,
+                );
+
+                paint_seal(&p, Rect::from_min_size(at(52.0, 29.0), Vec2::splat(px(49.0))), s);
+                paint_seal(&p, Rect::from_min_size(at(239.0, 29.0), Vec2::splat(px(49.0))), s);
+                let weekday = spanish_weekday_name();
+                let first = weekday.chars().next().unwrap_or('d');
+                let title = format!(
+                    "{}{}",
+                    first.to_uppercase().collect::<String>(),
+                    &weekday[first.len_utf8()..]
+                );
+                text(170.0, 59.0, &title, 30.0, INK, Align2::CENTER_CENTER);
+                text(
+                    170.0,
+                    104.0,
+                    &next_sunday_date_string(),
+                    25.0,
+                    INK,
+                    Align2::CENTER_CENTER,
+                );
+                let number = if self.draft_ticket_no.is_empty() {
+                    "—".to_owned()
+                } else {
+                    self.draft_ticket_no.clone()
+                };
+                text(
+                    20.0,
+                    146.0,
+                    &format!("orderNo: {number}"),
+                    19.0,
+                    INK,
+                    Align2::LEFT_CENTER,
+                );
+                text(
+                    20.0,
+                    176.0,
+                    &format!("Pedido: {}", self.slip_pedido),
+                    19.0,
+                    INK,
+                    Align2::LEFT_CENTER,
+                );
+                text(
+                    20.0,
+                    204.0,
+                    &format!(
+                        "Chance {:.2}  Billete {:.2}",
+                        self.rules.price_two, self.rules.price_four
+                    ),
+                    19.0,
+                    INK,
+                    Align2::LEFT_CENTER,
+                );
+                hairline(224.0);
+                text(20.0, 250.0, "Numero", 19.0, INK, Align2::LEFT_CENTER);
+                text(170.0, 250.0, "Cantidad", 19.0, INK, Align2::CENTER_CENTER);
+                text(316.0, 250.0, "Subtotal", 19.0, INK, Align2::RIGHT_CENTER);
+
+                let mut total_qty = 0u32;
+                let mut total_money = 0.0_f64;
+                let mut row_y = 293.0;
+                for ticket in &self.draft_tickets {
+                    let price = match ticket.kind {
+                        TicketKind::TwoDigit => self.rules.price_two,
+                        TicketKind::FourDigit => self.rules.price_four,
+                    };
+                    let subtotal = ticket.quantity as f64 * price;
+                    text(
+                        20.0,
+                        row_y,
+                        &format!("*{}*", ticket.number),
+                        19.0,
+                        INK,
+                        Align2::LEFT_CENTER,
+                    );
+                    text(
+                        170.0,
+                        row_y,
+                        &ticket.quantity.to_string(),
+                        19.0,
+                        INK,
+                        Align2::CENTER_CENTER,
+                    );
+                    text(
+                        316.0,
+                        row_y,
+                        &format!("{subtotal:.2}"),
+                        19.0,
+                        INK,
+                        Align2::RIGHT_CENTER,
+                    );
+                    total_qty += ticket.quantity;
+                    total_money += subtotal;
+                    row_y += 30.0;
+                }
+                let last_y = 293.0 + (row_count - 1.0) * 30.0;
+                hairline(last_y + 20.0);
+                text(20.0, last_y + 43.0, "Total", 19.0, INK, Align2::LEFT_CENTER);
+                text(
+                    170.0,
+                    last_y + 43.0,
+                    &total_qty.to_string(),
+                    19.0,
+                    INK,
+                    Align2::CENTER_CENTER,
+                );
+                text(
+                    316.0,
+                    last_y + 43.0,
+                    &format!("{total_money:.2}"),
+                    19.0,
+                    INK,
+                    Align2::RIGHT_CENTER,
+                );
+                text(
+                    170.0,
+                    last_y + 95.0,
+                    "-主号 管理员三标-",
+                    17.0,
+                    INK,
+                    Align2::CENTER_CENTER,
+                );
+                if self.rules.qr_enabled {
+                    paint_receipt_qr(
+                        &p,
+                        Rect::from_min_size(at(122.0, last_y + 121.0), Vec2::splat(px(96.0))),
+                        &self.draft_slip_payload(),
+                    );
+                }
+                let aviso_y = last_y + 95.0 + 152.0;
+                bold(170.0, aviso_y, "AVISO IMPORTANTE", 23.0, RECEIPT_BLUE);
+                for (i, line_text) in AVISO_LINES.iter().enumerate() {
+                    let y = aviso_y + 30.0 + i as f32 * 26.0;
+                    let emphasize = i >= 7;
+                    let color = if emphasize { RECEIPT_BLUE_DEEP } else { RECEIPT_BLUE };
+                    if emphasize {
+                        bold(170.0, y, line_text, 18.0, color);
+                    } else {
+                        text(170.0, y, line_text, 18.0, color, Align2::CENTER_CENTER);
+                    }
+                }
+            });
+    }
+
+    /// 分享电子单：请求一帧截屏，把票据区域裁出来存成 PNG，再调系统分享。
+    fn handle_slip_share(&mut self, ctx: &egui::Context) {
+        if !self.draft_slip_open {
+            self.slip_share_pending = false;
+            self.slip_share_waiting = false;
+            return;
+        }
+        if std::mem::take(&mut self.slip_share_pending) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+            self.slip_share_waiting = true;
+        }
+        if !self.slip_share_waiting {
+            return;
+        }
+        let shot = ctx.input(|input| {
+            input.events.iter().find_map(|event| {
+                if let egui::Event::Screenshot { image, .. } = event {
+                    Some(image.clone())
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some(image) = shot {
+            self.slip_share_waiting = false;
+            if let Some(rect) = self.slip_receipt_rect {
+                let ppp = ctx.pixels_per_point();
+                if let Some(cropped) = crop_color_image(&image, rect, ppp) {
+                    let path = slip_share_path();
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if save_color_image(&path, &cropped).is_ok() {
+                        share_slip_image(&path);
+                        if self.slip_share_out.is_some() {
+                            // 截图 harness：裁完即可退出，方便脚本断言输出图。
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    }
+                }
+            }
+        }
+        ctx.request_repaint_after(Duration::from_millis(16));
     }
 
     /// 「粘贴号码」弹窗：左侧输入 / 粘贴多行文本，右侧实时列出解析结果，
@@ -11630,6 +12004,11 @@ impl eframe::App for App {
         if self.current_user.is_some() {
             let mobile = ctx.screen_rect().width() < 900.0;
             self.keyboard_gap(ctx);
+            if self.draft_slip_open {
+                // 电子单整页预览：盖住常规页面（无抽屉、无顶栏），顶部自带返回/分享。
+                self.draft_slip_page(ctx);
+                self.handle_slip_share(ctx);
+            } else {
             if !mobile {
                 egui::SidePanel::left("navigation")
                     .exact_width(226.0)
@@ -11699,6 +12078,7 @@ impl eframe::App for App {
                 });
             if mobile {
                 self.drawer_overlay(ctx);
+            }
             }
             self.order_details_window(ctx);
             self.print_preview_window(ctx);
@@ -14297,6 +14677,73 @@ fn billete_level(number: &str, drawn: &str, place: usize) -> Option<usize> {
 
 fn local_date_string() -> String {
     local_date_from_seconds(now_local_seconds())
+}
+
+/// 票据上的星期名固定用西班牙语（原始小票版式），不随界面语言变化。
+fn spanish_weekday_name() -> &'static str {
+    const ES: [&str; 7] = [
+        "domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado",
+    ];
+    let days = now_local_seconds().div_euclid(86_400);
+    let index = (days + 4).rem_euclid(7) as usize;
+    ES[index]
+}
+
+/// 下一期开奖日（最近的星期日，含今天）的日期 `YYYY-MM-DD`，纯函数便于测试。
+fn next_sunday_date_from_seconds(seconds: i64) -> String {
+    let days = seconds.div_euclid(86_400);
+    let weekday = (days + 4).rem_euclid(7); // 0 = 星期日
+    let add = (7 - weekday) % 7;
+    local_date_from_seconds((days + add) * 86_400)
+}
+
+fn next_sunday_date_string() -> String {
+    next_sunday_date_from_seconds(now_local_seconds())
+}
+
+/// 从整屏截图里裁出票据区域（`rect` 为 egui 点坐标，按 `ppp` 换算像素）。
+fn crop_color_image(
+    image: &egui::ColorImage,
+    rect: Rect,
+    ppp: f32,
+) -> Option<egui::ColorImage> {
+    let width = image.size[0];
+    let height = image.size[1];
+    if width == 0 || height == 0 || ppp <= 0.0 {
+        return None;
+    }
+    let x0 = ((rect.min.x * ppp).floor() as i64).clamp(0, width as i64) as usize;
+    let y0 = ((rect.min.y * ppp).floor() as i64).clamp(0, height as i64) as usize;
+    let x1 = ((rect.max.x * ppp).ceil() as i64).clamp(0, width as i64) as usize;
+    let y1 = ((rect.max.y * ppp).ceil() as i64).clamp(0, height as i64) as usize;
+    let cw = x1.saturating_sub(x0);
+    let ch = y1.saturating_sub(y0);
+    if cw == 0 || ch == 0 {
+        return None;
+    }
+    let mut pixels = Vec::with_capacity(cw * ch);
+    for y in y0..y1 {
+        let start = y * width + x0;
+        pixels.extend_from_slice(&image.pixels[start..start + cw]);
+    }
+    Some(egui::ColorImage {
+        size: [cw, ch],
+        pixels,
+    })
+}
+
+/// 电子单右上角的白色分享图标：三个圆点用两条线连起来。
+fn paint_share_icon(painter: &egui::Painter, c: Pos2) {
+    let color = Color32::WHITE;
+    let r = 3.2;
+    let left = c + Vec2::new(-8.0, 0.0);
+    let top = c + Vec2::new(8.0, -8.0);
+    let bottom = c + Vec2::new(8.0, 8.0);
+    painter.line_segment([left, top], Stroke::new(2.0, color));
+    painter.line_segment([left, bottom], Stroke::new(2.0, color));
+    for p in [left, top, bottom] {
+        painter.circle_filled(p, r, color);
+    }
 }
 
 /// 把「已带本地时区偏移」的秒数格式化成本地日期，纯函数便于测试。
@@ -17777,5 +18224,34 @@ mod voided_order_tests {
         let mut target = Rules::default();
         assert!(draft.apply_to(&mut target).is_ok());
         assert_eq!(target.limit_two, 1);
+    }
+
+    #[test]
+    fn next_sunday_date_lands_on_the_upcoming_sunday() {
+        // 2026-12-18（周五）的下一个开奖日是 2026-12-20（周日）。
+        let friday_local = 1_797_595_200 + 8 * 3_600;
+        assert_eq!(next_sunday_date_from_seconds(friday_local), "2026-12-20");
+        // 周日当天就显示当天。
+        let sunday_local = 1_797_768_000 + 8 * 3_600;
+        assert_eq!(next_sunday_date_from_seconds(sunday_local), "2026-12-20");
+    }
+
+    #[test]
+    fn crop_color_image_clips_to_receipt_rect() {
+        let pixels: Vec<Color32> = (0..16)
+            .map(|i| Color32::from_rgb(i as u8, 0, 0))
+            .collect();
+        let image = egui::ColorImage {
+            size: [4, 4],
+            pixels,
+        };
+        let rect = Rect::from_min_size(Pos2::new(1.0, 1.0), Vec2::new(2.0, 2.0));
+        let cropped = crop_color_image(&image, rect, 1.0).expect("crop");
+        assert_eq!(cropped.size, [2, 2]);
+        assert_eq!(cropped.pixels[0], Color32::from_rgb(5, 0, 0));
+        assert_eq!(cropped.pixels[3], Color32::from_rgb(10, 0, 0));
+        // 超出边界的区域被裁到图像内，不会 panic。
+        let huge = Rect::from_min_size(Pos2::new(-10.0, -10.0), Vec2::new(100.0, 100.0));
+        assert_eq!(crop_color_image(&image, huge, 1.0).unwrap().size, [4, 4]);
     }
 }

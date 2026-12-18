@@ -43,5 +43,12 @@
             android:exported="false"
             android:screenOrientation="portrait"
             android:theme="@android:style/Theme.NoTitleBar.Fullscreen" />
+
+        <!-- 电子单分享：只读暴露应用私有目录里的 PNG，供系统分享面板读取。 -->
+        <provider
+            android:name="com.sanbiao.lite.ShareProvider"
+            android:authorities="com.sanbiao.lite.share"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>
