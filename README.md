@@ -75,6 +75,7 @@ powershell -ExecutionPolicy Bypass -File .\build-rust-apk.ps1 -Release
 
 | 版本 | versionCode | 内容 |
 | --- | --- | --- |
+| 0.11.15 | 80 | 云同步绑定核查与两处修复：`archive_draw` 归档往期开奖改用服务端校准时钟 `stamp_ms` 并在归档后主动 `sync.wake()`（同期号覆盖时 rules 未变也不会延迟推送）；登录后 `adopt_remote_account` 补的展示占位账号同步写入 `account_baseline`，避免下一次账号保存把它当新账号用空密码推上云覆盖真实密码；新增同步载荷全列覆盖测试（orders/tickets/sellers/stores/accounts/manage_users/user_limits/settings 与 rules 全字段），149 项测试全过 |
 | 0.11.14 | 79 | 蓝牙小票打印真实实现（经典蓝牙 SPP + ESC/POS，58mm 32 列）：Android 新增 `Printer.java`（Android 12+ 运行时请求 `BLUETOOTH_CONNECT`，列系统已配对设备、后台线程 `createRfcommSocketToServiceRecord` 连接并带 insecure 兜底、512 字节分块发送 ESC/POS 字节流、断开、跳系统蓝牙设置），`MainActivity` 增加 JNI 转发方法；Rust 新增 `mod printer` 桥与事件队列（`printers`/`connected`/`printed`/`error`/`disabled`），`escpos_receipt` 生成初始化/首行居中加粗倍宽/正文/走纸切纸指令，CP850 编码西语重音、未知字符替换 `?`；蓝牙页改为真实设备列表（首次自动拉取 + 刷新设备 + 连接中状态 + 空列表提示），`rules.printer_device` 存 `名称|地址` 并兼容旧纯名称；落单记录打印在 Android 上走蓝牙发送，未连接时自动重连后发送；新增 4 项单测，148 项全过 |
 | 0.11.13 | 78 | 修复「云同步失败」等长提示条导致页面变形：提示条长文本原来不换行，撑宽 CentralPanel 可用宽度，使按 `available_width()` 缩放的中奖单子等页面整体放大、右侧被裁切。改为提示条内消息按剩余宽度自动换行（`Label::wrap()` + 固定消息宽度），并在 CentralPanel 内记录面板宽度、在顶部横幅之后用 `set_max_width` 钳制后续布局；新增 `--toast <text>` 桌面复现参数，144 项测试全过 |
 | 0.11.12 | 77 | 落单页右上角二维码图标新增「扫码恢复订单」：点击打开扫码页（参考图一橙红圆角取景框、无底部提示文字；兑奖页扫码仍为蓝色四角 + 提示文字），扫到订单二维码后按解析出的订单 id 找到订单，把号码恢复到当前草稿（`*37*|100`、`*17*|50`、$37.50），页面留在落单页，只读订单、不改动落单记录；扫到无效/已删除/不存在的码提示对应文案。JNI `startScanner(lang, mode)` 双参数 + `ScannerActivity` 按 mode 切换取景框样式；新增 `--scan-result <payload>` 桌面模拟参数与 1 项单测，测试 144 项全过 |

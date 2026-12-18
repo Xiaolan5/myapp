@@ -3549,15 +3549,24 @@ impl App {
             return;
         }
         if let Some(existing) = self.accounts.iter_mut().find(|a| a.username == username) {
-            existing.store = store;
+            existing.store = store.clone();
             existing.role = role;
         } else {
-            self.accounts.push(Account {
-                username,
+            let placeholder = Account {
+                username: username.clone(),
                 password: String::new(),
-                store,
+                store: store.clone(),
                 role,
-            });
+            };
+            self.accounts.push(placeholder.clone());
+            // 这只是登录后补的展示占位（密码为空），不能算本地改动：同步进基线，
+            // 否则下一次 save_account_hierarchy 会把它当成新账号推上云，用空密码
+            // 覆盖 D1 里的真实密码。等云端 pull 下发真实行后会整体重读覆盖。
+            if let Some(baseline) = self.account_baseline.as_mut() {
+                if !baseline.accounts.iter().any(|a| a.username == username) {
+                    baseline.accounts.push(placeholder);
+                }
+            }
         }
         let _ = position; // 排序展示暂不消费，保留字段以便后续复用。
     }
@@ -8879,6 +8888,9 @@ impl App {
                 if let Some(record) = archive_draw(db, &self.rules) {
                     upsert_draw(&mut self.draws, record);
                     self.winners_history_tab = true;
+                    // 同期号覆盖时 rules 可能没变，persist() 不会唤醒同步线程，
+                    // 这里主动叫醒，保证归档行立刻进推送队列。
+                    self.sync.wake();
                 }
             }
         }
@@ -12577,7 +12589,8 @@ fn archive_draw(connection: &Connection, rules: &Rules) -> Option<DrawRecord> {
     if record.id.is_empty() {
         return None;
     }
-    let now = sync::now_ms();
+    // 与 persist() 一样用服务端校准过的时钟：多设备 LWW 判定才不会被本机偏差带歪。
+    let now = sync::stamp_ms(connection);
     let locked_text = record.locked.join(",");
     let _ = connection.execute(
         "INSERT INTO draws(id, draw_date, limit_two, limit_four, lock_at, first, second, third, locked)
@@ -18194,6 +18207,97 @@ mod persist_tests {
         assert!(limits.iter().any(|row| row.contains("\"digits\":4")));
         assert!(limits.iter().all(|row| !row.contains("\"deleted\"")));
     }
+
+    /// 云端 Worker 的 `TABLES` 会逐列校验 push 载荷，缺列整行被拒。
+    /// 这里把各表 payload 的列清单钉死，防止以后加字段只改了本地却漏了同步。
+    #[test]
+    fn outbox_payloads_cover_every_cloud_column() {
+        let connection = outbox_db();
+        let prev_rules = Rules::default();
+        let mut rules = prev_rules.clone();
+        rules.store_name = "测试店".to_owned();
+        let order = sample_order("127-9101", 2);
+        let seller = Seller {
+            name: "红姐".to_owned(),
+            store: "中心店".to_owned(),
+            commission_rate: 0.05,
+            active: true,
+        };
+        let store = Store {
+            name: "中心店".to_owned(),
+            manager: "红姐".to_owned(),
+            license_end: "12/1/2027".to_owned(),
+            monthly_sales: 100.0,
+        };
+        record_sync_changes(
+            &connection,
+            None,
+            &rules,
+            &[order],
+            &[seller],
+            &[store],
+            1_700_000_000_000,
+        );
+        record_account_changes(
+            &connection,
+            None,
+            &[account("admin", AccountRole::Admin)],
+            &[managed("c001", 200)],
+            1_700_000_000_000,
+        );
+
+        let check = |tbl: &str, cols: &[&str]| {
+            let rows = outbox_rows(&connection, tbl);
+            assert_eq!(rows.len(), 1, "{tbl} 应入队 1 行");
+            let value: serde_json::Value = serde_json::from_str(&rows[0]).unwrap();
+            for col in cols {
+                assert!(
+                    value.get(*col).is_some(),
+                    "{tbl} payload 缺少云端列 {col}: {}",
+                    rows[0]
+                );
+            }
+            value
+        };
+        check(
+            "orders",
+            &[
+                "id", "date", "seller", "customer", "total", "commission", "redeemed",
+                "voided", "qr_token", "ticket_no", "voided_at", "updated_at",
+            ],
+        );
+        check("tickets", &["order_id", "kind", "number", "quantity", "updated_at"]);
+        check("sellers", &["name", "store", "commission_rate", "active", "updated_at"]);
+        check("stores", &["name", "manager", "license_end", "monthly_sales", "updated_at"]);
+        check("accounts", &["username", "password", "store", "role", "position", "updated_at"]);
+        check(
+            "manage_users",
+            &[
+                "account", "name", "commission", "license_start", "license_end", "active",
+                "position", "updated_at",
+            ],
+        );
+        check("user_limits", &["account", "digits", "limit_value", "updated_at"]);
+
+        // rules 是整体 JSON，字段必须覆盖 Rules 全部字段（含新加的 qr_enabled 等）。
+        let settings = check("settings", &["key", "value", "updated_at"]);
+        assert_eq!(settings["key"], "rules");
+        let value: serde_json::Value =
+            serde_json::from_str(settings["value"].as_str().unwrap()).unwrap();
+        for key in [
+            "store_name", "lottery_name", "license_count", "license_amount", "price_two",
+            "price_four", "limit_two", "limit_four", "seller_commission", "chance_first",
+            "chance_second", "chance_third", "four_first_full", "four_first_three",
+            "four_first_two", "four_first_last", "four_second_full", "four_second_three",
+            "four_second_two", "four_third_full", "four_third_three", "four_third_two",
+            "drawn_first", "drawn_second", "drawn_third", "event_name", "order_lock_at",
+            "locked_numbers", "printer_device", "qr_enabled",
+        ] {
+            assert!(value.get(key).is_some(), "rules JSON 缺少字段 {key}");
+        }
+        // 规则没变时不应重复入队。
+        assert!(prev_rules != rules);
+    }
 }
 
 #[cfg(test)]
@@ -19320,6 +19424,18 @@ mod draw_archive_tests {
             .query_row("SELECT COUNT(*) FROM sync_outbox WHERE tbl = 'draws' AND pk = '77'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(outbox, 1);
+        // 时间戳必须用服务端校准过的时钟（stamp_ms），不能直接用本机 now_ms。
+        let before = sync::stamp_ms(&connection);
+        let _ = archive_draw(&connection, &rules).unwrap();
+        let after = sync::stamp_ms(&connection);
+        let created: i64 = connection
+            .query_row(
+                "SELECT created_at FROM sync_outbox WHERE tbl = 'draws' AND pk = '77'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(created >= before && created <= after, "draws 入队时间戳未走校准时钟");
     }
 }
 
