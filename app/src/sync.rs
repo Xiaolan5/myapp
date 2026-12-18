@@ -62,7 +62,6 @@ const RULE_KEYS: &[&str] = &[
     "event_name",
     "order_lock_at",
     "locked_numbers",
-    "printer_device",
     "qr_enabled",
 ];
 
@@ -1970,6 +1969,8 @@ mod tests {
     fn pulled_rules_only_touch_whitelisted_keys() {
         let connection = sync_db();
         write_setting(&connection, "sync_token", "keep-me");
+        // 打印设备按本机独立：云端旧 rules 里带来的 printer_device 不能覆盖本地。
+        write_setting(&connection, "printer_device", "本机打印机|AA:BB:CC:DD:EE:01");
         let mut map = Map::new();
         map.insert(
             "settings".to_owned(),
@@ -1983,7 +1984,11 @@ mod tests {
         apply_changes(&connection, &map).expect("apply");
         assert_eq!(value(&connection, "price_two"), "0.5");
         assert_eq!(value(&connection, "drawn_first"), "9999");
-        assert_eq!(value(&connection, "printer_device"), "POS-58 蓝牙打印机");
+        assert_eq!(
+            value(&connection, "printer_device"),
+            "本机打印机|AA:BB:CC:DD:EE:01",
+            "云端 rules 里的 printer_device 必须被忽略"
+        );
         assert_eq!(value(&connection, "qr_enabled"), "0", "bool 应转成 0");
         assert_eq!(value(&connection, "sync_token"), "keep-me");
     }

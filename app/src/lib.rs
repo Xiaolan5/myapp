@@ -1661,8 +1661,6 @@ struct Rules {
     order_lock_at: String,
     /// 禁止购买的号码：2 位锁 2 位数票，4 位锁 4 位数票。
     locked_numbers: Vec<String>,
-    /// 当前已连接的打印设备名；空字符串表示未连接。随 rules 一起云同步。
-    printer_device: String,
     /// 是否在票据上打印二维码。导航栏「二维码」开关控制；关闭后落单/票据
     /// 不再显示二维码。随 rules 一起云同步。
     qr_enabled: bool,
@@ -1699,7 +1697,6 @@ impl Default for Rules {
             event_name: "第 127 期".to_owned(),
             order_lock_at: String::new(),
             locked_numbers: Vec::new(),
-            printer_device: String::new(),
             qr_enabled: true,
         }
     }
@@ -2022,6 +2019,8 @@ struct PersistedState {
     orders: Vec<Order>,
     sellers: Vec<Seller>,
     stores: Vec<Store>,
+    /// 当前连接的蓝牙打印机（`名称|地址`）：只写本机 settings，不随云同步。
+    printer_device: String,
 }
 
 /// 账号体系（`accounts` / `manage_users` / `user_limits`）上一次写盘的内容。
@@ -2043,11 +2042,13 @@ fn persisted_state_unchanged(
     orders: &[Order],
     sellers: &[Seller],
     stores: &[Store],
+    printer_device: &str,
 ) -> bool {
     last.rules == *rules
         && last.orders.as_slice() == orders
         && last.sellers.as_slice() == sellers
         && last.stores.as_slice() == stores
+        && last.printer_device == printer_device
 }
 
 /// 电子单预览要显示的已保存订单快照：点电子单会先完成落单，再把这张单的
@@ -2107,8 +2108,11 @@ struct App {
     printer_list_loaded: bool,
     /// 正在连接的设备名（连接期间在列表里显示「连接中…」）。
     printer_connecting: Option<String>,
-    /// 当前 socket 是否已连上打印机（App 重启后 rules 里可能还留着设备名）。
+    /// 当前 socket 是否已连上打印机（App 重启后本机设置里可能还留着设备名）。
     printer_connected: bool,
+    /// 当前连接的打印设备（`名称|地址`），空字符串表示未连接。
+    /// 只存本机 settings，不随 rules 云同步，各设备独立。
+    printer_device: String,
     /// 打印时若尚未连接：先连接，成功后自动发送这份小票字节。
     printer_pending_print: Option<Vec<u8>>,
     /// 落单页左上角 TT 图标的「输入单号」弹窗：输入落单记录里的单号，
@@ -2762,6 +2766,11 @@ impl App {
         configure_style(&cc.egui_ctx);
 
         let (db, rules, sellers, stores, orders, draws) = Self::open_state();
+        // 打印设备是「本机」配置：不放进 Rules，不参与云同步，各设备独立。
+        let printer_device = db
+            .as_ref()
+            .and_then(|connection| setting_value(connection, "printer_device"))
+            .unwrap_or_default();
         let accounts = load_accounts(db.as_ref());
         let users = load_manage_users(db.as_ref());
         // 登录一律由服务器裁决（/v1/auth/login）：本地 accounts 只是展示用的缓存，
@@ -2801,6 +2810,7 @@ impl App {
             orders: orders.clone(),
             sellers: sellers.clone(),
             stores: stores.clone(),
+            printer_device: printer_device.clone(),
         });
         // 设备标识要先落库，后台线程第一次推送才带得上。
         if let Some(connection) = db.as_ref() {
@@ -2882,6 +2892,7 @@ impl App {
             printer_list_loaded: false,
             printer_connecting: None,
             printer_connected: false,
+            printer_device,
             printer_pending_print: None,
             restore_open: std::env::args().any(|arg| arg == "--restore-open"),
             restore_input: restore_text_argument().unwrap_or_default(),
@@ -3041,6 +3052,7 @@ impl App {
                 orders: app.orders.clone(),
                 sellers: app.sellers.clone(),
                 stores: app.stores.clone(),
+                printer_device: app.printer_device.clone(),
             });
         }
         // 桌面截图验证用：`--demo-winning` 铺一组与中奖单子参考图一致的演示订单
@@ -3053,6 +3065,7 @@ impl App {
                 orders: app.orders.clone(),
                 sellers: app.sellers.clone(),
                 stores: app.stores.clone(),
+                printer_device: app.printer_device.clone(),
             });
         }
         // 桌面验证用：`--restore-apply` 模拟在 TT 弹窗里输入 `--restore-text`
@@ -3084,8 +3097,7 @@ impl App {
                 ("佳博 GP-58 小票机".to_owned(), "AA:BB:CC:DD:EE:03".to_owned()),
             ];
             app.printer_list_loaded = true;
-            app.rules.printer_device =
-                "POS-58 蓝牙打印机|AA:BB:CC:DD:EE:01".to_owned();
+            app.printer_device = "POS-58 蓝牙打印机|AA:BB:CC:DD:EE:01".to_owned();
             app.printer_connected = true;
         }
         app
@@ -8188,7 +8200,7 @@ impl App {
                     let (name, address) = record.split_once('\u{1e}').unwrap_or((record, ""));
                     self.printer_connected = true;
                     self.printer_connecting = None;
-                    self.rules.printer_device = format!("{name}|{address}");
+                    self.printer_device = format!("{name}|{address}");
                     self.toast = Some(crate::tf!("已连接打印设备：{name}", td(name)));
                     if let Some(bytes) = self.printer_pending_print.take() {
                         printer::print_bytes(&bytes);
@@ -8221,7 +8233,7 @@ impl App {
 
     /// 落单记录点「打印」：已连接打印设备才打开预览；否则弹确认框引导去连接。
     fn request_print(&mut self, index: usize) {
-        if printer_ready(&self.rules.printer_device) {
+        if printer_ready(&self.printer_device) {
             self.print_order = Some(index);
         } else {
             self.print_connect_confirm = true;
@@ -10509,9 +10521,9 @@ impl App {
     }
 
     /// 蓝牙打印全屏页：显示当前连接状态、可选设备列表，连接/断开即写回
-    /// `rules.printer_device`（随 rules 云同步）。真实配对在系统蓝牙里完成。
+    /// 本机 `printer_device`（只存本机，不随云同步）。真实配对在系统蓝牙里完成。
     fn bluetooth_page(&mut self, ui: &mut egui::Ui) {
-        let connected = self.rules.printer_device.clone();
+        let connected = self.printer_device.clone();
         let connected_name = printer_device_name(&connected).to_owned();
         let connecting_name = self.printer_connecting.clone();
         let mut connect_to: Option<(String, String)> = None;
@@ -10699,12 +10711,12 @@ impl App {
                 self.toast = Some(crate::tf!("正在连接打印机：{name}", td(&name)));
                 printer::connect(&address);
             } else {
-                self.rules.printer_device = name.clone();
+                self.printer_device = name.clone();
                 self.toast = Some(crate::tf!("已连接打印设备：{name}", td(&name)));
             }
         }
         if disconnect {
-            self.rules.printer_device.clear();
+            self.printer_device.clear();
             self.printer_connected = false;
             self.printer_connecting = None;
             self.printer_pending_print = None;
@@ -10763,6 +10775,7 @@ impl App {
                 &self.orders,
                 &self.sellers,
                 &self.stores,
+                &self.printer_device,
             )
         }) {
             return;
@@ -10906,7 +10919,8 @@ impl App {
         save_setting(connection, "event_name", &self.rules.event_name);
         save_setting(connection, "order_lock_at", &self.rules.order_lock_at);
         save_setting(connection, "locked_numbers", &self.rules.locked_numbers.join(","));
-        save_setting(connection, "printer_device", &self.rules.printer_device);
+        // 打印设备只存本机，不进 rules JSON、不入同步队列。
+        save_setting(connection, "printer_device", &self.printer_device);
         save_setting(
             connection,
             "qr_enabled",
@@ -10929,6 +10943,7 @@ impl App {
                 orders: self.orders.clone(),
                 sellers: self.sellers.clone(),
                 stores: self.stores.clone(),
+                printer_device: self.printer_device.clone(),
             });
             // 首帧基线用完即弃，之后一律和「上次写盘」比较。
             self.loaded = None;
@@ -10990,13 +11005,13 @@ impl App {
                 printer::print_bytes(&bytes);
                 self.toast = Some(t("正在发送到打印机…").to_owned());
             } else if let Some(address) =
-                printer_device_addr(&self.rules.printer_device).map(str::to_owned)
+                printer_device_addr(&self.printer_device).map(str::to_owned)
             {
-                // App 重启后 rules 里还留着设备地址但 socket 已断：先自动重连，
+                // App 重启后本机设置里还留着设备地址但 socket 已断：先自动重连，
                 // 连上后由 `handle_printer_events` 把这份小票发出去。
                 self.printer_pending_print = Some(bytes);
                 self.printer_connecting =
-                    Some(printer_device_name(&self.rules.printer_device).to_owned());
+                    Some(printer_device_name(&self.printer_device).to_owned());
                 self.toast = Some(t("正在连接打印机…").to_owned());
                 printer::connect(&address);
             } else {
@@ -11560,7 +11575,6 @@ fn rules_json(rules: &Rules) -> String {
         "event_name": rules.event_name,
         "order_lock_at": rules.order_lock_at,
         "locked_numbers": rules.locked_numbers,
-        "printer_device": rules.printer_device,
         "qr_enabled": rules.qr_enabled,
     })
     .to_string()
@@ -12132,6 +12146,7 @@ impl App {
             orders: self.orders.clone(),
             sellers: self.sellers.clone(),
             stores: self.stores.clone(),
+            printer_device: self.printer_device.clone(),
         });
         self.loaded = None;
         self.account_baseline = Some(AccountSnapshot {
@@ -12253,9 +12268,7 @@ fn load_rules(connection: &Connection, rules: &mut Rules) {
     if let Some(value) = setting_value(connection, "locked_numbers") {
         rules.locked_numbers = parse_locked_numbers(&value);
     }
-    if let Some(value) = setting_value(connection, "printer_device") {
-        rules.printer_device = value;
-    }
+    // 打印设备已拆出 Rules，只在 App 里按本机读取，不参与 rules 同步。
     if let Some(value) = setting_value(connection, "qr_enabled") {
         rules.qr_enabled = value == "1";
     }
@@ -15668,7 +15681,7 @@ fn printer_ready(device: &str) -> bool {
     !device.trim().is_empty()
 }
 
-/// `rules.printer_device` 在 Android 上存 `名称|地址`（蓝牙设备名 + MAC），
+/// 本机 `printer_device` 在 Android 上存 `名称|地址`（蓝牙设备名 + MAC），
 /// 桌面演示或旧版数据只有名称。取展示名用这个函数。
 fn printer_device_name(stored: &str) -> &str {
     stored.split_once('|').map(|(name, _)| name).unwrap_or(stored)
@@ -17944,6 +17957,7 @@ mod persist_tests {
             orders: vec![order],
             sellers: Vec::new(),
             stores: Vec::new(),
+            printer_device: String::new(),
         };
         // 订单被整单删除：订单和它的票都要留墓碑。
         record_sync_changes(&connection, Some(&prev), &rules, &[], &[], &[], 1_700_000_000_500);
@@ -17965,6 +17979,7 @@ mod persist_tests {
             orders: vec![order.clone()],
             sellers: Vec::new(),
             stores: Vec::new(),
+            printer_device: String::new(),
         };
         order.voided = true;
         record_sync_changes(&connection, Some(&prev), &rules, &[order], &[], &[], 1_700_000_000_700);
@@ -17987,6 +18002,7 @@ mod persist_tests {
             orders: vec![first],
             sellers: Vec::new(),
             stores: Vec::new(),
+            printer_device: String::new(),
         };
         record_sync_changes(&connection, Some(&prev), &rules, &[second.clone()], &[], &[], 1);
         // 同一行第二次修改不应该排队两次。
@@ -18005,6 +18021,7 @@ mod persist_tests {
             orders: Vec::new(),
             sellers: Vec::new(),
             stores: Vec::new(),
+            printer_device: String::new(),
         };
         record_sync_changes(&connection, Some(&prev), &rules, &[], &[], &[], 1);
         assert!(outbox_rows(&connection, "settings").is_empty(), "规则没变就不该推送");
@@ -18023,6 +18040,7 @@ mod persist_tests {
             sellers: seed_sellers(),
             stores: seed_stores(),
             rules,
+            printer_device: String::new(),
         }
     }
 
@@ -18035,6 +18053,7 @@ mod persist_tests {
             &state.orders,
             &state.sellers,
             &state.stores,
+            &state.printer_device,
         ));
     }
 
@@ -18051,6 +18070,7 @@ mod persist_tests {
             &state.orders,
             &state.sellers,
             &state.stores,
+            &state.printer_device,
         ));
 
         let mut orders = state.orders.clone();
@@ -18063,6 +18083,7 @@ mod persist_tests {
             &orders,
             &state.sellers,
             &state.stores,
+            &state.printer_device,
         ));
 
         let mut sellers = state.sellers.clone();
@@ -18075,6 +18096,7 @@ mod persist_tests {
             &state.orders,
             &sellers,
             &state.stores,
+            &state.printer_device,
         ));
 
         let mut stores = state.stores.clone();
@@ -18087,6 +18109,17 @@ mod persist_tests {
             &state.orders,
             &state.sellers,
             &stores,
+            &state.printer_device,
+        ));
+
+        // 打印机连接是本机配置，也要落盘：变化必须触发一次写入。
+        assert!(!persisted_state_unchanged(
+            &state,
+            &state.rules,
+            &state.orders,
+            &state.sellers,
+            &state.stores,
+            "POS-58|AA:BB:CC:DD:EE:01",
         ));
     }
 
@@ -18291,10 +18324,15 @@ mod persist_tests {
             "four_first_two", "four_first_last", "four_second_full", "four_second_three",
             "four_second_two", "four_third_full", "four_third_three", "four_third_two",
             "drawn_first", "drawn_second", "drawn_third", "event_name", "order_lock_at",
-            "locked_numbers", "printer_device", "qr_enabled",
+            "locked_numbers", "qr_enabled",
         ] {
             assert!(value.get(key).is_some(), "rules JSON 缺少字段 {key}");
         }
+        // 打印设备按设备独立：不能出现在同步的 rules JSON 里。
+        assert!(
+            value.get("printer_device").is_none(),
+            "printer_device 不应随 rules 同步"
+        );
         // 规则没变时不应重复入队。
         assert!(prev_rules != rules);
     }
@@ -20039,6 +20077,23 @@ mod printer_tests {
         // ASCII 直通；无法表示的字符（中文）替换为 ?
         assert_eq!(cp850_encode("A-1 $0.25"), b"A-1 $0.25".to_vec());
         assert_eq!(cp850_encode("中心店"), b"???".to_vec());
+    }
+
+    #[test]
+    fn printer_device_is_local_setting_not_in_rules_json() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+            .unwrap();
+        save_setting(&connection, "printer_device", "POS-58|11:22:33:44:55:66");
+        let mut rules = Rules::default();
+        load_rules(&connection, &mut rules);
+        // 打印设备只留在本机 settings，不进 rules JSON（也就不会入同步队列）。
+        assert!(!rules_json(&rules).contains("printer_device"));
+        assert_eq!(
+            setting_value(&connection, "printer_device").as_deref(),
+            Some("POS-58|11:22:33:44:55:66")
+        );
     }
 
     #[test]
