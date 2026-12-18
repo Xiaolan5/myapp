@@ -284,7 +284,7 @@ mod ime {
     }
 
     /// Calls a static no-argument method such as `hide()`.
-    fn call_void(method: &str) {
+    pub(crate) fn call_void(method: &str) {
         let Some((env, class)) = class_and_env() else {
             crate::input_log("ime: call before install");
             return;
@@ -469,6 +469,87 @@ mod ime {
             let args = [jvalue { l: arg }, jvalue { l: mode_arg }];
             call_a(env, class, mid, args.as_ptr());
             describe_exception(env, "startScanner");
+        }
+    }
+
+    /// `MainActivity.<method>(String)` — 蓝牙打印桥的字符串参数调用
+    /// （`connectPrinter(String address)`）。
+    pub(crate) fn call_with_string(method: &str, value: &str) {
+        let Some((env, class)) = class_and_env() else {
+            return;
+        };
+        let Ok(name) = std::ffi::CString::new(method) else {
+            return;
+        };
+        let Ok(text) = std::ffi::CString::new(value) else {
+            return;
+        };
+        let signature = c"(Ljava/lang/String;)V";
+        unsafe {
+            let (Some(get_id), Some(call_a), Some(new_string)) = (
+                (**env).GetStaticMethodID,
+                (**env).CallStaticVoidMethodA,
+                (**env).NewStringUTF,
+            ) else {
+                return;
+            };
+            let mid = get_id(env, class, name.as_ptr(), signature.as_ptr());
+            if mid.is_null() {
+                crate::input_log("ime: string method missing");
+                describe_exception(env, method);
+                return;
+            }
+            let arg = new_string(env, text.as_ptr());
+            if arg.is_null() {
+                return;
+            }
+            let args = [jvalue { l: arg }];
+            call_a(env, class, mid, args.as_ptr());
+            describe_exception(env, method);
+        }
+    }
+
+    /// `MainActivity.<method>(byte[])` — 蓝牙打印桥的字节流调用
+    /// （`printBytes(byte[] data)` 发送 ESC/POS 指令）。
+    pub(crate) fn call_with_bytes(method: &str, data: &[u8]) {
+        let Some((env, class)) = class_and_env() else {
+            return;
+        };
+        let Ok(name) = std::ffi::CString::new(method) else {
+            return;
+        };
+        let signature = c"([B)V";
+        unsafe {
+            let (Some(get_id), Some(call_a), Some(new_array), Some(set_region)) = (
+                (**env).GetStaticMethodID,
+                (**env).CallStaticVoidMethodA,
+                (**env).NewByteArray,
+                (**env).SetByteArrayRegion,
+            ) else {
+                return;
+            };
+            let mid = get_id(env, class, name.as_ptr(), signature.as_ptr());
+            if mid.is_null() {
+                crate::input_log("ime: bytes method missing");
+                describe_exception(env, method);
+                return;
+            }
+            let array = new_array(env, data.len() as jsize);
+            if array.is_null() {
+                return;
+            }
+            if !data.is_empty() {
+                set_region(
+                    env,
+                    array,
+                    0,
+                    data.len() as jsize,
+                    data.as_ptr() as *const jbyte,
+                );
+            }
+            let args = [jvalue { l: array }];
+            call_a(env, class, mid, args.as_ptr());
+            describe_exception(env, method);
         }
     }
 
@@ -932,6 +1013,120 @@ mod scan {
             .map(|mut q| std::mem::take(&mut *q))
             .unwrap_or_default()
     }
+}
+
+/// 蓝牙小票打印机桥（经典蓝牙 SPP + ESC/POS）。Java 侧 `Printer` 负责权限、
+/// socket 连接与字节发送，结果通过 `onPrinterEvent` 回调入队，Rust 每帧取走。
+#[cfg(target_os = "android")]
+mod printer {
+    use std::ffi::CStr;
+    use std::sync::{Mutex, OnceLock};
+
+    use jni_sys::*;
+
+    static QUEUE: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+    static REPAINT_CTX: OnceLock<eframe::egui::Context> = OnceLock::new();
+
+    fn queue() -> &'static Mutex<Vec<String>> {
+        QUEUE.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    pub fn set_ctx(ctx: eframe::egui::Context) {
+        let _ = REPAINT_CTX.set(ctx);
+    }
+
+    pub fn take() -> Vec<String> {
+        queue()
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default()
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_sanbiao_lite_MainActivity_onPrinterEvent(
+        env: *mut JNIEnv,
+        _class: jobject,
+        event: jstring,
+    ) {
+        let value = if event.is_null() {
+            String::new()
+        } else {
+            unsafe {
+                let get_chars = (**env).GetStringUTFChars;
+                let release = (**env).ReleaseStringUTFChars;
+                if let (Some(get_chars), Some(release)) = (get_chars, release) {
+                    let ptr = get_chars(env, event, std::ptr::null_mut());
+                    if ptr.is_null() {
+                        String::new()
+                    } else {
+                        let owned = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+                        release(env, event, ptr);
+                        owned
+                    }
+                } else {
+                    String::new()
+                }
+            }
+        };
+        if let Ok(mut q) = queue().lock() {
+            q.push(value);
+        }
+        if let Some(ctx) = REPAINT_CTX.get() {
+            ctx.request_repaint();
+        }
+    }
+
+    /// 列出系统里已配对的蓝牙设备（结果以 `printers` 事件回传）。
+    pub fn list_devices() {
+        crate::ime::call_void("listPrinters");
+    }
+
+    /// 连接指定 MAC 地址的打印机（结果以 `connected` / `error` 事件回传）。
+    pub fn connect(address: &str) {
+        crate::ime::call_with_string("connectPrinter", address);
+    }
+
+    pub fn disconnect() {
+        crate::ime::call_void("disconnectPrinter");
+    }
+
+    /// 发送 ESC/POS 字节流（结果以 `printed` / `error` 事件回传）。
+    pub fn print_bytes(data: &[u8]) {
+        crate::ime::call_with_bytes("printBytes", data);
+    }
+
+    pub fn open_settings() {
+        crate::ime::call_void("openBluetoothSettings");
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+mod printer {
+    use std::sync::{Mutex, OnceLock};
+
+    static QUEUE: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+    /// Dev-only：桌面截图/测试时把一条与真机格式相同的打印事件塞进队列。
+    pub fn push_dev(event: &str) {
+        let queue = QUEUE.get_or_init(|| Mutex::new(Vec::new()));
+        if let Ok(mut q) = queue.lock() {
+            q.push(event.to_owned());
+        }
+    }
+
+    pub fn set_ctx(_ctx: eframe::egui::Context) {}
+    pub fn take() -> Vec<String> {
+        QUEUE
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default()
+    }
+    pub fn list_devices() {}
+    pub fn connect(_address: &str) {}
+    pub fn disconnect() {}
+    pub fn print_bytes(_data: &[u8]) {}
+    pub fn open_settings() {}
 }
 
 /// Mirror a programmatic buffer change into the Android IME host. Desktop has
@@ -1906,6 +2101,16 @@ struct App {
     paste_open: bool,
     paste_mode: PasteMode,
     paste_input: String,
+    /// 蓝牙打印：已配对设备（名称、地址），来自 Android 系统蓝牙列表。
+    printer_devices: Vec<(String, String)>,
+    /// 是否已请求过设备列表（进入蓝牙页首次自动拉取）。
+    printer_list_loaded: bool,
+    /// 正在连接的设备名（连接期间在列表里显示「连接中…」）。
+    printer_connecting: Option<String>,
+    /// 当前 socket 是否已连上打印机（App 重启后 rules 里可能还留着设备名）。
+    printer_connected: bool,
+    /// 打印时若尚未连接：先连接，成功后自动发送这份小票字节。
+    printer_pending_print: Option<Vec<u8>>,
     /// 落单页左上角 TT 图标的「输入单号」弹窗：输入落单记录里的单号，
     /// 把该订单的号码恢复回当前草稿。
     restore_open: bool,
@@ -2552,6 +2757,7 @@ impl App {
         #[cfg(target_os = "android")]
         ime::set_ctx(cc.egui_ctx.clone());
         scan::set_ctx(cc.egui_ctx.clone());
+        printer::set_ctx(cc.egui_ctx.clone());
         configure_fonts(&cc.egui_ctx);
         configure_style(&cc.egui_ctx);
 
@@ -2672,6 +2878,11 @@ impl App {
                 PasteMode::NumberQty
             },
             paste_input: paste_text_argument().unwrap_or_default(),
+            printer_devices: Vec::new(),
+            printer_list_loaded: false,
+            printer_connecting: None,
+            printer_connected: false,
+            printer_pending_print: None,
             restore_open: std::env::args().any(|arg| arg == "--restore-open"),
             restore_input: restore_text_argument().unwrap_or_default(),
             order_search: String::new(),
@@ -2862,6 +3073,20 @@ impl App {
         #[cfg(not(target_os = "android"))]
         if let Some(text) = toast_argument() {
             app.toast = Some(text);
+        }
+        // 桌面验证用：`--demo-printer` 铺一组已配对蓝牙打印机并标记已连接，
+        // 用于截取真实设备列表样式的蓝牙打印页。
+        #[cfg(not(target_os = "android"))]
+        if std::env::args().any(|arg| arg == "--demo-printer") {
+            app.printer_devices = vec![
+                ("POS-58 蓝牙打印机".to_owned(), "AA:BB:CC:DD:EE:01".to_owned()),
+                ("Xprinter XP-P322".to_owned(), "AA:BB:CC:DD:EE:02".to_owned()),
+                ("佳博 GP-58 小票机".to_owned(), "AA:BB:CC:DD:EE:03".to_owned()),
+            ];
+            app.printer_list_loaded = true;
+            app.rules.printer_device =
+                "POS-58 蓝牙打印机|AA:BB:CC:DD:EE:01".to_owned();
+            app.printer_connected = true;
         }
         app
     }
@@ -7933,6 +8158,58 @@ impl App {
         order_visible(&self.visible_seller(), order)
     }
 
+    /// 处理 Android 蓝牙打印桥回传的事件：设备列表 / 连接结果 / 打印结果。
+    /// 事件字段用 U+001F 分隔，设备记录内名称与地址用 U+001E 分隔。
+    fn handle_printer_events(&mut self) {
+        for event in printer::take() {
+            let mut parts = event.split('\u{1f}');
+            match parts.next().unwrap_or_default() {
+                "printers" => {
+                    let mut devices = Vec::new();
+                    for record in parts {
+                        if let Some((name, address)) = record.split_once('\u{1e}') {
+                            devices.push((name.to_owned(), address.to_owned()));
+                        }
+                    }
+                    self.printer_devices = devices;
+                    self.printer_list_loaded = true;
+                }
+                "connected" => {
+                    let record = parts.next().unwrap_or_default();
+                    let (name, address) = record.split_once('\u{1e}').unwrap_or((record, ""));
+                    self.printer_connected = true;
+                    self.printer_connecting = None;
+                    self.rules.printer_device = format!("{name}|{address}");
+                    self.toast = Some(crate::tf!("已连接打印设备：{name}", td(name)));
+                    if let Some(bytes) = self.printer_pending_print.take() {
+                        printer::print_bytes(&bytes);
+                        self.toast = Some(t("正在发送到打印机…").to_owned());
+                    }
+                }
+                "printed" => {
+                    self.toast = Some(t("小票已发送到打印机").to_owned());
+                }
+                "disconnected" => {
+                    self.printer_connected = false;
+                    self.printer_connecting = None;
+                }
+                "disabled" => {
+                    self.printer_connecting = None;
+                    self.toast = Some(t("请先打开手机蓝牙").to_owned());
+                }
+                "error" => {
+                    self.printer_connecting = None;
+                    self.printer_pending_print = None;
+                    let message = parts.next().unwrap_or_default();
+                    if !message.is_empty() {
+                        self.toast = Some(message.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// 落单记录点「打印」：已连接打印设备才打开预览；否则弹确认框引导去连接。
     fn request_print(&mut self, index: usize) {
         if printer_ready(&self.rules.printer_device) {
@@ -10223,9 +10500,29 @@ impl App {
     /// `rules.printer_device`（随 rules 云同步）。真实配对在系统蓝牙里完成。
     fn bluetooth_page(&mut self, ui: &mut egui::Ui) {
         let connected = self.rules.printer_device.clone();
-        let mut connect_to: Option<String> = None;
+        let connected_name = printer_device_name(&connected).to_owned();
+        let connecting_name = self.printer_connecting.clone();
+        let mut connect_to: Option<(String, String)> = None;
         let mut disconnect = false;
         let mut open_settings = false;
+        let mut refresh = false;
+
+        // 进入蓝牙页首次自动拉取系统里已配对的设备（Android）。
+        #[cfg(target_os = "android")]
+        if !self.printer_list_loaded {
+            self.printer_list_loaded = true;
+            printer::list_devices();
+        }
+        // 桌面端没有蓝牙栈：未用 --demo-printer 预置设备时沿用演示设备列表。
+        let devices: Vec<(String, String)> =
+            if self.printer_devices.is_empty() && !cfg!(target_os = "android") {
+                BLUETOOTH_PRINTERS
+                    .iter()
+                    .map(|name| ((*name).to_owned(), String::new()))
+                    .collect()
+            } else {
+                self.printer_devices.clone()
+            };
 
         let width = ui.available_width().min(560.0);
         egui::Frame::new()
@@ -10259,10 +10556,13 @@ impl App {
                             );
                         } else {
                             ui.label(
-                                RichText::new(crate::tf!("已连接：{connected}", td(&connected)))
-                                    .size(14.0)
-                                    .strong()
-                                    .color(INK),
+                                RichText::new(crate::tf!(
+                                    "已连接：{connected}",
+                                    td(&connected_name)
+                                ))
+                                .size(14.0)
+                                .strong()
+                                .color(INK),
                             );
                             ui.add_space(4.0);
                             ui.label(
@@ -10288,7 +10588,22 @@ impl App {
                     });
 
                 ui.add_space(16.0);
-                ui.label(RichText::new(t("可选设备")).size(13.0).strong().color(INK));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(t("可选设备")).size(13.0).strong().color(INK));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(t("刷新设备")).size(11.5).color(BLUE),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            refresh = true;
+                        }
+                    });
+                });
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(t("请先在系统蓝牙中完成配对，再在此连接。"))
@@ -10297,8 +10612,17 @@ impl App {
                 );
                 ui.add_space(8.0);
 
-                for name in BLUETOOTH_PRINTERS {
-                    let is_current = *name == connected;
+                if devices.is_empty() {
+                    ui.label(
+                        RichText::new(t("未发现已配对的蓝牙设备，请先在系统蓝牙中配对打印机"))
+                            .size(12.0)
+                            .color(MUTED),
+                    );
+                    ui.add_space(4.0);
+                }
+                for (name, address) in &devices {
+                    let is_current = !connected.is_empty() && *name == connected_name;
+                    let is_connecting = connecting_name.as_deref() == Some(name.as_str());
                     egui::Frame::new()
                         .fill(BG)
                         .corner_radius(8.0)
@@ -10309,6 +10633,10 @@ impl App {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if is_current {
                                         ui.label(RichText::new(t("使用中")).size(11.0).color(TEAL));
+                                    } else if is_connecting {
+                                        ui.label(
+                                            RichText::new(t("连接中…")).size(11.0).color(MUTED),
+                                        );
                                     } else if ui
                                         .add(
                                             egui::Button::new(
@@ -10319,7 +10647,7 @@ impl App {
                                         )
                                         .clicked()
                                     {
-                                        connect_to = Some((*name).to_owned());
+                                        connect_to = Some((name.clone(), address.clone()));
                                     }
                                 });
                             });
@@ -10342,12 +10670,33 @@ impl App {
                 }
             });
 
-        if let Some(name) = connect_to {
-            self.rules.printer_device = name.clone();
-            self.toast = Some(crate::tf!("已连接打印设备：{name}", td(&name)));
+        if refresh {
+            #[cfg(target_os = "android")]
+            {
+                self.printer_list_loaded = true;
+                printer::list_devices();
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                self.toast = Some(t("桌面端请使用演示设备列表").to_owned());
+            }
+        }
+        if let Some((name, address)) = connect_to {
+            if cfg!(target_os = "android") {
+                self.printer_connecting = Some(name.clone());
+                self.toast = Some(crate::tf!("正在连接打印机：{name}", td(&name)));
+                printer::connect(&address);
+            } else {
+                self.rules.printer_device = name.clone();
+                self.toast = Some(crate::tf!("已连接打印设备：{name}", td(&name)));
+            }
         }
         if disconnect {
             self.rules.printer_device.clear();
+            self.printer_connected = false;
+            self.printer_connecting = None;
+            self.printer_pending_print = None;
+            printer::disconnect();
             self.toast = Some(t("已断开打印设备").to_owned());
         }
         if open_settings {
@@ -10358,9 +10707,8 @@ impl App {
     fn open_bluetooth_settings(&mut self) {
         #[cfg(target_os = "android")]
         {
-            // Android 端提示用户到系统设置里配对（真实跳转需 JNI intent，
-            // 当前仅做界面流程演示，不改动底层蓝牙栈）。
-            self.toast = Some(t("请在系统设置 → 蓝牙中完成打印机配对").to_owned());
+            // 跳系统蓝牙设置页，让用户配对打印机；配对完回到蓝牙页点「刷新设备」。
+            printer::open_settings();
         }
         #[cfg(not(target_os = "android"))]
         {
@@ -10622,15 +10970,39 @@ impl App {
     }
 
     fn print_order_ticket(&mut self, order: &Order) {
-        let path = std::env::temp_dir().join(format!("sanbiao_receipt_{}.txt", order.id));
-        if std::fs::write(&path, self.receipt_text(order)).is_ok() {
-            let _ = std::process::Command::new("notepad")
-                .arg("/p")
-                .arg(&path)
-                .spawn();
-            self.toast = Some(t("小票已发送到系统默认打印机").to_owned());
-        } else {
-            self.toast = Some(t("打印内容生成失败").to_owned());
+        let receipt = self.receipt_text(order);
+        #[cfg(target_os = "android")]
+        {
+            let bytes = escpos_receipt(&receipt);
+            if self.printer_connected {
+                printer::print_bytes(&bytes);
+                self.toast = Some(t("正在发送到打印机…").to_owned());
+            } else if let Some(address) =
+                printer_device_addr(&self.rules.printer_device).map(str::to_owned)
+            {
+                // App 重启后 rules 里还留着设备地址但 socket 已断：先自动重连，
+                // 连上后由 `handle_printer_events` 把这份小票发出去。
+                self.printer_pending_print = Some(bytes);
+                self.printer_connecting =
+                    Some(printer_device_name(&self.rules.printer_device).to_owned());
+                self.toast = Some(t("正在连接打印机…").to_owned());
+                printer::connect(&address);
+            } else {
+                self.toast = Some(t("请先在蓝牙打印页连接打印设备").to_owned());
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let path = std::env::temp_dir().join(format!("sanbiao_receipt_{}.txt", order.id));
+            if std::fs::write(&path, &receipt).is_ok() {
+                let _ = std::process::Command::new("notepad")
+                    .arg("/p")
+                    .arg(&path)
+                    .spawn();
+                self.toast = Some(t("小票已发送到系统默认打印机").to_owned());
+            } else {
+                self.toast = Some(t("打印内容生成失败").to_owned());
+            }
         }
     }
 
@@ -12379,8 +12751,9 @@ impl eframe::App for App {
                 }
                 ctx.request_repaint();
             }
+            // 蓝牙打印桥事件：设备列表 / 连接结果 / 打印结果。
+            self.handle_printer_events();
         }
-        // 服务器登录校验结果：通过才放行，断网/账号被删都停在登录页。
         if self.auth_pending || self.login_rx.is_some() {
             self.poll_login();
             // 等网络期间保持出帧，否则结果回来了界面也不刷新。
@@ -15280,6 +15653,167 @@ fn order_visible(scope: &Option<String>, order: &Order) -> bool {
 /// 是否已连接可用的打印设备：设备名为空（含纯空白）视为未连接。
 fn printer_ready(device: &str) -> bool {
     !device.trim().is_empty()
+}
+
+/// `rules.printer_device` 在 Android 上存 `名称|地址`（蓝牙设备名 + MAC），
+/// 桌面演示或旧版数据只有名称。取展示名用这个函数。
+fn printer_device_name(stored: &str) -> &str {
+    stored.split_once('|').map(|(name, _)| name).unwrap_or(stored)
+}
+
+/// 取蓝牙设备地址；旧版纯名称数据或空地址返回 None。
+fn printer_device_addr(stored: &str) -> Option<&str> {
+    stored
+        .split_once('|')
+        .map(|(_, addr)| addr.trim())
+        .filter(|addr| !addr.is_empty())
+}
+
+/// 把 `receipt_text` 的纯文本小票封装成 ESC/POS 指令流（58mm 热敏机，32 列）：
+/// 初始化 → 首行店名居中加粗倍宽倍高 → 其余行普通字号左对齐 → 走纸 4 行 → 切纸。
+fn escpos_receipt(receipt: &str) -> Vec<u8> {
+    const ESC_INIT: [u8; 2] = [0x1B, 0x40];
+    const ALIGN_CENTER: [u8; 3] = [0x1B, 0x61, 0x01];
+    const ALIGN_LEFT: [u8; 3] = [0x1B, 0x61, 0x00];
+    const BOLD_ON: [u8; 3] = [0x1B, 0x45, 0x01];
+    const BOLD_OFF: [u8; 3] = [0x1B, 0x45, 0x00];
+    const SIZE_DOUBLE: [u8; 3] = [0x1D, 0x21, 0x11];
+    const SIZE_NORMAL: [u8; 3] = [0x1D, 0x21, 0x00];
+    const FEED: [u8; 3] = [0x1B, 0x64, 0x04];
+    const CUT: [u8; 3] = [0x1D, 0x56, 0x00];
+
+    let mut out = Vec::with_capacity(receipt.len() + 40);
+    out.extend_from_slice(&ESC_INIT);
+    let mut lines = receipt.lines();
+    if let Some(first) = lines.next() {
+        out.extend_from_slice(&ALIGN_CENTER);
+        out.extend_from_slice(&BOLD_ON);
+        out.extend_from_slice(&SIZE_DOUBLE);
+        out.extend_from_slice(&cp850_encode(first));
+        out.push(b'\n');
+        out.extend_from_slice(&SIZE_NORMAL);
+        out.extend_from_slice(&BOLD_OFF);
+        out.extend_from_slice(&ALIGN_LEFT);
+    }
+    for line in lines {
+        out.extend_from_slice(&cp850_encode(line));
+        out.push(b'\n');
+    }
+    out.extend_from_slice(&FEED);
+    out.extend_from_slice(&CUT);
+    out
+}
+
+/// 小票文本编码：ASCII 直通；常见西语重音/符号按 CP850 单字节输出（热敏机
+/// 默认代码页）；中文等无法表示的字符替换成 `?`，避免打印机乱码。
+fn cp850_encode(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            out.push(ch as u8);
+        } else if let Some(byte) = cp850_char(ch) {
+            out.push(byte);
+        } else {
+            out.push(b'?');
+        }
+    }
+    out
+}
+
+fn cp850_char(ch: char) -> Option<u8> {
+    Some(match ch {
+        'Ç' => 0x80,
+        'ü' => 0x81,
+        'é' => 0x82,
+        'â' => 0x83,
+        'ä' => 0x84,
+        'à' => 0x85,
+        'å' => 0x86,
+        'ç' => 0x87,
+        'ê' => 0x88,
+        'ë' => 0x89,
+        'è' => 0x8A,
+        'ï' => 0x8B,
+        'î' => 0x8C,
+        'ì' => 0x8D,
+        'Ä' => 0x8E,
+        'Å' => 0x8F,
+        'É' => 0x90,
+        'æ' => 0x91,
+        'Æ' => 0x92,
+        'ô' => 0x93,
+        'ö' => 0x94,
+        'ò' => 0x95,
+        'û' => 0x96,
+        'ù' => 0x97,
+        'ÿ' => 0x98,
+        'Ö' => 0x99,
+        'Ü' => 0x9A,
+        'ø' => 0x9B,
+        '£' => 0x9C,
+        'Ø' => 0x9D,
+        '×' => 0x9E,
+        'ƒ' => 0x9F,
+        'á' => 0xA0,
+        'í' => 0xA1,
+        'ó' => 0xA2,
+        'ú' => 0xA3,
+        'ñ' => 0xA4,
+        'Ñ' => 0xA5,
+        'ª' => 0xA6,
+        'º' => 0xA7,
+        '¿' => 0xA8,
+        '®' => 0xA9,
+        '¬' => 0xAA,
+        '½' => 0xAB,
+        '¼' => 0xAC,
+        '¡' => 0xAD,
+        '«' => 0xAE,
+        '»' => 0xAF,
+        'Á' => 0xB5,
+        'Â' => 0xB6,
+        'À' => 0xB7,
+        '©' => 0xB8,
+        '¢' => 0xBD,
+        '¥' => 0xBE,
+        'ã' => 0xC6,
+        'Ã' => 0xC7,
+        'ð' => 0xD0,
+        'Ð' => 0xD1,
+        'Ê' => 0xD2,
+        'Ë' => 0xD3,
+        'È' => 0xD4,
+        'Í' => 0xD6,
+        'Î' => 0xD7,
+        'Ï' => 0xD8,
+        'Ì' => 0xDE,
+        'Ó' => 0xE0,
+        'ß' => 0xE1,
+        'Ô' => 0xE2,
+        'Ò' => 0xE3,
+        'õ' => 0xE4,
+        'Õ' => 0xE5,
+        'µ' => 0xE6,
+        'þ' => 0xE7,
+        'Þ' => 0xE8,
+        'Ú' => 0xE9,
+        'Û' => 0xEA,
+        'Ù' => 0xEB,
+        'ý' => 0xEC,
+        'Ý' => 0xED,
+        '±' => 0xF1,
+        '¾' => 0xF3,
+        '¶' => 0xF4,
+        '§' => 0xF5,
+        '÷' => 0xF6,
+        '°' => 0xF8,
+        '¨' => 0xF9,
+        '·' => 0xFA,
+        '¹' => 0xFB,
+        '³' => 0xFC,
+        '²' => 0xFD,
+        _ => return None,
+    })
 }
 
 fn order_matches(order: &Order, query: &str) -> bool {
@@ -19344,5 +19878,96 @@ mod restore_order_tests {
         assert_eq!(orders.len(), 1);
         assert_eq!(orders[0].tickets.len(), 2);
         assert!(!orders[0].voided);
+    }
+}
+
+#[cfg(test)]
+mod printer_tests {
+    use super::*;
+
+    #[test]
+    fn escpos_receipt_has_init_center_bold_and_cut() {
+        let receipt = "buenas suerte\n2026-12-18 10:00:00\nTotal: $37.50";
+        let bytes = escpos_receipt(receipt);
+        // 初始化
+        assert_eq!(&bytes[..2], &[0x1B, 0x40]);
+        // 首行居中 + 加粗 + 倍宽倍高
+        assert_eq!(&bytes[2..5], &[0x1B, 0x61, 0x01]);
+        assert_eq!(&bytes[5..8], &[0x1B, 0x45, 0x01]);
+        assert_eq!(&bytes[8..11], &[0x1D, 0x21, 0x11]);
+        // 首行文字 + 换行，之后恢复普通字号、取消加粗、左对齐
+        let header = b"buenas suerte\n";
+        assert_eq!(&bytes[11..11 + header.len()], header);
+        let rest = 11 + header.len();
+        assert_eq!(&bytes[rest..rest + 3], &[0x1D, 0x21, 0x00]);
+        assert_eq!(&bytes[rest + 3..rest + 6], &[0x1B, 0x45, 0x00]);
+        assert_eq!(&bytes[rest + 6..rest + 9], &[0x1B, 0x61, 0x00]);
+        // 正文按行输出
+        assert!(bytes
+            .windows(b"Total: $37.50\n".len())
+            .any(|w| w == b"Total: $37.50\n"));
+        // 走纸 + 切纸
+        assert_eq!(
+            &bytes[bytes.len() - 6..],
+            &[0x1B, 0x64, 0x04, 0x1D, 0x56, 0x00]
+        );
+    }
+
+    #[test]
+    fn cp850_encodes_spanish_and_replaces_unknown() {
+        // á=0xA0 í=0xA1 ó=0xA2 ú=0xA3 ñ=0xA4 ü=0x81 ¿=0xA8 ¡=0xAD
+        assert_eq!(cp850_encode("canción"), b"canci\xA2n".to_vec());
+        assert_eq!(cp850_encode("niño"), b"ni\xA4o".to_vec());
+        assert_eq!(cp850_encode("¿Qué?"), b"\xA8Qu\x82?".to_vec());
+        assert_eq!(cp850_encode("¡Sí!"), b"\xADS\xA1!".to_vec());
+        // ASCII 直通；无法表示的字符（中文）替换为 ?
+        assert_eq!(cp850_encode("A-1 $0.25"), b"A-1 $0.25".to_vec());
+        assert_eq!(cp850_encode("中心店"), b"???".to_vec());
+    }
+
+    #[test]
+    fn printer_device_name_and_addr_parse_both_formats() {
+        assert_eq!(printer_device_name("POS-58|11:22:33:44:55:66"), "POS-58");
+        assert_eq!(
+            printer_device_addr("POS-58|11:22:33:44:55:66"),
+            Some("11:22:33:44:55:66")
+        );
+        // 旧版/桌面演示只有名称
+        assert_eq!(printer_device_name("POS-58 蓝牙打印机"), "POS-58 蓝牙打印机");
+        assert_eq!(printer_device_addr("POS-58 蓝牙打印机"), None);
+        assert_eq!(printer_device_addr("POS-58|"), None);
+        assert!(printer_ready("POS-58|11:22:33:44:55:66"));
+    }
+
+    #[test]
+    fn escpos_receipt_matches_32_column_receipt_text() {
+        // 与 App::receipt_text 输出同构的 58mm 小票文本：每行不超过 32 列。
+        let receipt = [
+            "buenas suerte",
+            "2026-12-18 10:00:00",
+            "FacturaID: S301560908336",
+            "Tiempo: 10:00:00",
+            "VendedorID: 红姐",
+            "Efectivo: $0.00",
+            "Precio: $0.25",
+            "--------------------------------",
+            "Numero  Cantidad  Subtotal",
+            "37      100        $25.00",
+            "--------------------------------",
+            "Precio Total: $25.00",
+            "Total: $25.00",
+            "Firma: __________________",
+            "Confirmed",
+            "Guarde su recibo para el canje",
+        ]
+        .join("\n");
+        for line in receipt.lines() {
+            assert!(line.chars().count() <= 32, "line too wide: {line}");
+        }
+        let bytes = escpos_receipt(&receipt);
+        // 初始化 → 居中 → 加粗 → 倍宽倍高 → 首行文字
+        assert!(bytes.starts_with(&[0x1B, 0x40, 0x1B, 0x61, 0x01, 0x1B, 0x45, 0x01, 0x1D, 0x21, 0x11]));
+        // 中文“红姐”按 CP850 替换为 ??，不产生非法字节
+        assert!(bytes.windows(2).any(|w| w == b"??"));
     }
 }

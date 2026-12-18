@@ -64,6 +64,7 @@ public class MainActivity extends Activity {
 
     private static final String PREFS = "sb_admin";
     private static final String KEY_BASE = "base_url";
+    private static final String DEFAULT_BASE = "https://admin.sanbiaolaoduo.com";
     private static final int DEFAULT_PORT = 8788;
 
     private static final int C_BG = 0xFFF3F4F6;
@@ -106,11 +107,8 @@ public class MainActivity extends Activity {
         buildUi();
 
         String base = prefs.getString(KEY_BASE, "");
-        if (base != null && base.length() > 0) {
-            open(base);
-        } else {
-            showSetup();
-        }
+        if (base == null || base.length() == 0) base = DEFAULT_BASE;
+        open(base);
     }
 
     @Override
@@ -156,7 +154,7 @@ public class MainActivity extends Activity {
         s.setSupportZoom(true);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         s.setCacheMode(WebSettings.LOAD_DEFAULT);
-        s.setUserAgentString(s.getUserAgentString() + " SanbiaoAdmin/0.1.0");
+        s.setUserAgentString(s.getUserAgentString() + " SanbiaoAdmin/0.2.0");
 
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
@@ -187,7 +185,7 @@ public class MainActivity extends Activity {
             @Override
             public void onReceivedError(WebView v, WebResourceRequest req, WebResourceError err) {
                 if (req != null && req.isForMainFrame()) {
-                    showError("连不上 " + baseHost() + "，请确认电脑上的后台已启动，且手机和电脑在同一个 WiFi。");
+                    showError("连不上 " + baseHost() + "，请检查手机网络后重试。");
                 }
             }
 
@@ -361,7 +359,7 @@ public class MainActivity extends Activity {
         input = new EditText(this);
         input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         input.setSingleLine(true);
-        input.setHint("http://192.168.1.5:8788");
+        input.setHint(DEFAULT_BASE);
         input.setTextSize(15f);
         input.setTextColor(C_INK);
         input.setHintTextColor(0xFF9CA3AF);
@@ -408,7 +406,7 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         stlp.topMargin = dp(12);
         status.setLayoutParams(stlp);
-        status.setText("电脑上双击 admin\\start.cmd 启动后台，然后把这里填成电脑的局域网地址。");
+        status.setText("默认连接线上后台 " + DEFAULT_BASE + "，也可改成局域网地址。");
         card.addView(status);
 
         TextView clear = new TextView(this);

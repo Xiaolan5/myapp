@@ -55,6 +55,9 @@ public class MainActivity extends NativeActivity {
     /** System clipboard text read by {@link #requestClipboard()}, forwarded to Rust. */
     private static native void onClipboard(String text);
 
+    /** Bluetooth printer bridge events (device list / connected / printed / error). */
+    private static native void onPrinterEvent(String event);
+
     private static final int REQ_CAMERA = 1001;
 
     /** 最近一次点扫码时的语言码，供权限授予后的延迟启动读取。 */
@@ -286,6 +289,7 @@ public class MainActivity extends NativeActivity {
     /** Called from Rust right after android_main starts. Must not touch views inline. */
     public static void install(final Activity activity) {
         sActivity = activity;
+        Printer.install(activity);
         ui(() -> {
             try {
                 ensureField();
@@ -593,6 +597,7 @@ public class MainActivity extends NativeActivity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        Printer.onPermissionResult(requestCode, grantResults);
         if (requestCode == REQ_CAMERA) {
             if (grantResults.length > 0 && grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED) {
                 launchScanner(sPendingLang, sPendingMode);
@@ -605,5 +610,32 @@ public class MainActivity extends NativeActivity {
     /** ScannerActivity hands the decoded QR text back to Rust. */
     public static void scanResult(String text) {
         onScanResult(text == null ? "" : text);
+    }
+
+    // ── 蓝牙打印机桥（Rust JNI 入口，统一转发给 Printer） ──────────────
+
+    public static void listPrinters() {
+        Printer.listDevices();
+    }
+
+    public static void connectPrinter(String address) {
+        Printer.connect(address);
+    }
+
+    public static void disconnectPrinter() {
+        Printer.disconnect();
+    }
+
+    public static void printBytes(byte[] data) {
+        Printer.printBytes(data);
+    }
+
+    public static void openBluetoothSettings() {
+        Printer.openSettings();
+    }
+
+    /** Printer hands bridge events back to Rust. */
+    public static void printerEvent(String event) {
+        onPrinterEvent(event == null ? "" : event);
     }
 }
