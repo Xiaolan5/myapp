@@ -75,6 +75,7 @@ powershell -ExecutionPolicy Bypass -File .\build-rust-apk.ps1 -Release
 
 | 版本 | versionCode | 内容 |
 | --- | --- | --- |
+| 0.11.17 | 82 | 导航抽屉菜单顺序调整：汇总 → 中奖单子 → 月度总结 → 落单 → 输入全单 → 落单记录 → 兑奖 → 中奖信息录入 → 个人销售 → 用户管理，蓝牙打印与规则设置排在最后；员工端仍按角色过滤掉管理/月度/开奖录入页；新增菜单顺序断言测试，150 项全过 |
 | 0.11.16 | 81 | `printer_device` 从云同步的 `rules` 拆出，改为按设备独立的本地配置：移除 `Rules.printer_device` 字段与 `rules_json` 字段、`sync::RULE_KEYS` 白名单去掉该键（云端旧 rules 里带来的值不再覆盖本地）；App 新增本机 `printer_device` 字段，读写本机 `settings.printer_device` 并纳入 `PersistedState` 变更检测（连接/断开即落盘，但不入 `sync_outbox`）；蓝牙页、打印重连、`request_print` 全部改读本机字段；清理云端 D1 `settings.rules` 中遗留的 `printer_device` 键；新增/更新 3 项单测，150 项全过 |
 | 0.11.15 | 80 | 云同步绑定核查与两处修复：`archive_draw` 归档往期开奖改用服务端校准时钟 `stamp_ms` 并在归档后主动 `sync.wake()`（同期号覆盖时 rules 未变也不会延迟推送）；登录后 `adopt_remote_account` 补的展示占位账号同步写入 `account_baseline`，避免下一次账号保存把它当新账号用空密码推上云覆盖真实密码；新增同步载荷全列覆盖测试（orders/tickets/sellers/stores/accounts/manage_users/user_limits/settings 与 rules 全字段），149 项测试全过 |
 | 0.11.14 | 79 | 蓝牙小票打印真实实现（经典蓝牙 SPP + ESC/POS，58mm 32 列）：Android 新增 `Printer.java`（Android 12+ 运行时请求 `BLUETOOTH_CONNECT`，列系统已配对设备、后台线程 `createRfcommSocketToServiceRecord` 连接并带 insecure 兜底、512 字节分块发送 ESC/POS 字节流、断开、跳系统蓝牙设置），`MainActivity` 增加 JNI 转发方法；Rust 新增 `mod printer` 桥与事件队列（`printers`/`connected`/`printed`/`error`/`disabled`），`escpos_receipt` 生成初始化/首行居中加粗倍宽/正文/走纸切纸指令，CP850 编码西语重音、未知字符替换 `?`；蓝牙页改为真实设备列表（首次自动拉取 + 刷新设备 + 连接中状态 + 空列表提示），`rules.printer_device` 存 `名称|地址` 并兼容旧纯名称；落单记录打印在 Android 上走蓝牙发送，未连接时自动重连后发送；新增 4 项单测，148 项全过 |

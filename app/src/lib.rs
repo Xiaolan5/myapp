@@ -1510,21 +1510,21 @@ impl Page {
         }
     }
 
-    /// Menu order inside the corner drawer, mirroring the reference screenshot.
+    /// Menu order inside the corner drawer.
     fn menu() -> [Page; 12] {
         [
             Self::Summary,
+            Self::WinningTickets,
+            Self::MonthlySummary,
             Self::NewOrder,
             Self::FullEntry,
             Self::Orders,
             Self::Redeem,
-            Self::WinningTickets,
             Self::Winners,
             Self::People,
+            Self::UserManagement,
             Self::Bluetooth,
             Self::Settings,
-            Self::MonthlySummary,
-            Self::UserManagement,
         ]
     }
 
@@ -18376,6 +18376,26 @@ mod user_tests {
     fn user_management_is_in_the_drawer() {
         let menu = Page::menu();
         assert_eq!(menu.len(), 12);
+        // 抽屉顺序按需求固定：汇总 → 中奖单子 → 月度总结 → 落单 → 输入全单 →
+        // 落单记录 → 兑奖 → 中奖信息录入 → 个人销售 → 用户管理，其余入口排后。
+        let labels: Vec<&str> = menu.iter().map(|page| page.menu_label()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "汇总",
+                "中奖单子",
+                "月度总结",
+                "落单",
+                "输入全单",
+                "落单记录",
+                "兑奖",
+                "中奖信息录入",
+                "个人销售",
+                "用户管理",
+                "蓝牙打印",
+                "规则设置",
+            ]
+        );
         assert!(menu.contains(&Page::FullEntry));
         assert!(menu.contains(&Page::Bluetooth));
         assert!(menu.contains(&Page::WinningTickets));
