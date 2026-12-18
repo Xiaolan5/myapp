@@ -468,6 +468,11 @@ fn table(zh: &str) -> Option<(&'static str, &'static str)> {
         "全部销售员" => Some(("All Sellers", "Todos los vendedores")),
         "团体汇总" => Some(("Group Total", "Total del Grupo")),
         "今天" => Some(("Today", "Hoy")),
+        "店铺信息修改" => Some(("Store Info", "Datos tienda")),
+        "修改密码" => Some(("Change Password", "Cambiar clave")),
+        "二维码" => Some(("QR Code", "Código QR")),
+        "断开打印机" => Some(("Disconnect Printer", "Desconectar")),
+        "功能开发中" => Some(("Feature coming soon", "Función en desarrollo")),
         _ => None,
     }
 }
@@ -901,4 +906,9 @@ const ALL_KEYS: &[&str] = &[
     "佳博 GP-58 小票机",
     "蓝牙打印机 58mm",
     " (全国)",
+    "店铺信息修改",
+    "修改密码",
+    "二维码",
+    "断开打印机",
+    "功能开发中",
 ];

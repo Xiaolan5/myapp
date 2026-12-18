@@ -2929,6 +2929,55 @@ impl App {
         }
         y += item_h + 8.0;
 
+        // 四个功能入口：店铺信息修改 / 修改密码 / 二维码 / 断开打印机。
+        // 目前只做入口占位，点击给「功能开发中」提示，不实现具体功能。
+        // 用 2×2 紧凑网格，避免手机抽屉纵向空间不足、与底部退出登录重叠。
+        let grid_top = y + 2.0;
+        let grid_gap = 8.0;
+        let cell_w = (width - pad * 2.0 - grid_gap) / 2.0;
+        let cell_h = 38.0;
+        let action_labels = [
+            t("店铺信息修改"),
+            t("修改密码"),
+            t("二维码"),
+            t("断开打印机"),
+        ];
+        for (index, label) in action_labels.iter().enumerate() {
+            let col = index % 2;
+            let row = index / 2;
+            let cell = Rect::from_min_size(
+                Pos2::new(
+                    whole.left() + pad + col as f32 * (cell_w + grid_gap),
+                    grid_top + row as f32 * (cell_h + grid_gap),
+                ),
+                Vec2::new(cell_w, cell_h),
+            );
+            let resp = ui.interact(cell, ui.id().with(("nav_action", index)), Sense::click());
+            let fill = if resp.hovered() {
+                Color32::from_rgb(236, 243, 240)
+            } else {
+                SURFACE
+            };
+            painter.rect_filled(cell, 10.0, fill);
+            painter.rect_stroke(
+                cell,
+                10.0,
+                Stroke::new(1.0_f32, Color32::from_rgb(224, 232, 228)),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                cell.center(),
+                Align2::CENTER_CENTER,
+                *label,
+                FontId::proportional(if rail { 11.0 } else { 11.5 }),
+                NAV_TEXT,
+            );
+            if resp.clicked() {
+                self.drawer_open = false;
+                self.toast = Some(t("功能开发中").to_owned());
+            }
+        }
+
         let logout = Rect::from_min_size(
             Pos2::new(whole.left(), whole.bottom() - 50.0),
             Vec2::new(width, 44.0),
