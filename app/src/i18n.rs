@@ -110,6 +110,8 @@ macro_rules! tf {
 fn table(zh: &str) -> Option<(&'static str, &'static str)> {
     match zh {
         "落单记录››" => Some(("Orders››", "Registros››")),
+        "未找到该单号" => Some(("Order not found", "Pedido no encontrado")),
+        "已恢复单号 {no}" => Some(("Restored order {no}", "Pedido {no} restaurado")),
         "输入单号" => Some(("Enter order no.", "Ingrese n.º de pedido")),
         "次单已删除 {}" => Some(("Sub-order deleted {}", "Subpedido eliminado {}")),
         "确认删除" => Some(("Confirm Delete", "Confirmar eliminación")),
@@ -1023,4 +1025,6 @@ const ALL_KEYS: &[&str] = &[
     "中奖单子",
     "按日期查看中奖单子与兑奖状态",
     "赎回",
+    "未找到该单号",
+    "已恢复单号 {no}",
 ];

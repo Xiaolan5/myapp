@@ -1176,6 +1176,14 @@ fn paste_text_argument() -> Option<String> {
         .map(|pair| pair[1].replace("\\n", "\n"))
 }
 
+/// Dev-only: `--restore-text <no>` pre-fills the restore-order dialog for screenshots.
+fn restore_text_argument() -> Option<String> {
+    let args: Vec<String> = std::env::args().collect();
+    args.windows(2)
+        .find(|pair| pair[0] == "--restore-text")
+        .map(|pair| pair[1].trim().to_owned())
+}
+
 fn blank_user_edit(users: &[ManagedUser]) -> UserEdit {
     UserEdit {
         index: users.len(),
@@ -1855,6 +1863,10 @@ struct App {
     paste_open: bool,
     paste_mode: PasteMode,
     paste_input: String,
+    /// 落单页左上角 TT 图标的「输入单号」弹窗：输入落单记录里的单号，
+    /// 把该订单的号码恢复回当前草稿。
+    restore_open: bool,
+    restore_input: String,
     order_search: String,
     order_filter: OrderFilter,
     /// 中奖单子页：日期 / 店铺 / 范围筛选，以及当前展示的兑奖状态页签。
@@ -2249,6 +2261,41 @@ fn order_no(order: &Order) -> String {
     format!("g{:012}", hash % 1_000_000_000_000)
 }
 
+/// 单号输入归一化：去掉空格 / 连字符 / 下划线并转大写，方便用户直接粘贴
+/// 或手输（`s3015...` 与 `S3015...` 视为同一单）。
+fn normalize_order_query(raw: &str) -> String {
+    raw.chars()
+        .filter(|ch| !ch.is_whitespace() && *ch != '-' && *ch != '_')
+        .flat_map(|ch| ch.to_uppercase())
+        .collect()
+}
+
+/// 输入是否指向这笔订单：完整单号（忽略大小写 / 分隔符）、订单 id，或省略
+/// 开头字母后只输入的 12 位数字部分。
+fn order_matches_query(order: &Order, query: &str) -> bool {
+    let no = normalize_order_query(&order_no(order));
+    if no == query {
+        return true;
+    }
+    let id = normalize_order_query(&order.id);
+    if id == query {
+        return true;
+    }
+    let digits = no.trim_start_matches(|ch: char| ch.is_ascii_alphabetic());
+    !digits.is_empty() && digits.len() < no.len() && digits == query
+}
+
+/// 在落单记录里按单号找一笔可恢复的订单：跳过已删除（作废）的单。
+fn find_restorable_order<'a>(orders: &'a [Order], raw: &str) -> Option<&'a Order> {
+    let query = normalize_order_query(raw);
+    if query.is_empty() {
+        return None;
+    }
+    orders
+        .iter()
+        .find(|order| !order.voided && order_matches_query(order, &query))
+}
+
 /// 落单时随机生成的订单编号：1 个大写英文字母 + 12 位随机数字。字母用随机
 /// 源、数字用纳秒时间 + 递增序号散列，保证连开多单也不撞号。随订单入库并
 /// 云同步，是订单在界面与云端数据库里的正式编号。
@@ -2582,6 +2629,8 @@ impl App {
                 PasteMode::NumberQty
             },
             paste_input: paste_text_argument().unwrap_or_default(),
+            restore_open: std::env::args().any(|arg| arg == "--restore-open"),
+            restore_input: restore_text_argument().unwrap_or_default(),
             order_search: String::new(),
             order_filter: OrderFilter::All,
             winning_date: String::new(),
@@ -2751,6 +2800,14 @@ impl App {
                 sellers: app.sellers.clone(),
                 stores: app.stores.clone(),
             });
+        }
+        // 桌面验证用：`--restore-apply` 模拟在 TT 弹窗里输入 `--restore-text`
+        // 的单号并确认，直接走恢复路径（配合 --demo-orders 拍恢复后的落单页）。
+        #[cfg(not(target_os = "android"))]
+        if std::env::args().any(|arg| arg == "--restore-apply") {
+            let text = app.restore_input.clone();
+            let _ = app.restore_order_by_no(&text);
+            app.restore_open = false;
         }
         app
     }
@@ -2925,6 +2982,7 @@ impl App {
         self.slip_share_pending = false;
         self.slip_share_waiting = false;
         self.paste_open = false;
+        self.restore_open = false;
         // 删除确认绑在当时的列表下标上，切页后必须作废，免得删错行。
         self.order_delete_confirm = None;
     }
@@ -5437,6 +5495,27 @@ impl App {
 
         let logo_y = head.top() + 52.0;
         paint_tt(&painter, Pos2::new(left + 20.0, logo_y));
+        // 左上角 TT 图标：点击弹出「请输入单号」，按落单记录里的单号把该单
+        // 的号码恢复回当前草稿（参考图：TT → 输入单号 → 恢复后的落单页）。
+        let tt_hit = Rect::from_min_size(
+            Pos2::new(left + 4.0, logo_y - 24.0),
+            Vec2::new(64.0, 48.0),
+        );
+        if ui
+            .interact(tt_hit, ui.id().with("tt_restore"), Sense::click())
+            .clicked()
+        {
+            self.restore_open = true;
+            self.restore_input.clear();
+            ui.memory_mut(|m| m.request_focus(egui::Id::new("restore_no")));
+            #[cfg(target_os = "android")]
+            ime::focus(
+                egui::Id::new("restore_no").value(),
+                &self.restore_input,
+                self.restore_input.chars().count(),
+                false,
+            );
+        }
         paint_qr(&painter, Pos2::new(left + w - 34.0, logo_y));
 
         let title_font = FontId::proportional(17.0);
@@ -5765,7 +5844,13 @@ impl App {
         // the injected key event was filtered by focus bookkeeping. `take`
         // makes sure it is consumed exactly once, on this frame only.
         let ime_enter = std::mem::take(&mut self.ime_enter_pending);
-        if Self::order_submit_requested(submitted, enter_pressed, ime_enter) {
+        // Small helper windows live on their own layers, so they can be opened
+        // from inside the scrolling page without disturbing its layout.
+        let ctx = ui.ctx().clone();
+        if self.restore_open {
+            // 恢复单号弹窗：回车（含 IME 的 Enter）在弹窗里提交，不落到号码输入框。
+            self.restore_dialog(&ctx, ime_enter);
+        } else if Self::order_submit_requested(submitted, enter_pressed, ime_enter) {
             if !open {
                 self.toast = Some(
                     lock_reason
@@ -5777,9 +5862,6 @@ impl App {
             }
         }
 
-        // Small helper windows live on their own layers, so they can be opened
-        // from inside the scrolling page without disturbing its layout.
-        let ctx = ui.ctx().clone();
         if self.remark_open {
             let mut visible = self.remark_open;
             let mut remark = self.order_remark.clone();
@@ -5821,6 +5903,163 @@ impl App {
         if self.paste_open {
             self.paste_dialog(&ctx);
         }
+    }
+
+    /// 「请输入单号」弹窗（参考图二）：白底小卡片，左侧带蓝色下划线的单号
+    /// 输入框，右侧蓝色 OK 按钮；确认后按落单记录里的单号恢复订单号码。
+    fn restore_dialog(&mut self, ctx: &egui::Context, ime_enter: bool) {
+        let screen = ctx.screen_rect();
+        #[cfg(target_os = "android")]
+        let keyboard = ime::keyboard_height();
+        #[cfg(not(target_os = "android"))]
+        let keyboard = 0.0_f32;
+        let dlg_w = (screen.width() - 64.0).clamp(280.0, 360.0);
+        let margin = 16.0;
+        let inner_w = dlg_w - margin * 2.0;
+        let btn_w = 62.0;
+        let btn_h = 38.0;
+        let gap = 10.0;
+        let field_w = inner_w - btn_w - gap;
+        let inner_h = 46.0;
+        let dlg_h = inner_h + margin * 2.0;
+
+        let mut visible = self.restore_open;
+        let mut submit_requested = false;
+        let mut scrim_clicked = false;
+
+        // 半透明遮罩：压暗底下的落单页并吞掉点击，避免误触底层按钮。
+        egui::Area::new(egui::Id::new("restore_scrim"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let (rect, response) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(96));
+                scrim_clicked = response.clicked();
+            });
+
+        let field_id = egui::Id::new("restore_no");
+        egui::Window::new("restore_order")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .fixed_size(Vec2::new(dlg_w, dlg_h))
+            .anchor(Align2::CENTER_CENTER, Vec2::new(0.0, -(keyboard * 0.5)))
+            .order(egui::Order::Debug)
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::WHITE)
+                    .corner_radius(6.0)
+                    .inner_margin(Margin::same(margin as i8))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 4],
+                        blur: 18,
+                        spread: 0,
+                        color: Color32::from_black_alpha(70),
+                    }),
+            )
+            .show(ctx, |ui| {
+                let (root, _) =
+                    ui.allocate_exact_size(Vec2::new(inner_w, inner_h), Sense::hover());
+                let field_rect = Rect::from_min_size(
+                    Pos2::new(root.left(), root.center().y - 20.0),
+                    Vec2::new(field_w, 40.0),
+                );
+                if !ui.memory(|m| m.has_focus(field_id)) {
+                    ui.memory_mut(|m| m.request_focus(field_id));
+                }
+                let mut submitted = false;
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(field_rect), |ui| {
+                    let outcome = soft_text_field_styled(
+                        ui,
+                        field_id,
+                        &mut self.restore_input,
+                        t("请输入单号"),
+                        false,
+                        FieldStyle::new()
+                            .height(40.0)
+                            .width(field_w)
+                            .text_size(17.0)
+                            .underline()
+                            .underline_color(ENTRY_BLUE),
+                    );
+                    submitted = outcome.submitted;
+                });
+                if submitted {
+                    submit_requested = true;
+                }
+                let ok_rect = Rect::from_min_size(
+                    Pos2::new(root.right() - btn_w, root.center().y - btn_h * 0.5),
+                    Vec2::new(btn_w, btn_h),
+                );
+                ui.painter().rect_filled(ok_rect, 4.0, ENTRY_BLUE);
+                ui.painter().text(
+                    ok_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "OK",
+                    FontId::proportional(16.0),
+                    Color32::WHITE,
+                );
+                if ui
+                    .interact(ok_rect, ui.id().with("restore_ok"), Sense::click())
+                    .clicked()
+                {
+                    submit_requested = true;
+                }
+            });
+
+        let enter_pressed = ctx.input(|i| {
+            i.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::Enter,
+                        pressed: true,
+                        ..
+                    }
+                )
+            })
+        });
+        if submit_requested || enter_pressed || ime_enter {
+            let query = self.restore_input.clone();
+            let _ = self.restore_order_by_no(&query);
+        }
+        if scrim_clicked || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.restore_open = false;
+        }
+        self.restore_open = self.restore_open && visible;
+        if !self.restore_open {
+            // 关闭弹窗：一起放掉输入框占着的焦点与键盘。
+            ctx.memory_mut(|m| m.surrender_focus(field_id));
+            ctx.data_mut(|d| d.remove::<(bool, u64)>(field_id.with("was-focused")));
+            ctx.output_mut(|o| o.ime = None);
+            #[cfg(target_os = "android")]
+            ime::force_hide();
+        }
+    }
+
+    /// 按单号在落单记录里找回订单，把它的号码装回当前草稿（参考图三）。
+    /// 已删除（作废）的订单不能恢复；匹配忽略大小写、空格与连字符。
+    fn restore_order_by_no(&mut self, raw: &str) -> bool {
+        if normalize_order_query(raw).is_empty() {
+            self.toast = Some(t("请输入单号").to_owned());
+            return false;
+        }
+        let Some(order) = find_restorable_order(&self.orders, raw).cloned() else {
+            self.toast = Some(t("未找到该单号").to_owned());
+            return false;
+        };
+        self.draft_tickets = order.tickets.clone();
+        // 号码表（输入全单页）按新草稿重新铺一次。
+        self.full_synced = false;
+        self.entry_number.clear();
+        sync_ime_host("");
+        self.restore_open = false;
+        self.restore_input.clear();
+        let no = order_no(&order);
+        self.toast = Some(crate::tf!("已恢复单号 {no}", no));
+        true
     }
 
     /// 打开「电子单」整页预览：先按落单按钮同一条路径保存订单（落单记录
@@ -12344,18 +12583,15 @@ fn demo_order_rows() -> Vec<Order> {
               date: &str,
               seller: &str,
               total: f64,
-              voided_at: &str|
+              voided_at: &str,
+              tickets: Vec<Ticket>|
      -> Order {
         Order {
             id: format!("demo-{ticket_no}"),
             date: date.to_owned(),
             seller: seller.to_owned(),
             customer: "散客".to_owned(),
-            tickets: vec![Ticket {
-                kind: TicketKind::TwoDigit,
-                number: "13".to_owned(),
-                quantity: 2,
-            }],
+            tickets,
             total,
             commission: total * 0.05,
             redeemed: false,
@@ -12365,13 +12601,60 @@ fn demo_order_rows() -> Vec<Order> {
             voided_at: voided_at.to_owned(),
         }
     };
+    let two = |number: &str, quantity: u32| Ticket {
+        kind: TicketKind::TwoDigit,
+        number: number.to_owned(),
+        quantity,
+    };
     vec![
-        mk("e797579680141", "2026-12-18 15:41:20", "主号 管理员三标", 131.0, ""),
-        mk("Y797579333034", "2026-12-18 15:35:32", "主号 管理员三标", 0.75, "12/18 15:35"),
-        mk("v797526945353", "2026-12-18 01:02:25", "主号 管理员三标", 0.75, "12/18 01:03"),
-        mk("X797526599848", "2026-12-18 00:56:39", "主号 管理员三标", 2.0, "12/18 00:58"),
-        mk("z797450903327", "2026-12-17 03:55:02", "鸿哥", 37.5, ""),
-        mk("q797450863344", "2026-12-17 03:54:22", "鸿哥", 8.0, ""),
+        mk(
+            "e797579680141",
+            "2026-12-18 15:41:20",
+            "主号 管理员三标",
+            131.0,
+            "",
+            vec![two("13", 2)],
+        ),
+        mk(
+            "Y797579333034",
+            "2026-12-18 15:35:32",
+            "主号 管理员三标",
+            0.75,
+            "12/18 15:35",
+            vec![two("13", 2)],
+        ),
+        mk(
+            "v797526945353",
+            "2026-12-18 01:02:25",
+            "主号 管理员三标",
+            0.75,
+            "12/18 01:03",
+            vec![two("13", 2)],
+        ),
+        mk(
+            "X797526599848",
+            "2026-12-18 00:56:39",
+            "主号 管理员三标",
+            2.0,
+            "12/18 00:58",
+            vec![two("13", 2)],
+        ),
+        mk(
+            "z797450903327",
+            "2026-12-17 03:55:02",
+            "鸿哥",
+            37.5,
+            "",
+            vec![two("17", 50), two("37", 100)],
+        ),
+        mk(
+            "q797450863344",
+            "2026-12-17 03:54:22",
+            "鸿哥",
+            8.0,
+            "",
+            vec![two("13", 2)],
+        ),
     ]
 }
 
@@ -13079,6 +13362,8 @@ struct FieldStyle {
     numeric: bool,
     /// 用户管理 popup: no box, just a hairline under the value.
     underline: bool,
+    /// 自定义下划线颜色（None 沿用默认灰色 USER_UNDERLINE）。
+    underline_color: Option<Color32>,
 }
 
 /// Which page-generation the fields belong to; bumped on every `set_page`.
@@ -13131,6 +13416,7 @@ impl FieldStyle {
             border_color: None,
             numeric: false,
             underline: false,
+            underline_color: None,
         }
     }
 
@@ -13176,6 +13462,11 @@ impl FieldStyle {
 
     fn underline(mut self) -> Self {
         self.underline = true;
+        self
+    }
+
+    fn underline_color(mut self, color: Color32) -> Self {
+        self.underline_color = Some(color);
         self
     }
 }
@@ -13411,12 +13702,16 @@ fn soft_text_field_styled(
     let focused = focused_now || sticky || ime_active;
     if style.underline {
         // The 用户管理 popup uses bare underlined values, not boxed fields.
+        let (color, width) = match style.underline_color {
+            Some(color) => (color, 1.8_f32),
+            None => (USER_UNDERLINE, 1.0_f32),
+        };
         ui.painter().line_segment(
             [
                 Pos2::new(rect.left(), rect.bottom() - 1.0),
                 Pos2::new(rect.right(), rect.bottom() - 1.0),
             ],
-            Stroke::new(1.0, USER_UNDERLINE),
+            Stroke::new(width, color),
         );
     } else {
         let bg = if focused || style.border_color.is_some() {
@@ -18839,5 +19134,78 @@ mod winning_tickets_tests {
         assert!(store_matches_order(&sellers, &order, "所有店铺"));
         assert!(store_matches_order(&sellers, &order, &seller.store));
         assert!(!store_matches_order(&sellers, &order, "不存在的店"));
+    }
+}
+
+#[cfg(test)]
+mod restore_order_tests {
+    use super::*;
+
+    fn order(ticket_no: &str, id: &str, voided: bool, tickets: Vec<Ticket>) -> Order {
+        Order {
+            id: id.to_owned(),
+            date: "2026-12-17 03:55:02".to_owned(),
+            seller: "鸿哥".to_owned(),
+            customer: "散客".to_owned(),
+            tickets,
+            total: 37.5,
+            commission: 0.0,
+            redeemed: false,
+            qr_token: String::new(),
+            ticket_no: ticket_no.to_owned(),
+            voided,
+            voided_at: if voided {
+                "12/18 15:35".to_owned()
+            } else {
+                String::new()
+            },
+        }
+    }
+
+    #[test]
+    fn query_normalization_ignores_case_and_separators() {
+        assert_eq!(normalize_order_query(" s3015 6090-8336 "), "S301560908336");
+        assert_eq!(normalize_order_query("127-0186"), "1270186");
+        assert_eq!(normalize_order_query("   "), "");
+    }
+
+    #[test]
+    fn restore_matches_ticket_no_id_and_digits() {
+        let orders = vec![order("S301560908336", "127-0186", false, vec![])];
+        assert!(find_restorable_order(&orders, "S301560908336").is_some());
+        assert!(find_restorable_order(&orders, "s301560908336").is_some());
+        assert!(find_restorable_order(&orders, " s3015 6090 8336 ").is_some());
+        assert!(find_restorable_order(&orders, "301560908336").is_some());
+        assert!(find_restorable_order(&orders, "127-0186").is_some());
+        assert!(find_restorable_order(&orders, "").is_none());
+        assert!(find_restorable_order(&orders, "S000000000000").is_none());
+    }
+
+    #[test]
+    fn deleted_orders_cannot_be_restored() {
+        let orders = vec![
+            order("S301560908336", "127-0186", true, vec![]),
+            order("K301560908337", "127-0187", false, vec![]),
+        ];
+        assert!(find_restorable_order(&orders, "S301560908336").is_none());
+        let found = find_restorable_order(&orders, "k301560908337").unwrap();
+        assert_eq!(order_no(found), "K301560908337");
+    }
+
+    #[test]
+    fn restored_demo_tickets_add_up_to_reference_total() {
+        let rules = Rules::default();
+        let orders = demo_order_rows();
+        let found = find_restorable_order(&orders, "z797450903327").unwrap();
+        let total: f64 = found
+            .tickets
+            .iter()
+            .map(|ticket| match ticket.kind {
+                TicketKind::TwoDigit => ticket.quantity as f64 * rules.price_two,
+                TicketKind::FourDigit => ticket.quantity as f64 * rules.price_four,
+            })
+            .sum();
+        assert!((total - 37.5).abs() < 1e-9);
+        assert_eq!(found.tickets.len(), 2);
     }
 }
