@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS orders (
     redeemed   INTEGER NOT NULL,
     voided     INTEGER NOT NULL DEFAULT 0,
     qr_token   TEXT NOT NULL DEFAULT '',
+    ticket_no  TEXT NOT NULL DEFAULT '',
     updated_at INTEGER NOT NULL,
     deleted    INTEGER NOT NULL DEFAULT 0,
     device_id  TEXT NOT NULL DEFAULT ''

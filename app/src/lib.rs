@@ -1081,6 +1081,9 @@ struct Order {
     /// 落单时随机生成的二维码令牌；和单号一起编码进可扫描的二维码，
     /// 扫码后按它反查订单。随订单一起云同步，跨设备扫码也能识别。
     qr_token: String,
+    /// 订单编号：落单时随机生成（1 个英文字母 + 12 位随机数字），展示在
+    /// 落单页卡片顶部与票据上，并随订单入库、云同步到云端数据库。
+    ticket_no: String,
     /// 软删除（作废）标记：删掉的单仍留在列表里显示「已删除」，但不计入
     /// 销售额 / 佣金 / 中奖 / 汇总统计。与同步层的硬删除墓碑 `deleted` 不同。
     voided: bool,
@@ -1550,6 +1553,9 @@ struct App {
     draft_tickets: Vec<Ticket>,
     entry_kind: TicketKind,
     entry_number: String,
+    /// 落单页顶部展示的订单编号：进入落单页时预生成，落单提交时随订单入库，
+    /// 之后立即为新一单预生成下一个编号。
+    draft_ticket_no: String,
     /// 「输入全单」号码表：下标 00–99 为该号码的节数输入文本，与草稿里
     /// 的 2 位数票保持同步。
     full_grid: Vec<String>,
@@ -1872,15 +1878,40 @@ fn next_order_id(orders: &[Order]) -> String {
     format!("127-{:04}", max + 1)
 }
 
-/// Stable, database-free receipt order number: `g` + 12 digits derived from the
-/// order id and timestamp, so the same order always shows the same value.
+/// 订单编号展示值：优先用落单时随机生成并入库的 `ticket_no`（1 字母 + 12
+/// 数字）；老订单没有该字段时，回退到由 id+日期派生出的稳定值，保证同一单
+/// 每次显示一致。
 fn order_no(order: &Order) -> String {
+    if !order.ticket_no.is_empty() {
+        return order.ticket_no.clone();
+    }
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in order.id.as_bytes().iter().chain(order.date.as_bytes()) {
         hash ^= *byte as u64;
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     format!("g{:012}", hash % 1_000_000_000_000)
+}
+
+/// 落单时随机生成的订单编号：1 个大写英文字母 + 12 位随机数字。字母用随机
+/// 源、数字用纳秒时间 + 递增序号散列，保证连开多单也不撞号。随订单入库并
+/// 云同步，是订单在界面与云端数据库里的正式编号。
+fn new_ticket_no() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NONCE: AtomicU64 = AtomicU64::new(0);
+    // 字母表避开易混字符（0/O、1/I 等），只用清晰的大写字母。
+    const LETTERS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ";
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = NONCE.fetch_add(1, Ordering::Relaxed);
+    let seed = format!("{nanos}|{}|{seq}", std::process::id());
+    let hash = fnv64(seed.as_bytes());
+    let letter = LETTERS[(hash % LETTERS.len() as u64) as usize] as char;
+    // 从 hash 里抽出低位 48 位当 12 位十进制数字（不足补零）。
+    let digits = hash % 1_000_000_000_000;
+    format!("{letter}{digits:012}")
 }
 
 fn fnv64(bytes: &[u8]) -> u64 {
@@ -2173,6 +2204,7 @@ impl App {
                 TicketKind::TwoDigit
             },
             entry_number: String::new(),
+            draft_ticket_no: String::new(),
             full_grid: vec![String::new(); 100],
             full_synced: false,
             order_remark: String::new(),
@@ -2444,6 +2476,13 @@ impl App {
             self.focus_epoch = self.focus_epoch.wrapping_add(1);
         }
         self.page = page;
+        if page == Page::NewOrder {
+            // 进入落单页时准备本单编号：还没落单就沿用已生成的编号，避免用户
+            // 录号码途中编号跳变；从未生成过时才新生成一个。
+            if self.draft_ticket_no.is_empty() {
+                self.draft_ticket_no = new_ticket_no();
+            }
+        }
         if page == Page::FullEntry {
             // 落单页也写同一份草稿，回到输入全单时按草稿重新铺一次号码表；
             // 输入行默认 4 位数（号码表已经覆盖全部 2 位数）。
@@ -4942,11 +4981,33 @@ impl App {
         // ---- grey ticket canvas --------------------------------------------
         let card = Rect::from_min_size(Pos2::new(left, top + count_h), Vec2::new(w, card_h));
         painter.rect_filled(card, 0.0, ENTRY_CARD);
-        let head_h = 72.0;
+        let head_h = 96.0;
         let head = Rect::from_min_size(card.min, Vec2::new(w, head_h));
         let cx = left + w * 0.5;
-        paint_tt(&painter, Pos2::new(left + 20.0, head.center().y));
-        paint_qr(&painter, Pos2::new(left + w - 34.0, head.center().y));
+
+        // 订单编号：落单页卡片顶部独立一行，进入页面即预生成、落单后立即
+        // 换新。提示用户这是本单在云端数据库里的正式编号。
+        let no_y = head.top() + 14.0;
+        painter.text(
+            Pos2::new(left + 20.0, no_y),
+            Align2::LEFT_CENTER,
+            t("订单编号"),
+            FontId::proportional(11.5),
+            MUTED,
+        );
+        let no_text = if self.draft_ticket_no.is_empty() {
+            "—".to_owned()
+        } else {
+            self.draft_ticket_no.clone()
+        };
+        let no_g = ui.fonts(|f| {
+            f.layout_no_wrap(no_text.clone(), FontId::proportional(15.0), ENTRY_BLUE_DARK)
+        });
+        painter.galley(Pos2::new(left + w - 20.0 - no_g.size().x, no_y - no_g.size().y * 0.5), no_g, ENTRY_BLUE_DARK);
+
+        let logo_y = head.top() + 52.0;
+        paint_tt(&painter, Pos2::new(left + 20.0, logo_y));
+        paint_qr(&painter, Pos2::new(left + w - 34.0, logo_y));
 
         let title_font = FontId::proportional(17.0);
         let weekday = spanish_weekday();
@@ -4956,9 +5017,9 @@ impl App {
         });
         let g1w = g1.size().x;
         let line1_w = g1w + g2.size().x;
-        painter.galley(Pos2::new(cx - line1_w * 0.5, head.top() + 8.0), g1, ENTRY_RED);
+        painter.galley(Pos2::new(cx - line1_w * 0.5, head.top() + 32.0), g1, ENTRY_RED);
         painter.galley(
-            Pos2::new(cx - line1_w * 0.5 + g1w, head.top() + 8.0),
+            Pos2::new(cx - line1_w * 0.5 + g1w, head.top() + 32.0),
             g2,
             ENTRY_GREEN,
         );
@@ -4966,7 +5027,7 @@ impl App {
             f.layout_no_wrap(local_date_string(), title_font.clone(), ENTRY_RED)
         });
         painter.galley(
-            Pos2::new(cx - date_g.size().x * 0.5, head.top() + 33.0),
+            Pos2::new(cx - date_g.size().x * 0.5, head.top() + 55.0),
             date_g,
             ENTRY_RED,
         );
@@ -6131,6 +6192,12 @@ impl App {
         let total = self.draft_total();
         let id = next_order_id(&self.orders);
         let qr_token = new_qr_token(&id);
+        // 落单页顶部展示的编号就是本单编号：直接入库存云端。
+        let ticket_no = if self.draft_ticket_no.is_empty() {
+            new_ticket_no()
+        } else {
+            std::mem::take(&mut self.draft_ticket_no)
+        };
         let seller = self.current_seller_name();
         let order = Order {
             id,
@@ -6142,8 +6209,11 @@ impl App {
             commission: total * self.rules.seller_commission,
             redeemed: false,
             qr_token,
+            ticket_no,
             voided: false,
         };
+        // 落单成功后为新一单预生成下一个编号，落单页顶部立即展示。
+        self.draft_ticket_no = new_ticket_no();
         self.orders.insert(0, order);
         for cell in &mut self.full_grid {
             cell.clear();
@@ -8866,8 +8936,8 @@ impl App {
         );
         for order in &self.orders {
             let _ = connection.execute(
-                "INSERT INTO orders(id, date, seller, customer, total, commission, redeemed, voided, qr_token)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT INTO orders(id, date, seller, customer, total, commission, redeemed, voided, qr_token, ticket_no)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     order.id,
                     order.date,
@@ -8878,6 +8948,7 @@ impl App {
                     order.redeemed as i64,
                     order.voided as i64,
                     order.qr_token,
+                    order.ticket_no,
                 ],
             );
             for ticket in &order.tickets {
@@ -9240,6 +9311,7 @@ fn record_sync_changes(
                 "redeemed": order.redeemed as i64,
                 "voided": order.voided as i64,
                 "qr_token": order.qr_token,
+                "ticket_no": order.ticket_no,
                 "updated_at": now,
             }),
         );
@@ -9301,6 +9373,7 @@ fn record_sync_changes(
                 "redeemed": old.redeemed as i64,
                 "voided": old.voided as i64,
                 "qr_token": old.qr_token,
+                "ticket_no": old.ticket_no,
                 "updated_at": now,
                 "deleted": 1,
             }),
@@ -9609,7 +9682,8 @@ fn rules_json(rules: &Rules) -> String {
 /// 1: 最初的结构（orders / tickets / sellers / stores / settings / outbox）
 /// 3: 软删除（orders.voided）
 /// 4: 落单二维码令牌（orders.qr_token），可扫码反查订单中奖情况
-const SCHEMA_VERSION: i64 = 4;
+/// 5: 随机订单编号（orders.ticket_no），落单时生成、展示并云同步
+const SCHEMA_VERSION: i64 = 5;
 
 fn init_schema(connection: &Connection) {
     // WAL keeps the (now rare) rewrite off the render thread's critical path:
@@ -9629,7 +9703,8 @@ fn init_schema(connection: &Connection) {
             commission REAL NOT NULL,
             redeemed INTEGER NOT NULL,
             voided INTEGER NOT NULL DEFAULT 0,
-            qr_token TEXT NOT NULL DEFAULT ''
+            qr_token TEXT NOT NULL DEFAULT '',
+            ticket_no TEXT NOT NULL DEFAULT ''
         );
         CREATE TABLE IF NOT EXISTS tickets(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -9763,6 +9838,10 @@ fn migrate(connection: &Connection) {
     if from < 4 {
         // 落单二维码：老订单留空，界面按需生成一个稳定令牌（见 order_qr_payload）。
         ensure_column(connection, "orders", "qr_token", "TEXT NOT NULL DEFAULT ''");
+    }
+    if from < 5 {
+        // 随机订单编号：老订单留空，展示时 order_no() 回退到派生值。
+        ensure_column(connection, "orders", "ticket_no", "TEXT NOT NULL DEFAULT ''");
     }
     let _ = connection.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"));
     let _ = connection.execute_batch("COMMIT");
@@ -10292,21 +10371,38 @@ fn load_rules(connection: &Connection, rules: &mut Rules) {
 fn load_orders(connection: &Connection, orders: &mut Vec<Order>) {
     let has_voided = table_has_column(connection, "orders", "voided");
     let has_token = table_has_column(connection, "orders", "qr_token");
-    let select = match (has_voided, has_token) {
-        (true, true) => {
-            "SELECT id, date, seller, customer, total, commission, redeemed, voided, qr_token
+    let has_ticket = table_has_column(connection, "orders", "ticket_no");
+    let select = match (has_voided, has_token, has_ticket) {
+        (true, true, true) => {
+            "SELECT id, date, seller, customer, total, commission, redeemed, voided, qr_token, ticket_no
              FROM orders ORDER BY rowid DESC"
         }
-        (true, false) => {
-            "SELECT id, date, seller, customer, total, commission, redeemed, voided, ''
+        (true, true, false) => {
+            "SELECT id, date, seller, customer, total, commission, redeemed, voided, qr_token, ''
              FROM orders ORDER BY rowid DESC"
         }
-        (false, true) => {
-            "SELECT id, date, seller, customer, total, commission, redeemed, 0, qr_token
+        (true, false, true) => {
+            "SELECT id, date, seller, customer, total, commission, redeemed, voided, '', ticket_no
              FROM orders ORDER BY rowid DESC"
         }
-        (false, false) => {
-            "SELECT id, date, seller, customer, total, commission, redeemed, 0, ''
+        (true, false, false) => {
+            "SELECT id, date, seller, customer, total, commission, redeemed, voided, '', ''
+             FROM orders ORDER BY rowid DESC"
+        }
+        (false, true, true) => {
+            "SELECT id, date, seller, customer, total, commission, redeemed, 0, qr_token, ticket_no
+             FROM orders ORDER BY rowid DESC"
+        }
+        (false, true, false) => {
+            "SELECT id, date, seller, customer, total, commission, redeemed, 0, qr_token, ''
+             FROM orders ORDER BY rowid DESC"
+        }
+        (false, false, true) => {
+            "SELECT id, date, seller, customer, total, commission, redeemed, 0, '', ticket_no
+             FROM orders ORDER BY rowid DESC"
+        }
+        (false, false, false) => {
+            "SELECT id, date, seller, customer, total, commission, redeemed, 0, '', ''
              FROM orders ORDER BY rowid DESC"
         }
     };
@@ -10326,13 +10422,14 @@ fn load_orders(connection: &Connection, orders: &mut Vec<Order>) {
                 row.get::<_, i64>(6)? != 0,
                 row.get::<_, i64>(7)? != 0,
                 row.get::<_, String>(8).unwrap_or_default(),
+                row.get::<_, String>(9).unwrap_or_default(),
             ))
         })
         .ok();
     let Some(rows) = rows else { return };
     let mut loaded = Vec::new();
     for row in rows.flatten() {
-        let (id, date, seller, customer, total, commission, redeemed, voided, qr_token) = row;
+        let (id, date, seller, customer, total, commission, redeemed, voided, qr_token, ticket_no) = row;
         let tickets = load_tickets(connection, &id);
         loaded.push(Order {
             id,
@@ -10344,6 +10441,7 @@ fn load_orders(connection: &Connection, orders: &mut Vec<Order>) {
             commission,
             redeemed,
             qr_token,
+            ticket_no,
             voided,
         });
     }
@@ -11100,6 +11198,7 @@ fn seed_orders(rules: &Rules) -> Vec<Order> {
             commission: total * rules.seller_commission,
             redeemed,
             qr_token: String::new(),
+            ticket_no: String::new(),
             voided: false,
         });
     }
@@ -14869,6 +14968,7 @@ mod persist_tests {
             commission: 0.0,
             redeemed: false,
             qr_token: String::new(),
+            ticket_no: String::new(),
             voided: false,
         }
     }
@@ -15370,6 +15470,7 @@ mod receipt_tests {
             commission: 0.375,
             redeemed: false,
             qr_token: String::new(),
+            ticket_no: String::new(),
             voided: false,
         }
     }
@@ -15382,6 +15483,38 @@ mod receipt_tests {
         assert!(a[1..].chars().all(|c| c.is_ascii_digit()));
         assert_eq!(a, order_no(&order("127-0187", "2026-12-11 20:33:51")));
         assert_ne!(a, order_no(&order("127-0188", "2026-12-11 20:33:51")));
+    }
+
+    #[test]
+    fn ticket_no_is_random_alphanumeric_and_preferred() {
+        // 新编号：1 个大写字母 + 12 位数字。
+        let no = new_ticket_no();
+        assert_eq!(no.len(), 13);
+        assert!(no.as_bytes()[0].is_ascii_uppercase());
+        assert!(no[1..].chars().all(|c| c.is_ascii_digit()));
+        // 连开多单编号不同（随机性）。
+        assert_ne!(new_ticket_no(), new_ticket_no());
+
+        // 有 ticket_no 时 order_no 优先返回它，而不是派生的 g 开头值。
+        let mut o = order("127-0187", "2026-12-11 20:33:51");
+        o.ticket_no = no.clone();
+        assert_eq!(order_no(&o), no);
+    }
+
+    #[test]
+    fn migrate_adds_ticket_no_to_old_order_tables() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(
+            "CREATE TABLE orders(id TEXT PRIMARY KEY, date TEXT NOT NULL, seller TEXT NOT NULL,
+             customer TEXT NOT NULL, total REAL NOT NULL, commission REAL NOT NULL,
+             redeemed INTEGER NOT NULL, voided INTEGER NOT NULL DEFAULT 0,
+             qr_token TEXT NOT NULL DEFAULT '');
+             PRAGMA user_version = 4;",
+        ).unwrap();
+        migrate(&connection);
+        assert!(table_has_column(&connection, "orders", "ticket_no"));
+        let version: i64 = connection.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
     }
 
     #[test]
@@ -16212,6 +16345,7 @@ mod people_sales_tests {
             commission: total * 0.05,
             redeemed: false,
             qr_token: String::new(),
+            ticket_no: String::new(),
             voided: false,
         }
     }
@@ -16328,6 +16462,7 @@ mod voided_order_tests {
             commission: total * 0.1,
             redeemed: false,
             qr_token: String::new(),
+            ticket_no: String::new(),
             voided,
         }
     }

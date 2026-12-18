@@ -39,7 +39,7 @@ const TABLES: Record<string, TableMeta> = {
   licenses: { pk: ['account'], cols: ['account', 'license_start', 'license_end', 'active'] },
   orders: {
     pk: ['id'],
-    cols: ['id', 'date', 'seller', 'customer', 'total', 'commission', 'redeemed', 'voided', 'qr_token'],
+    cols: ['id', 'date', 'seller', 'customer', 'total', 'commission', 'redeemed', 'voided', 'qr_token', 'ticket_no'],
   },
   tickets: { pk: ['order_id', 'kind', 'number'], cols: ['order_id', 'kind', 'number', 'quantity'] },
   sellers: { pk: ['name'], cols: ['name', 'store', 'commission_rate', 'active'] },
@@ -101,8 +101,8 @@ function upsertSql(table: string, meta: TableMeta): string {
 
 function normalizeRow(table: string, meta: TableMeta, raw: any, deviceId: string, now: number) {
   const row: any = {};
-  // voided 是后加的软删除列：旧客户端在途的行可能还没带它，缺省当 0（正常单）。
-  const OPTIONAL_COLS: Record<string, number> = { voided: 0 };
+  // voided / ticket_no 是后加的列：旧客户端在途的行可能还没带它，缺省当 0 / 空串。
+  const OPTIONAL_COLS: Record<string, number | string> = { voided: 0, ticket_no: '' };
   for (const col of meta.cols) {
     if (raw[col] === undefined) {
       if (col in OPTIONAL_COLS) {
