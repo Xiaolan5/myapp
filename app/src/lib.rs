@@ -4179,6 +4179,9 @@ impl App {
             self.rules.order_lock_at = value;
             self.toast = Some(message);
             self.lock_confirm = None;
+            // 确认框在每帧 persist() 之后才处理：这里立刻落盘并入同步队列，
+            // 不依赖下一帧（界面静止时可能不再出帧）导致规则改动没推上云。
+            self.persist();
             if starts_new_period {
                 self.sync.wake();
             }
@@ -4263,6 +4266,9 @@ impl App {
                     self.sync.wake();
                 }
             }
+            // 与锁单确认一致：立刻把 rules 落盘并入队 settings.rules，
+            // 不依赖下一帧（静止时可能不再出帧）。
+            self.persist();
             self.toast = Some(crate::tf!("{}开奖号码已保存，兑奖金额同步重算", period));
         } else if cancelled || !open {
             self.draw_save_confirm = None;
