@@ -1219,6 +1219,14 @@ fn scan_result_argument() -> Option<String> {
         .map(|pair| pair[1].clone())
 }
 
+/// Dev-only: `--toast <text>` seeds the top toast to reproduce long-message layout.
+fn toast_argument() -> Option<String> {
+    let args: Vec<String> = std::env::args().collect();
+    args.windows(2)
+        .find(|pair| pair[0] == "--toast")
+        .map(|pair| pair[1].clone())
+}
+
 fn blank_user_edit(users: &[ManagedUser]) -> UserEdit {
     UserEdit {
         index: users.len(),
@@ -2849,6 +2857,11 @@ impl App {
         #[cfg(not(target_os = "android"))]
         if let Some(text) = scan_result_argument() {
             scan::push_dev(&text);
+        }
+        // 桌面验证用：`--toast <text>` 预置一条顶部提示，复现长文案撑宽页面的问题。
+        #[cfg(not(target_os = "android"))]
+        if let Some(text) = toast_argument() {
+            app.toast = Some(text);
         }
         app
     }
@@ -10623,14 +10636,18 @@ impl App {
 
     fn toast(&mut self, ui: &mut egui::Ui) {
         if let Some(message) = self.toast.clone() {
+            let full_w = ui.available_width();
             Frame::new()
                 .fill(Color32::from_rgb(26, 55, 64))
                 .corner_radius(7.0)
                 .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
+                    // 长文案（如网络错误）必须换行：不换行会把 CentralPanel 的可用
+                    // 宽度撑大，后面按 available_width() 缩放的页面（中奖单子等）
+                    // 会被整体放大、右侧被裁掉。
+                    ui.set_max_width((full_w - 24.0).max(120.0));
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("√").size(12.0).strong().color(GOLD));
-                        ui.label(RichText::new(message).size(11.5).color(Color32::WHITE));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
                                 .add(
@@ -10643,6 +10660,19 @@ impl App {
                             {
                                 self.toast = None;
                             }
+                            let msg_w = (ui.available_width() - 6.0).max(60.0);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(msg_w, 0.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(message).size(11.5).color(Color32::WHITE),
+                                        )
+                                        .wrap(),
+                                    );
+                                },
+                            );
                         });
                     });
                 });
@@ -12485,8 +12515,12 @@ impl eframe::App for App {
                         }),
                 )
                 .show(ctx, |ui| {
+                    let panel_w = ui.available_width();
                     self.top_bar(ui);
                     self.toast(ui);
+                    // 顶部横幅无论多长都不能把页面撑宽，否则后续按
+                    // available_width() 缩放的页面会被放大并裁掉右侧。
+                    ui.set_max_width(panel_w);
                     if let Some(reason) = self.readonly_reason.clone() {
                         egui::Frame::new()
                             .fill(Color32::from_rgb(255, 244, 224))
