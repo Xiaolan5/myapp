@@ -553,6 +553,14 @@ fn table(zh: &str) -> Option<(&'static str, &'static str)> {
         "中奖单子" => Some(("Winning Tickets", "Boletos ganadores")),
         "按日期查看中奖单子与兑奖状态" => Some(("View winning tickets and redemption status by date", "Ver boletos ganadores y su canje por fecha")),
         "赎回" => Some(("Redeem", "Canjear")),
+        "软件更新" => Some(("Software Update", "Actualización")),
+        "发现新版本 {}" => Some(("New version {}", "Nueva versión {}")),
+        "当前版本 {}" => Some(("Current version {}", "Versión actual {}")),
+        "更新内容" => Some(("What's new", "Novedades")),
+        "暂无更新说明" => Some(("No release notes", "Sin notas de la versión")),
+        "稍后" => Some(("Later", "Más tarde")),
+        "立即更新" => Some(("Update Now", "Actualizar ahora")),
+        "此版本为必要更新，更新后才能继续使用" => Some(("This update is required. Please update to continue.", "Esta actualización es obligatoria. Actualiza para continuar.")),
         _ => None,
     }
 }
@@ -1071,4 +1079,12 @@ const ALL_KEYS: &[&str] = &[
     "得奖金额:",
     "是否兑奖:",
     "兑奖时间:",
+    "软件更新",
+    "发现新版本 {}",
+    "当前版本 {}",
+    "更新内容",
+    "暂无更新说明",
+    "稍后",
+    "立即更新",
+    "此版本为必要更新，更新后才能继续使用",
 ];

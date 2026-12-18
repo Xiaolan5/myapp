@@ -595,6 +595,67 @@ tr:hover .row-actions { opacity: 1; }
   .sync-grid { grid-template-columns: 1fr; }
 }
 
+/* ───────────────────────── 版本发布 ───────────────────────── */
+
+.app-grid {
+  display: grid;
+  grid-template-columns: .9fr 1.1fr;
+  gap: 16px;
+  align-items: start;
+}
+.app-row2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.field textarea {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: #fff;
+  color: var(--ink);
+  outline: none;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.6;
+  resize: vertical;
+  min-height: 96px;
+  transition: border-color .15s, box-shadow .15s;
+}
+.field textarea:focus {
+  border-color: var(--brand);
+  box-shadow: 0 0 0 3px rgba(47, 107, 82, .12);
+}
+.field input[type="file"] {
+  height: auto;
+  padding: 7px 10px;
+}
+.app-progress {
+  height: 8px;
+  margin: 0 0 12px;
+  border-radius: 999px;
+  background: #eceae0;
+  overflow: hidden;
+}
+.app-progress-bar {
+  height: 100%;
+  width: 0;
+  background: var(--brand);
+  transition: width .15s;
+}
+.app-history { margin-top: 16px; }
+.app-notes-cell {
+  max-width: 320px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--ink-2);
+}
+
+@media (max-width: 900px) {
+  .app-grid { grid-template-columns: 1fr; }
+  .app-row2 { grid-template-columns: 1fr; gap: 0; }
+}
+
 /* ───────────────────────── 弹窗 ───────────────────────── */
 
 .modal-mask {

@@ -89,6 +89,15 @@ node --no-warnings admin/server.mjs
 - **当前部署的正式同步地址是 `https://sync.sanbiaolaoduo.com`**（Worker 自定义域名，国内可直连，不需要代理，也不要 `adb reverse`）。`python scripts/prod_relay.py` + `adb reverse tcp:8791 tcp:8791` 只是断网/调试时的兜底方案。
 - 同步走 LWW，本地有未推行时不会被远端更旧的版本覆盖；冲突以时间戳大者为准。
 
+## 版本发布（App 更新推送）
+
+后台左侧「版本发布」页可上传新的安卓安装包：填 versionCode（须大于线上版本）、版本名、最低可用版本（低于它的 App 会被强制更新，0 表示不强制）与更新说明，上传时显示进度。
+
+- APK 存到 `public/download/sanbiao-lite-<versionName>-arm64.apk`，同时重写 `public/download/version.json`（versionCode / versionName / apkUrl / sha256 / notes / minVersionCode / publishedAt），并在 `app_releases` 表留一条发布记录。
+- App 每次冷启动请求 `https://admin.sanbiaolaoduo.com/download/version.json`：`versionCode` 比本机大就弹「软件更新」窗；点「立即更新」跳系统浏览器下载 APK，覆盖安装即可（同包名同签名，数据保留）；点「稍后」后同一版本不再提示。
+- 接口（需后台登录）：`GET /api/app/releases`、`POST /api/app/release/prepare`（JSON 元数据，返回一次性上传 token）、`PUT /api/app/release/upload?token=...`（原始 APK 字节，上限 100MB，校验 ZIP 头）。
+- 回滚：Android 不允许低 versionCode 覆盖，只能重新发布一个更高 versionCode 的旧版安装包。
+
 ## 安卓 APK
 
 `admin/android/` 是一个独立的 Gradle 工程，把后台装成手机 App。**它是 WebView 外壳，不是把 Node 服务塞进手机**——手机的活儿只是打开电脑/服务器上的那个网址，所以后台必须能被手机访问到。

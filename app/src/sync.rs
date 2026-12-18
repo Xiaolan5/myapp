@@ -1484,6 +1484,152 @@ fn parse_change_password_response(status: u16, text: &str) -> ChangePasswordOutc
     }
 }
 
+/* ------------------------------------------------------------------ 版本检查 */
+
+/// 后台「版本发布」生成的线上清单地址（admin 后台静态目录）。
+pub const DEFAULT_UPDATE_URL: &str = "https://admin.sanbiaolaoduo.com/download/version.json";
+
+/// 线上版本清单（后台 `public/download/version.json`）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateInfo {
+    pub version_code: u32,
+    pub version_name: String,
+    pub apk_url: String,
+    pub sha256: String,
+    pub notes: String,
+    pub min_version_code: u32,
+    pub published_at: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateCheckOutcome {
+    /// 线上有比本机更新的版本。
+    Available(UpdateInfo),
+    /// 已是最新，或清单本身不合法（静默忽略）。
+    UpToDate,
+    Error(String),
+}
+
+/// 是否需要弹更新窗：不提示 / 可选更新 / 强制更新。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdatePrompt {
+    None,
+    Optional,
+    Forced,
+}
+
+/// 解析线上版本清单；字段缺失、类型不对或下载地址不是 http(s) 都视为无效。
+pub fn parse_update_manifest(text: &str) -> Result<UpdateInfo, String> {
+    let value: Value = serde_json::from_str(text)
+        .map_err(|e| format!("版本清单不是合法 JSON：{e}"))?;
+    let version_code = value
+        .get("versionCode")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "缺少 versionCode".to_owned())?;
+    if version_code == 0 || version_code > u32::MAX as u64 {
+        return Err("versionCode 无效".to_owned());
+    }
+    let version_name = value
+        .get("versionName")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if version_name.is_empty() {
+        return Err("缺少 versionName".to_owned());
+    }
+    let apk_url = value
+        .get("apkUrl")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if !(apk_url.starts_with("https://") || apk_url.starts_with("http://")) {
+        return Err("apkUrl 无效".to_owned());
+    }
+    let sha256 = value
+        .get("sha256")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let notes = value
+        .get("notes")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let min_version_code = value
+        .get("minVersionCode")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(u32::MAX as u64) as u32;
+    let published_at = value
+        .get("publishedAt")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    Ok(UpdateInfo {
+        version_code: version_code as u32,
+        version_name,
+        apk_url,
+        sha256,
+        notes,
+        min_version_code,
+        published_at,
+    })
+}
+
+/// 根据当前版本、用户跳过的版本和线上清单决定是否提示更新。
+/// 线上不比本机新 → 不提示；本机低于最低可用版本 → 强制；该版本已点过「稍后」→ 不提示。
+pub fn update_prompt(current_code: u32, skipped_code: u32, info: &UpdateInfo) -> UpdatePrompt {
+    if info.version_code <= current_code {
+        return UpdatePrompt::None;
+    }
+    if current_code < info.min_version_code {
+        return UpdatePrompt::Forced;
+    }
+    if info.version_code == skipped_code {
+        return UpdatePrompt::None;
+    }
+    UpdatePrompt::Optional
+}
+
+/// 启动时后台查一次线上版本清单；网络失败只回 Error，由调用方静默忽略。
+pub fn check_update_async(url: &str, current_code: u32) -> Receiver<UpdateCheckOutcome> {
+    let (tx, rx) = channel();
+    let url = url.to_owned();
+    let spawned = std::thread::Builder::new()
+        .name("sanbiao-update".to_owned())
+        .spawn(move || {
+            let outcome = check_update_once(&url, current_code);
+            let _ = tx.send(outcome);
+        });
+    if spawned.is_err() {
+        let (tx2, rx2) = channel();
+        let _ = tx2.send(UpdateCheckOutcome::Error("无法启动版本检查线程".to_owned()));
+        return rx2;
+    }
+    rx
+}
+
+fn check_update_once(url: &str, current_code: u32) -> UpdateCheckOutcome {
+    let mut response = match agent().get(url).call() {
+        Ok(response) => response,
+        Err(err) => return UpdateCheckOutcome::Error(describe(&err)),
+    };
+    let text = match response.body_mut().read_to_string() {
+        Ok(text) => text,
+        Err(err) => return UpdateCheckOutcome::Error(format!("读取版本清单失败：{err}")),
+    };
+    match parse_update_manifest(&text) {
+        Ok(info) if info.version_code > current_code => UpdateCheckOutcome::Available(info),
+        Ok(_) => UpdateCheckOutcome::UpToDate,
+        Err(err) => UpdateCheckOutcome::Error(err),
+    }
+}
+
 /// 同步日志：桌面走 stderr，Android 额外写 logcat（tag `sanbiao`）。
 ///
 /// 手机上没有终端，出问题时只能靠 `adb logcat -s sanbiao` 看失败原因。
@@ -2175,6 +2321,62 @@ mod tests {
             parse_change_password_response(200, "not json"),
             ChangePasswordOutcome::Error(_)
         ));
+    }
+
+    #[test]
+    fn update_manifest_parses_release_json() {
+        let text = r#"{
+            "versionCode": 93,
+            "versionName": "0.11.28",
+            "apkUrl": "https://admin.sanbiaolaoduo.com/download/sanbiao-lite-0.11.28-arm64.apk",
+            "sha256": "abc123",
+            "notes": "1. 新增版本检查\n2. 修复……",
+            "minVersionCode": 91,
+            "publishedAt": "2026-12-19 10:00"
+        }"#;
+        let info = parse_update_manifest(text).expect("合法清单");
+        assert_eq!(info.version_code, 93);
+        assert_eq!(info.version_name, "0.11.28");
+        assert!(info.apk_url.ends_with("sanbiao-lite-0.11.28-arm64.apk"));
+        assert_eq!(info.min_version_code, 91);
+        assert_eq!(info.notes, "1. 新增版本检查\n2. 修复……");
+        // minVersionCode 缺省按 0（不强制）处理。
+        let no_min = r#"{"versionCode":93,"versionName":"0.11.28","apkUrl":"https://x/a.apk"}"#;
+        assert_eq!(parse_update_manifest(no_min).unwrap().min_version_code, 0);
+    }
+
+    #[test]
+    fn update_manifest_rejects_broken_input() {
+        assert!(parse_update_manifest("not json").is_err());
+        assert!(parse_update_manifest(r#"{"versionName":"0.11.28","apkUrl":"https://x/a.apk"}"#).is_err());
+        assert!(parse_update_manifest(r#"{"versionCode":93,"apkUrl":"https://x/a.apk"}"#).is_err());
+        assert!(parse_update_manifest(r#"{"versionCode":93,"versionName":"0.11.28","apkUrl":"ftp://x/a.apk"}"#).is_err());
+        assert!(parse_update_manifest(r#"{"versionCode":0,"versionName":"0.11.28","apkUrl":"https://x/a.apk"}"#).is_err());
+    }
+
+    #[test]
+    fn update_prompt_handles_newer_skipped_and_forced() {
+        let info = UpdateInfo {
+            version_code: 93,
+            version_name: "0.11.28".to_owned(),
+            apk_url: "https://admin.sanbiaolaoduo.com/download/a.apk".to_owned(),
+            sha256: String::new(),
+            notes: String::new(),
+            min_version_code: 0,
+            published_at: String::new(),
+        };
+        // 本机已是同版本或更新 → 不提示。
+        assert_eq!(update_prompt(93, 0, &info), UpdatePrompt::None);
+        assert_eq!(update_prompt(94, 0, &info), UpdatePrompt::None);
+        // 新版本未跳过 → 可选更新；点过「稍后」→ 不提示。
+        assert_eq!(update_prompt(92, 0, &info), UpdatePrompt::Optional);
+        assert_eq!(update_prompt(92, 93, &info), UpdatePrompt::None);
+        // 低于最低可用版本 → 强制更新，即使点过「稍后」也要提示。
+        let mut forced = info.clone();
+        forced.min_version_code = 93;
+        assert_eq!(update_prompt(92, 93, &forced), UpdatePrompt::Forced);
+        // 本机达到最低可用版本 → 恢复可选。
+        assert_eq!(update_prompt(93, 0, &forced), UpdatePrompt::None);
     }
 
 }

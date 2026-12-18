@@ -76,6 +76,14 @@ const BLUETOOTH_PRINTERS: &[&str] = &[
     "蓝牙打印机 58mm",
 ];
 
+/// 本机 App 版本号：与 `build.gradle.kts` 的 versionCode 保持一致，
+/// 版本检查时与线上清单的 versionCode 比较。
+const APP_VERSION_CODE: u32 = 93;
+/// 版本名取自 Cargo.toml，随构建自动更新。
+const APP_VERSION_NAME: &str = env!("CARGO_PKG_VERSION");
+/// 用户点过「稍后」的版本号（本机设置；sync_ 前缀避免被 persist 清理）。
+const UPDATE_SKIPPED_KEY: &str = "sync_update_skipped_version";
+
 /// Flat table container of the summary page.
 const CARD_GREY: Color32 = Color32::from_rgb(238, 238, 238);
 /// Hairline between table cells.
@@ -2255,6 +2263,11 @@ struct App {
     pwd_pending: bool,
     /// 改密后台线程结果接收端（ureq 阻塞，不能在 UI 线程调用）。
     pwd_rx: Option<Receiver<sync::ChangePasswordOutcome>>,
+    /// 版本检查：后台线程结果接收端、待展示的新版本与是否强制更新。
+    update_rx: Option<Receiver<sync::UpdateCheckOutcome>>,
+    update_checked: bool,
+    update_info: Option<sync::UpdateInfo>,
+    update_forced: bool,
     /// 店铺管理页草稿：进入页面时从 rules 灌入，点「更新」时写回。
     store_draft: StoreDraft,
     /// 本会话是否已从 rules 初始化过店铺草稿（进入店铺管理页时置 true）。
@@ -2994,6 +3007,10 @@ impl App {
             pwd_error: None,
             pwd_pending: false,
             pwd_rx: None,
+            update_rx: None,
+            update_checked: false,
+            update_info: None,
+            update_forced: false,
             store_draft: StoreDraft::default(),
             store_draft_ready: false,
         };
@@ -3211,6 +3228,22 @@ impl App {
         #[cfg(not(target_os = "android"))]
         if std::env::args().any(|arg| arg == "--drawer-disconnect") && app.disconnect_printer() {
             app.toast = Some(t("已断开打印设备").to_owned());
+        }
+        // 桌面验证用：`--demo-update` / `--demo-update-forced` 直接打开更新弹窗。
+        #[cfg(not(target_os = "android"))]
+        if std::env::args().any(|arg| arg == "--demo-update" || arg == "--demo-update-forced") {
+            app.update_checked = true;
+            app.update_info = Some(sync::UpdateInfo {
+                version_code: APP_VERSION_CODE + 1,
+                version_name: "0.11.29".to_owned(),
+                apk_url: "https://admin.sanbiaolaoduo.com/download/sanbiao-lite-0.11.29-arm64.apk"
+                    .to_owned(),
+                sha256: String::new(),
+                notes: "1. 新增版本检查与更新弹窗\n2. 优化云端同步速度\n3. 修复若干界面问题".to_owned(),
+                min_version_code: 0,
+                published_at: "2026-12-19 10:00".to_owned(),
+            });
+            app.update_forced = std::env::args().any(|arg| arg == "--demo-update-forced");
         }
         app
     }
@@ -3764,6 +3797,147 @@ impl App {
             sync::ChangePasswordOutcome::Error(reason) => {
                 self.pwd_error = Some(reason);
             }
+        }
+    }
+
+    /// 启动时查一次线上版本清单（后台线程，不阻塞界面）。结果回来后按
+    /// 「是否强制 / 是否已点过稍后」决定要不要弹更新窗；网络失败静默忽略。
+    fn poll_update(&mut self) {
+        let Some(rx) = self.update_rx.as_ref() else {
+            return;
+        };
+        let outcome = match rx.try_recv() {
+            Ok(outcome) => outcome,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.update_rx = None;
+                return;
+            }
+        };
+        self.update_rx = None;
+        if let sync::UpdateCheckOutcome::Available(info) = outcome {
+            let skipped = self.update_skipped_version();
+            match sync::update_prompt(APP_VERSION_CODE, skipped, &info) {
+                sync::UpdatePrompt::None => {}
+                sync::UpdatePrompt::Optional => {
+                    self.update_info = Some(info);
+                    self.update_forced = false;
+                }
+                sync::UpdatePrompt::Forced => {
+                    self.update_info = Some(info);
+                    self.update_forced = true;
+                }
+            }
+        }
+    }
+
+    fn update_skipped_version(&self) -> u32 {
+        self.db
+            .as_ref()
+            .and_then(|connection| setting_value(connection, UPDATE_SKIPPED_KEY))
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(0)
+    }
+
+    fn remember_update_skipped(&self, version_code: u32) {
+        if let Some(connection) = self.db.as_ref() {
+            save_setting(connection, UPDATE_SKIPPED_KEY, &version_code.to_string());
+        }
+    }
+
+    /// 版本更新弹窗：显示新版本号、更新说明与「稍后 / 立即更新」；
+    /// 强制更新时没有关闭按钮也不能点稍后，必须点「立即更新」。
+    fn update_window(&mut self, ctx: &egui::Context) {
+        let Some(info) = self.update_info.clone() else {
+            return;
+        };
+        let forced = self.update_forced;
+        let mut open = true;
+        let mut update_now = false;
+        let mut later = false;
+        let mut window = dialog_window(t("软件更新"));
+        if !forced {
+            window = window.open(&mut open);
+        }
+        window.show(ctx, |ui| {
+            ui.set_width(300.0);
+            ui.label(
+                RichText::new(crate::tf!("发现新版本 {}", info.version_name.as_str()))
+                    .size(15.0)
+                    .strong()
+                    .color(INK),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(crate::tf!("当前版本 {}", APP_VERSION_NAME))
+                    .size(11.5)
+                    .color(MUTED),
+            );
+            ui.add_space(12.0);
+            ui.label(RichText::new(t("更新内容")).size(12.0).strong().color(INK));
+            ui.add_space(4.0);
+            if info.notes.is_empty() {
+                ui.label(RichText::new(t("暂无更新说明")).size(12.0).color(MUTED));
+            } else {
+                ui.label(RichText::new(info.notes.as_str()).size(12.0).color(MUTED));
+            }
+            if forced {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(t("此版本为必要更新，更新后才能继续使用"))
+                        .size(11.5)
+                        .color(CORAL),
+                );
+            }
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                let button_width = ((ui.available_width() - 8.0) / 2.0).max(96.0);
+                if !forced
+                    && ui
+                        .add_sized(
+                            [button_width, 36.0],
+                            egui::Button::new(RichText::new(t("稍后")).size(12.5).color(INK))
+                                .fill(Color32::from_rgb(242, 242, 237))
+                                .corner_radius(7.0),
+                        )
+                        .clicked()
+                {
+                    later = true;
+                }
+                let update_width = if forced {
+                    ui.available_width()
+                } else {
+                    button_width
+                };
+                if ui
+                    .add_sized(
+                        [update_width, 36.0],
+                        egui::Button::new(
+                            RichText::new(t("立即更新"))
+                                .size(12.5)
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(BLUE)
+                        .corner_radius(7.0),
+                    )
+                    .clicked()
+                {
+                    update_now = true;
+                }
+            });
+        });
+
+        if update_now {
+            open_update_url(&info.apk_url);
+            // 可选更新：点了更新就收起弹窗；强制更新保持弹窗，直到装上
+            // 新版本重新启动（本机 versionCode 变化后自然不会再有）。
+            if !forced {
+                self.update_info = None;
+            }
+        } else if (later || !open) && !forced {
+            self.remember_update_skipped(info.version_code);
+            self.update_info = None;
         }
     }
 
@@ -13342,6 +13516,18 @@ impl eframe::App for App {
             self.poll_password_change();
             ctx.request_repaint_after(Duration::from_millis(50));
         }
+        // 版本检查：冷启动后台查一次线上清单，结果回来才决定是否弹更新窗。
+        if !self.update_checked {
+            self.update_checked = true;
+            self.update_rx = Some(sync::check_update_async(
+                sync::DEFAULT_UPDATE_URL,
+                APP_VERSION_CODE,
+            ));
+        }
+        if self.update_rx.is_some() {
+            self.poll_update();
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         // 后台同步线程的结果：成功只更新状态，失败提示一次（同一错误不重复弹）。
         for event in self.sync.poll() {
             match event {
@@ -13570,6 +13756,7 @@ impl eframe::App for App {
         self.print_connect_window(ctx);
         self.lock_confirm_window(ctx);
         self.draw_save_confirm_window(ctx);
+        self.update_window(ctx);
         self.language_window(ctx);
         self.handle_screenshot(ctx);
 
@@ -17076,6 +17263,25 @@ fn printer_device_addr(stored: &str) -> Option<&str> {
         .split_once('|')
         .map(|(_, addr)| addr.trim())
         .filter(|addr| !addr.is_empty())
+}
+
+/// 用系统浏览器打开 APK 下载地址：Android 走 `MainActivity.openUrl`，
+/// 桌面端调用系统默认浏览器。下载完成后由用户点安装包覆盖安装。
+fn open_update_url(url: &str) {
+    #[cfg(target_os = "android")]
+    {
+        crate::ime::call_with_string("openUrl", url);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn();
+    }
+    #[cfg(all(not(target_os = "android"), not(target_os = "windows")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
 }
 
 /// 把 `receipt_text` 的纯文本小票封装成 ESC/POS 指令流（58mm 热敏机，32 列）：

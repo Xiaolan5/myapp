@@ -568,15 +568,175 @@ async function apiSyncResend(req, res, session) {
   }
 }
 
+/* ------------------------------------------------------------ App 版本发布 */
+
+const DOWNLOAD_DIR = path.join(PUBLIC_DIR, 'download');
+const MANIFEST_FILE = path.join(DOWNLOAD_DIR, 'version.json');
+const MAX_APK_BYTES = 100 * 1024 * 1024;
+const APP_VERSION_RE = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
+const pendingUploads = new Map();
+
+function readRawBody(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        reject(new Error('APK 文件过大（上限 100MB）'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+function requestOrigin(req) {
+  const proto = req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';
+  const host = req.headers.host || `127.0.0.1:${PORT}`;
+  return `${proto}://${host}`;
+}
+
+function readManifest() {
+  try {
+    return JSON.parse(readFileSync(MANIFEST_FILE, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function appReleaseRows() {
+  return db
+    .prepare(
+      `SELECT id, version_code, version_name, apk_file, apk_size, sha256, notes,
+              min_version_code, published_at, published_by
+         FROM app_releases ORDER BY id DESC LIMIT 30`,
+    )
+    .all()
+    .map((r) => ({
+      id: r.id,
+      versionCode: r.version_code,
+      versionName: r.version_name,
+      apkFile: r.apk_file,
+      apkSize: r.apk_size,
+      sha256: r.sha256,
+      notes: r.notes,
+      minVersionCode: r.min_version_code,
+      publishedAt: r.published_at,
+      publishedBy: r.published_by,
+    }));
+}
+
+async function apiAppReleasePrepare(req, res, session) {
+  const body = await readBody(req);
+  const versionCode = Number(body.versionCode);
+  const versionName = String(body.versionName || '').trim();
+  const minRaw = body.minVersionCode;
+  const minVersionCode = minRaw === '' || minRaw == null ? 0 : Number(minRaw);
+  const notes = String(body.notes || '').trim().slice(0, 4000);
+  if (!Number.isInteger(versionCode) || versionCode < 1 || versionCode > 2_000_000_000) {
+    throw new Error('versionCode 必须是正整数');
+  }
+  if (!APP_VERSION_RE.test(versionName) || versionName.length > 32) {
+    throw new Error('版本名格式应类似 0.11.28');
+  }
+  if (!Number.isInteger(minVersionCode) || minVersionCode < 0 || minVersionCode > versionCode) {
+    throw new Error('最低可用版本必须是 0 到当前 versionCode 之间的整数');
+  }
+  if (!notes) throw new Error('请填写更新说明');
+  const current = readManifest();
+  if (current && versionCode <= Number(current.versionCode)) {
+    throw new Error(`versionCode 必须大于当前线上版本 ${current.versionCode}`);
+  }
+  const nowMs = Date.now();
+  for (const [key, value] of pendingUploads) {
+    if (value.expiresAt < nowMs) pendingUploads.delete(key);
+  }
+  const token = crypto.randomBytes(16).toString('hex');
+  pendingUploads.set(token, {
+    meta: { versionCode, versionName, minVersionCode, notes },
+    actor: session.u,
+    expiresAt: nowMs + 15 * 60 * 1000,
+  });
+  return json(res, 200, { ok: true, token });
+}
+
+async function apiAppReleaseUpload(req, res, url, session) {
+  const token = String(url.searchParams.get('token') || '');
+  const pending = pendingUploads.get(token);
+  if (!pending || pending.expiresAt < Date.now()) {
+    pendingUploads.delete(token);
+    return fail(res, 400, '上传令牌已失效，请重新提交表单');
+  }
+  const bytes = await readRawBody(req, MAX_APK_BYTES);
+  if (bytes.length < 100 * 1024) return fail(res, 400, 'APK 文件过小，请确认选择的是安装包');
+  if (bytes[0] !== 0x50 || bytes[1] !== 0x4b) {
+    return fail(res, 400, '文件不是有效的 APK（ZIP）');
+  }
+  const { versionCode, versionName, minVersionCode, notes } = pending.meta;
+  const current = readManifest();
+  if (current && versionCode <= Number(current.versionCode)) {
+    pendingUploads.delete(token);
+    return fail(res, 409, `versionCode 必须大于当前线上版本 ${current.versionCode}`);
+  }
+  mkdirSync(DOWNLOAD_DIR, { recursive: true });
+  const apkFile = `sanbiao-lite-${versionName}-arm64.apk`;
+  writeFileSync(path.join(DOWNLOAD_DIR, apkFile), bytes);
+  const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
+  const publishedAt = new Date().toLocaleString('sv-SE', { hour12: false }).slice(0, 16);
+  const manifest = {
+    versionCode,
+    versionName,
+    apkUrl: `${requestOrigin(req)}/download/${apkFile}`,
+    sha256,
+    notes,
+    minVersionCode,
+    publishedAt,
+  };
+  writeFileSync(MANIFEST_FILE, JSON.stringify(manifest, null, 2) + '\n');
+  db.prepare(
+    `INSERT INTO app_releases(version_code, version_name, apk_file, apk_size, sha256,
+       notes, min_version_code, published_at, published_by)
+     VALUES (?,?,?,?,?,?,?,?,?)`,
+  ).run(
+    versionCode,
+    versionName,
+    apkFile,
+    bytes.length,
+    sha256,
+    notes,
+    minVersionCode,
+    publishedAt,
+    pending.actor || session.u,
+  );
+  audit(
+    session.u,
+    'app_release',
+    `v${versionName} (${versionCode})`,
+    `${(bytes.length / 1048576).toFixed(1)} MB · sha256 ${sha256.slice(0, 12)}… · 最低版本 ${minVersionCode}`,
+  );
+  pendingUploads.delete(token);
+  return json(res, 200, { ok: true, release: manifest });
+}
+
+function apiAppReleases(res) {
+  return json(res, 200, { ok: true, current: readManifest(), releases: appReleaseRows() });
+}
+
 /* ------------------------------------------------------------- 静态文件 */
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
   '.ico': 'image/x-icon',
   '.woff2': 'font/woff2',
+  '.apk': 'application/vnd.android.package-archive',
 };
 
 async function serveStatic(res, pathname) {
@@ -629,6 +789,21 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/sync/resend' && req.method === 'POST') return apiSyncResend(req, res, session);
     if (pathname === '/api/members' && req.method === 'GET') return apiMembers(req, res, url);
     if (pathname === '/api/members' && req.method === 'POST') return apiCreateMember(req, res, session);
+    if (pathname === '/api/app/releases' && req.method === 'GET') return apiAppReleases(res);
+    if (pathname === '/api/app/release/prepare' && req.method === 'POST') {
+      try {
+        return await apiAppReleasePrepare(req, res, session);
+      } catch (err) {
+        return fail(res, 400, err?.message || '发布参数有误');
+      }
+    }
+    if (pathname === '/api/app/release/upload' && req.method === 'PUT') {
+      try {
+        return await apiAppReleaseUpload(req, res, url, session);
+      } catch (err) {
+        return fail(res, 400, err?.message || '上传失败');
+      }
+    }
 
     const match = pathname.match(/^\/api\/members\/(\d+)$/);
     if (match) {

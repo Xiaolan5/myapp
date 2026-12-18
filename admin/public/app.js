@@ -130,6 +130,7 @@ const VIEW_META = {
   employee: { title: '员工', sub: '只能使用落单、兑奖等销售流程', role: 'employee' },
   settings: { title: '账号设置', sub: '修改后台登录密码' },
   sync: { title: '云同步', sub: '把会员改动推到 Cloudflare D1，也把云端的改动拉下来' },
+  app: { title: '版本发布', sub: '上传新的安卓安装包，App 启动时会检查并提示用户更新' },
   audit: { title: '操作记录', sub: '最近的登录与会员变更' },
 };
 
@@ -145,6 +146,7 @@ function switchView(view) {
   $('#view-members').hidden = !isMembers;
   $('#view-settings').hidden = view !== 'settings';
   $('#view-sync').hidden = view !== 'sync';
+  $('#view-app').hidden = view !== 'app';
   $('#view-audit').hidden = view !== 'audit';
   $('#new-member-btn').hidden = !isMembers;
 
@@ -153,6 +155,7 @@ function switchView(view) {
     if (state.admin) loadMembers();
   }
   if (view === 'sync') loadSync();
+  if (view === 'app') loadAppReleases();
   if (view === 'audit') loadAudit();
   closeRail();
 }
@@ -658,6 +661,7 @@ const ACTION_LABEL = {
   sync_config: '修改云同步配置',
   sync_run: '手动同步',
   sync_resend: '重新下发账号',
+  app_release: '发布 App 版本',
 };
 
 async function loadAudit() {
@@ -684,6 +688,154 @@ async function loadAudit() {
     toast(err.message, true);
   }
 }
+
+/* ───────────────────────────── 版本发布 ───────────────────────────── */
+
+let appReleaseState = { current: null, releases: [] };
+
+function fmtBytes(n) {
+  if (n == null) return '—';
+  if (n >= 1048576) return `${(n / 1048576).toFixed(1)} MB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(0)} KB`;
+  return `${n} B`;
+}
+
+async function loadAppReleases() {
+  try {
+    const data = await api('/api/app/releases');
+    appReleaseState = { current: data.current || null, releases: data.releases || [] };
+    renderAppReleases();
+    const code = $('#app-code');
+    if (data.current && !code.value) {
+      code.value = Number(data.current.versionCode) + 1;
+      const parts = String(data.current.versionName || '0.0.0').split('.');
+      if (parts.length === 3 && parts.every((p) => /^\d+$/.test(p))) {
+        parts[2] = String(Number(parts[2]) + 1);
+        $('#app-name').value = parts.join('.');
+      }
+      $('#app-min').value = data.current.minVersionCode || 0;
+    }
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+function renderAppReleases() {
+  const { current, releases } = appReleaseState;
+  const pill = $('#app-pill');
+  const list = $('#app-current');
+  if (!current) {
+    pill.textContent = '未发布';
+    pill.className = 'pill warn';
+    list.innerHTML = '<li><span>状态</span><span>还没有发布过 APK，请在右侧上传第一个版本</span></li>';
+  } else {
+    pill.textContent = `v${current.versionName}`;
+    pill.className = 'pill ok';
+    const rows = [
+      ['版本', `v${current.versionName}（versionCode ${current.versionCode}）`],
+      ['强制更新线', current.minVersionCode > 0 ? `低于 ${current.minVersionCode} 强制更新` : '未开启'],
+      ['发布时间', current.publishedAt || '—'],
+      ['APK 地址', current.apkUrl || '—'],
+      ['SHA-256', current.sha256 || '—'],
+      ['更新说明', current.notes || '—'],
+    ];
+    list.innerHTML = rows
+      .map(([k, v]) => `<li><span>${escapeHtml(k)}</span><span>${escapeHtml(String(v))}</span></li>`)
+      .join('');
+  }
+
+  const body = $('#app-history');
+  body.innerHTML = '';
+  if (!releases.length) {
+    body.innerHTML = '<tr><td colspan="7" class="muted">还没有发布记录</td></tr>';
+    return;
+  }
+  for (const r of releases) {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td><b>v${escapeHtml(r.versionName)}</b></td>
+      <td>${r.versionCode}</td>
+      <td>${r.minVersionCode > 0 ? r.minVersionCode : '—'}</td>
+      <td>${fmtBytes(r.apkSize)}</td>
+      <td>${escapeHtml(r.publishedAt || '—')}</td>
+      <td>${escapeHtml(r.publishedBy || '—')}</td>
+      <td class="app-notes-cell">${escapeHtml(r.notes || '')}</td>`;
+    body.appendChild(tr);
+  }
+}
+
+$('#app-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const errEl = $('#app-error');
+  errEl.hidden = true;
+  const file = $('#app-file').files[0];
+  if (!file) {
+    errEl.textContent = '请选择 APK 文件';
+    errEl.hidden = false;
+    return;
+  }
+  const payload = {
+    versionCode: Number($('#app-code').value),
+    versionName: $('#app-name').value.trim(),
+    minVersionCode: $('#app-min').value === '' ? 0 : Number($('#app-min').value),
+    notes: $('#app-notes').value.trim(),
+  };
+  const btn = $('#app-submit');
+  const prog = $('#app-progress');
+  const bar = $('#app-progress-bar');
+  btn.disabled = true;
+  btn.textContent = '准备上传…';
+  try {
+    const prep = await api('/api/app/release/prepare', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    prog.hidden = false;
+    bar.style.width = '0%';
+    btn.textContent = '上传中 0%';
+    const release = await new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('PUT', `/api/app/release/upload?token=${encodeURIComponent(prep.token)}`);
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+      xhr.upload.onprogress = (e) => {
+        if (!e.lengthComputable) return;
+        const pct = Math.min(100, Math.round((e.loaded / e.total) * 100));
+        bar.style.width = `${pct}%`;
+        btn.textContent = `上传中 ${pct}%`;
+      };
+      xhr.onload = () => {
+        let data = {};
+        try {
+          data = JSON.parse(xhr.responseText || '{}');
+        } catch {
+          /* 空响应 */
+        }
+        if (xhr.status === 401) {
+          showLogin('登录已过期，请重新登录');
+          reject(new Error('请先登录'));
+          return;
+        }
+        if (xhr.status >= 200 && xhr.status < 300 && data.ok !== false) resolve(data.release);
+        else reject(new Error(data.error || `上传失败（${xhr.status}）`));
+      };
+      xhr.onerror = () => reject(new Error('网络错误，上传失败'));
+      xhr.send(file);
+    });
+    bar.style.width = '100%';
+    toast(`v${release.versionName} 已发布`);
+    event.target.reset();
+    prog.hidden = true;
+    $('#app-code').value = '';
+    await loadAppReleases();
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.hidden = false;
+    prog.hidden = true;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '上传并发布';
+  }
+});
 
 /* ───────────────────────────── 窄屏抽屉 ───────────────────────────── */
 

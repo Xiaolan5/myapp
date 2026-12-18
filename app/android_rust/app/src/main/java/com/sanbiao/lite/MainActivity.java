@@ -634,6 +634,23 @@ public class MainActivity extends NativeActivity {
         Printer.openSettings();
     }
 
+    /** 用系统浏览器打开链接（App 内更新弹窗跳转 APK 下载地址）。 */
+    public static void openUrl(String url) {
+        if (url == null || url.isEmpty()) return;
+        final Activity activity = sActivity;
+        if (activity == null) return;
+        activity.runOnUiThread(() -> {
+            try {
+                Intent intent = new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                activity.startActivity(intent);
+            } catch (Throwable t) {
+                Log.e("SanbiaoIme", "openUrl failed", t);
+                android.widget.Toast.makeText(activity, "无法打开浏览器", android.widget.Toast.LENGTH_SHORT).show();
+            }
+        });
+    }
+
     /** Printer hands bridge events back to Rust. */
     public static void printerEvent(String event) {
         onPrinterEvent(event == null ? "" : event);

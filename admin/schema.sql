@@ -63,3 +63,19 @@ CREATE TABLE IF NOT EXISTS audit_log (
 );
 
 CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_log(at DESC);
+
+-- App 版本发布记录：每次上传 APK 写一行；线上清单以 public/download/version.json 为准。
+CREATE TABLE IF NOT EXISTS app_releases (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    version_code     INTEGER NOT NULL,
+    version_name     TEXT NOT NULL,
+    apk_file         TEXT NOT NULL,
+    apk_size         INTEGER NOT NULL,
+    sha256           TEXT NOT NULL,
+    notes            TEXT NOT NULL DEFAULT '',
+    min_version_code INTEGER NOT NULL DEFAULT 0,
+    published_at     TEXT NOT NULL,
+    published_by     TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_app_releases_at ON app_releases(id DESC);

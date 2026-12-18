@@ -75,6 +75,10 @@
         <svg viewBox="0 0 24 24"><path d="M6 17h11a3.5 3.5 0 0 0 .4-6.98A5 5 0 0 0 7.7 8.5 3.75 3.75 0 0 0 6 17z"/><path d="M9.5 13.5l2 2 3.5-3.5"/></svg>
         <span>云同步</span><em id="sync-badge" hidden>0</em>
       </button>
+      <button class="nav-item" data-view="app">
+        <svg viewBox="0 0 24 24"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M5 21h14"/></svg>
+        <span>版本发布</span>
+      </button>
       <button class="nav-item" data-view="settings">
         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v2.4M12 18.8v2.4M4.9 4.9l1.7 1.7M17.4 17.4l1.7 1.7M2.8 12h2.4M18.8 12h2.4M4.9 19.1l1.7-1.7M17.4 6.6l1.7-1.7"/></svg>
         <span>账号设置</span>
@@ -146,6 +150,68 @@
             <p>还没有符合条件的会员</p>
             <button class="btn ghost" id="empty-new">新增一个</button>
           </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="content" id="view-app" hidden>
+      <div class="app-grid">
+        <div class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">当前线上版本</h2>
+            <span class="pill" id="app-pill">未发布</span>
+          </div>
+          <ul class="kv-list" id="app-current"></ul>
+        </div>
+        <div class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">发布新版本</h2>
+            <span class="muted tiny">上传后立即生效</span>
+          </div>
+          <form id="app-form" class="sync-body stack">
+            <label class="field">
+              <span>APK 文件</span>
+              <input type="file" id="app-file" accept=".apk,application/vnd.android.package-archive" required>
+              <p class="hint">选打包好的 arm64 安装包（如 sanbiao-lite-0.11.28-arm64.apk），上限 100MB。</p>
+            </label>
+            <div class="app-row2">
+              <label class="field">
+                <span>versionCode（须大于线上版本）</span>
+                <input type="number" id="app-code" min="1" step="1" required>
+              </label>
+              <label class="field">
+                <span>版本名 versionName</span>
+                <input id="app-name" placeholder="0.11.28" spellcheck="false" required>
+              </label>
+            </div>
+            <label class="field">
+              <span>最低可用版本（低于它强制更新，0 = 不强制）</span>
+              <input type="number" id="app-min" min="0" step="1" placeholder="0">
+              <p class="hint">App 启动时拿自己的 versionCode 与它比较：小于该值必须更新才能继续使用。</p>
+            </label>
+            <label class="field">
+              <span>更新说明</span>
+              <textarea id="app-notes" rows="4" placeholder="1. 新增版本检查与更新弹窗&#10;2. 修复……" required></textarea>
+            </label>
+            <div class="app-progress" id="app-progress" hidden><div class="app-progress-bar" id="app-progress-bar"></div></div>
+            <p class="form-error" id="app-error" hidden></p>
+            <button class="btn primary block" type="submit" id="app-submit">上传并发布</button>
+            <p class="sync-note">发布会把 APK 存到本站 <code>/download/</code> 并重写 <code>version.json</code>（含 sha256 与更新说明）。已安装的旧版本下次启动会弹出更新提示；回滚只需重新发布一个更高 versionCode 的旧版安装包。</p>
+          </form>
+        </div>
+      </div>
+      <div class="panel app-history">
+        <div class="panel-head">
+          <h2 class="panel-title">发布记录</h2>
+          <span class="muted tiny">保留最近 30 次</span>
+        </div>
+        <div class="table-wrap">
+          <table class="members">
+            <thead>
+              <tr><th>版本</th><th>versionCode</th><th>强制更新线</th><th>大小</th><th>发布时间</th><th>发布人</th><th>更新说明</th></tr>
+            </thead>
+            <tbody id="app-history"></tbody>
+          </table>
         </div>
       </div>
     </section>
