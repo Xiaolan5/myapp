@@ -78,6 +78,12 @@ const ENTRY_ORDER_RED: Color32 = Color32::from_rgb(225, 82, 65);
 const ENTRY_GREY: Color32 = Color32::from_rgb(224, 224, 224);
 const ENTRY_PURPLE: Color32 = Color32::from_rgb(140, 50, 165);
 const ENTRY_AMOUNT_RED: Color32 = Color32::from_rgb(195, 63, 58);
+/// 「粘贴号码」弹窗配色（青绿主色 + 淡红输入框，参考设计稿）。
+const PASTE_GREEN: Color32 = Color32::from_rgb(47, 140, 122);
+const PASTE_GREEN_SOFT: Color32 = Color32::from_rgb(226, 241, 237);
+const PASTE_RED: Color32 = Color32::from_rgb(201, 74, 63);
+const PASTE_RED_BORDER: Color32 = Color32::from_rgb(226, 150, 143);
+const PASTE_STRIPE: Color32 = Color32::from_rgb(240, 246, 244);
 /// Green used by the 月度总结 bars and positive figures.
 const MONTH_GREEN: Color32 = Color32::from_rgb(86, 178, 96);
 /// 用户管理：按钮蓝、下划线灰、状态点配色。
@@ -325,6 +331,44 @@ mod ime {
         }
     }
 
+    /// `MainActivity.showMultiline(String text, int cursor)` — 多行粘贴框：
+    /// 保留换行，不把回车当提交。
+    fn call_show_multi(text: &str, caret: usize) {
+        let Some((env, class)) = class_and_env() else {
+            crate::input_log("ime: showMultiline before install");
+            return;
+        };
+        let Ok(name) = std::ffi::CString::new("showMultiline") else {
+            return;
+        };
+        let Ok(value) = std::ffi::CString::new(text) else {
+            return;
+        };
+        let signature = c"(Ljava/lang/String;I)V";
+        unsafe {
+            let (Some(get_id), Some(call_a), Some(new_string)) = (
+                (**env).GetStaticMethodID,
+                (**env).CallStaticVoidMethodA,
+                (**env).NewStringUTF,
+            ) else {
+                return;
+            };
+            let mid = get_id(env, class, name.as_ptr(), signature.as_ptr());
+            if mid.is_null() {
+                crate::input_log("ime: showMultiline missing");
+                describe_exception(env, "showMultiline");
+                return;
+            }
+            let arg = new_string(env, value.as_ptr());
+            if arg.is_null() {
+                return;
+            }
+            let args = [jvalue { l: arg }, jvalue { i: caret as jint }];
+            call_a(env, class, mid, args.as_ptr());
+            describe_exception(env, "showMultiline");
+        }
+    }
+
     /// `MainActivity.syncText(String)` — mirror Rust's buffer into the IME host
     /// without moving focus or restarting the IME, so an in-flight composing
     /// session is not torn down.
@@ -500,6 +544,33 @@ mod ime {
         call_show(text, caret, numeric);
     }
 
+    /// 多行粘贴框的显式点击聚焦：与 [`focus`] 相同，只是走多行宿主。
+    pub fn focus_multiline(id: u64, text: &str, caret: usize) {
+        USER_HIDDEN.store(false, Ordering::Relaxed);
+        MISSES.store(0, Ordering::Relaxed);
+        FOCUS_ID.store(id, Ordering::Relaxed);
+        SHOWN.store(true, Ordering::Relaxed);
+        call_show_multi(text, caret);
+    }
+
+    /// 多行粘贴框聚焦期间每帧调用；焦点切换或键盘被收起后重新拉起多行宿主。
+    pub fn want_multiline(id: u64, text: &str, caret: usize) {
+        WANT.store(true, Ordering::Relaxed);
+        if USER_HIDDEN.load(Ordering::Relaxed) {
+            return;
+        }
+        if FOCUS_ID.load(Ordering::Relaxed) != id || !SHOWN.load(Ordering::Relaxed) {
+            FOCUS_ID.store(id, Ordering::Relaxed);
+            SHOWN.store(true, Ordering::Relaxed);
+            call_show_multi(text, caret);
+        }
+    }
+
+    /// 读取系统剪贴板：Java 侧在 UI 线程读完后回调 onClipboard。
+    pub fn request_clipboard() {
+        call_void("requestClipboard");
+    }
+
     /// A text field is focused this frame. Rust never writes back into the IME
     /// host from here: the hidden EditText is the text authority while the
     /// keyboard is up, and any setText() tears down the IME's composing session
@@ -637,6 +708,20 @@ mod ime {
     /// The IME inset dropped to zero without Rust requesting a hide (the user
     /// pressed back or the keyboard's own hide button). Remember that so the
     /// next field tap is treated as a fresh request.
+    /// The system clipboard text returned by MainActivity.requestClipboard().
+    #[no_mangle]
+    pub extern "system" fn Java_com_sanbiao_lite_MainActivity_onClipboard(
+        env: *mut JNIEnv,
+        _class: jobject,
+        text: jstring,
+    ) {
+        let value = unsafe { read_string(env, text) };
+        if let Ok(mut slot) = crate::clipboard_inbox().lock() {
+            *slot = Some(value);
+        }
+        wake();
+    }
+
     #[no_mangle]
     pub extern "system" fn Java_com_sanbiao_lite_MainActivity_onImeHidden(
         _env: *mut JNIEnv,
@@ -768,6 +853,33 @@ fn sync_ime_host(text: &str) {
 
 #[cfg(not(target_os = "android"))]
 fn sync_ime_host(_text: &str) {}
+
+/// 剪贴板读取结果的收件箱：Android 由 Java 回调写入，桌面由 arboard 同步写入。
+fn clipboard_inbox() -> &'static std::sync::Mutex<Option<String>> {
+    static INBOX: std::sync::OnceLock<std::sync::Mutex<Option<String>>> = std::sync::OnceLock::new();
+    INBOX.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// 取走上一帧请求的剪贴板文本；None 表示结果还没到。
+fn take_clipboard_text() -> Option<String> {
+    clipboard_inbox().lock().ok().and_then(|mut slot| slot.take())
+}
+
+/// 请求读取系统剪贴板；结果经收件箱在后续帧到达。
+#[cfg(target_os = "android")]
+fn request_clipboard_text() {
+    ime::request_clipboard();
+}
+
+#[cfg(not(target_os = "android"))]
+fn request_clipboard_text() {
+    let text = arboard::Clipboard::new()
+        .and_then(|mut clipboard| clipboard.get_text())
+        .unwrap_or_default();
+    if let Ok(mut slot) = clipboard_inbox().lock() {
+        *slot = Some(text);
+    }
+}
 
 /// NativeActivity entry point (called by `android-activity` on a dedicated thread).
 #[cfg(target_os = "android")]
@@ -954,6 +1066,14 @@ fn win_detail_argument() -> Option<String> {
     args.windows(2)
         .find(|pair| pair[0] == "--win-detail")
         .map(|pair| pair[1].trim().to_owned())
+}
+
+/// Dev-only: `--paste-text "05-10\n11-2"` seeds the paste box for screenshot checks.
+fn paste_text_argument() -> Option<String> {
+    let args: Vec<String> = std::env::args().collect();
+    args.windows(2)
+        .find(|pair| pair[0] == "--paste-text")
+        .map(|pair| pair[1].replace("\\n", "\n"))
 }
 
 fn blank_user_edit(users: &[ManagedUser]) -> UserEdit {
@@ -1602,6 +1722,10 @@ struct App {
     order_remark: String,
     remark_open: bool,
     draft_slip_open: bool,
+    /// 「粘贴号码」弹窗：从剪贴板粘贴多行号码，实时解析后并入当前订单。
+    paste_open: bool,
+    paste_mode: PasteMode,
+    paste_input: String,
     order_search: String,
     order_filter: OrderFilter,
     redeem_search: String,
@@ -2247,6 +2371,13 @@ impl App {
             order_remark: String::new(),
             remark_open: false,
             draft_slip_open: false,
+            paste_open: std::env::args().any(|arg| arg == "--paste-open"),
+            paste_mode: if std::env::args().any(|arg| arg == "--paste-mode-qty") {
+                PasteMode::QtyNumber
+            } else {
+                PasteMode::NumberQty
+            },
+            paste_input: paste_text_argument().unwrap_or_default(),
             order_search: String::new(),
             order_filter: OrderFilter::All,
             redeem_search: String::new(),
@@ -2532,6 +2663,7 @@ impl App {
         self.drawer_open = false;
         self.remark_open = false;
         self.draft_slip_open = false;
+        self.paste_open = false;
         // Batch ticks are tied to a visible list, so they must not survive a page
         // change — stale indices could delete the wrong rows.
         self.batch_mode = false;
@@ -5192,16 +5324,9 @@ impl App {
             .interact(r_clip, ui.id().with("clip_btn"), Sense::click())
             .clicked()
         {
-            let mut text = format!("{} {}\n", spanish_weekday(), local_date_string());
-            for ticket in &self.draft_tickets {
-                text.push_str(&format!(
-                    "*{}*|{}\n",
-                    ticket.number, ticket.quantity
-                ));
-            }
-            text.push_str(&crate::tf!("合计 {}", money(self.draft_total())));
-            ui.ctx().copy_text(text);
-            self.toast = Some(t("本单已复制到剪贴板").to_owned());
+            // 打开前清掉可能残留的旧剪贴板结果，避免一开弹窗就填进上次的内容。
+            let _ = take_clipboard_text();
+            self.paste_open = true;
         }
         if ui
             .interact(r_slip, ui.id().with("slip_btn"), Sense::click())
@@ -5358,6 +5483,7 @@ impl App {
         // condition is evaluated only once per frame.
         let enter_pressed = !self.remark_open
             && !self.draft_slip_open
+            && !self.paste_open
             && ui.ctx().input(|i| {
                 i.events.iter().any(|event| {
                     matches!(
@@ -5472,6 +5598,481 @@ impl App {
                     );
                 });
             self.draft_slip_open = visible;
+        }
+        if self.paste_open {
+            self.paste_dialog(&ctx);
+        }
+    }
+
+    /// 「粘贴号码」弹窗：左侧输入 / 粘贴多行文本，右侧实时列出解析结果，
+    /// 底部统计号码个数与张数，点「加入订单」把解析结果并入当前草稿。
+    fn paste_dialog(&mut self, ctx: &egui::Context) {
+        // 剪贴板读取结果（桌面同步、Android 异步回调）在这里落地。
+        if let Some(text) = take_clipboard_text() {
+            if text.trim().is_empty() {
+                self.toast = Some(t("剪贴板为空").to_owned());
+            } else {
+                self.paste_input = text;
+                sync_ime_host(&self.paste_input);
+            }
+        }
+
+        let screen = ctx.screen_rect();
+        #[cfg(target_os = "android")]
+        let keyboard = ime::keyboard_height();
+        #[cfg(not(target_os = "android"))]
+        let keyboard = 0.0_f32;
+        let avail_h = (screen.height() - keyboard).max(320.0);
+        let dlg_w = (screen.width() - 30.0).clamp(320.0, 420.0);
+        let dlg_h = (avail_h - 100.0).clamp(340.0, 660.0);
+        let margin = 16.0;
+        let inner_w = dlg_w - margin * 2.0;
+        let inner_h = dlg_h - margin * 2.0;
+
+        let mut visible = self.paste_open;
+        let mut close_requested = false;
+        let mut add_requested = false;
+        let mut paste_requested = false;
+        let mut clear_requested = false;
+        let mut mode_switch: Option<PasteMode> = None;
+
+        // 半透明遮罩：压暗底下的落单页并吞掉点击，避免误触底层按钮。
+        egui::Area::new(egui::Id::new("paste_scrim"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(96));
+            });
+
+        egui::Window::new("paste_numbers")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .fixed_size(Vec2::new(dlg_w, dlg_h))
+            .anchor(
+                Align2::CENTER_CENTER,
+                Vec2::new(0.0, -(keyboard * 0.5)),
+            )
+            .order(egui::Order::Debug)
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::WHITE)
+                    .corner_radius(20.0)
+                    .inner_margin(Margin::same(margin as i8))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 6],
+                        blur: 24,
+                        spread: 0,
+                        color: Color32::from_black_alpha(60),
+                    }),
+            )
+            .show(ctx, |ui| {
+                let (root, _) =
+                    ui.allocate_exact_size(Vec2::new(inner_w, inner_h), Sense::hover());
+                let left = root.left();
+                let top = root.top();
+
+                // ---- title row ----
+                let title_rect =
+                    Rect::from_min_size(Pos2::new(left, top), Vec2::new(inner_w, 30.0));
+                ui.painter().text(
+                    Pos2::new(title_rect.left(), title_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    t("粘贴号码"),
+                    FontId::proportional(21.0),
+                    PASTE_GREEN,
+                );
+                let close_rect = Rect::from_center_size(
+                    Pos2::new(title_rect.right() - 12.0, title_rect.center().y),
+                    Vec2::splat(36.0),
+                );
+                {
+                    let c = close_rect.center();
+                    let r = 7.5;
+                    let stroke = Stroke::new(2.0_f32, INK);
+                    ui.painter()
+                        .line_segment([Pos2::new(c.x - r, c.y - r), Pos2::new(c.x + r, c.y + r)], stroke);
+                    ui.painter()
+                        .line_segment([Pos2::new(c.x + r, c.y - r), Pos2::new(c.x - r, c.y + r)], stroke);
+                }
+                if ui
+                    .interact(close_rect, ui.id().with("paste_close"), Sense::click())
+                    .clicked()
+                {
+                    close_requested = true;
+                }
+
+                // ---- mode segmented control ----
+                let seg_rect = Rect::from_min_size(
+                    Pos2::new(left, title_rect.bottom() + 12.0),
+                    Vec2::new(inner_w, 54.0),
+                );
+                let half = inner_w * 0.5;
+                let left_tab = Rect::from_min_size(seg_rect.min, Vec2::new(half, 54.0));
+                let right_tab = Rect::from_min_max(
+                    Pos2::new(seg_rect.left() + half, seg_rect.top()),
+                    seg_rect.max,
+                );
+                ui.painter().rect(
+                    seg_rect,
+                    12.0,
+                    Color32::WHITE,
+                    Stroke::new(1.4_f32, PASTE_GREEN),
+                    egui::StrokeKind::Inside,
+                );
+                let paint_tab = |painter: &egui::Painter, rect: Rect, mode: PasteMode, selected: bool| {
+                    let title_color = if selected { Color32::WHITE } else { PASTE_GREEN };
+                    let sub_color = if selected {
+                        Color32::from_rgb(225, 244, 239)
+                    } else {
+                        PASTE_GREEN
+                    };
+                    painter.text(
+                        Pos2::new(rect.center().x, rect.top() + 18.0),
+                        Align2::CENTER_CENTER,
+                        mode.title(),
+                        FontId::proportional(15.0),
+                        title_color,
+                    );
+                    painter.text(
+                        Pos2::new(rect.center().x, rect.top() + 38.0),
+                        Align2::CENTER_CENTER,
+                        mode.example(),
+                        FontId::proportional(11.5),
+                        sub_color,
+                    );
+                };
+                if self.paste_mode == PasteMode::NumberQty {
+                    ui.painter().rect_filled(
+                        left_tab,
+                        egui::CornerRadius {
+                            nw: 11,
+                            ne: 0,
+                            sw: 11,
+                            se: 0,
+                        },
+                        PASTE_GREEN,
+                    );
+                } else {
+                    ui.painter().rect_filled(
+                        right_tab,
+                        egui::CornerRadius {
+                            nw: 0,
+                            ne: 11,
+                            sw: 0,
+                            se: 11,
+                        },
+                        PASTE_GREEN,
+                    );
+                }
+                paint_tab(ui.painter(), left_tab, PasteMode::NumberQty, self.paste_mode == PasteMode::NumberQty);
+                paint_tab(ui.painter(), right_tab, PasteMode::QtyNumber, self.paste_mode == PasteMode::QtyNumber);
+                if ui
+                    .interact(left_tab, ui.id().with("paste_mode_num"), Sense::click())
+                    .clicked()
+                {
+                    mode_switch = Some(PasteMode::NumberQty);
+                }
+                if ui
+                    .interact(right_tab, ui.id().with("paste_mode_qty"), Sense::click())
+                    .clicked()
+                {
+                    mode_switch = Some(PasteMode::QtyNumber);
+                }
+
+                // ---- actions row: 粘贴 / 清空 ----
+                let action_rect = Rect::from_min_size(
+                    Pos2::new(left, seg_rect.bottom() + 8.0),
+                    Vec2::new(inner_w, 34.0),
+                );
+                let clear_rect = Rect::from_min_size(
+                    Pos2::new(action_rect.right() - 48.0, action_rect.top()),
+                    Vec2::new(48.0, 34.0),
+                );
+                let paste_rect = Rect::from_min_size(
+                    Pos2::new(clear_rect.left() - 82.0, action_rect.top()),
+                    Vec2::new(82.0, 34.0),
+                );
+                {
+                    // 小剪贴板图标 + 文字
+                    let icon_c = Pos2::new(paste_rect.left() + 10.0, paste_rect.center().y);
+                    let body = Rect::from_center_size(icon_c, Vec2::new(11.0, 14.0));
+                    ui.painter().rect(
+                        body,
+                        2.0,
+                        Color32::TRANSPARENT,
+                        Stroke::new(1.5_f32, PASTE_GREEN),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().rect_filled(
+                        Rect::from_center_size(
+                            Pos2::new(icon_c.x, icon_c.y - 6.0),
+                            Vec2::new(5.0, 3.0),
+                        ),
+                        1.0,
+                        PASTE_GREEN,
+                    );
+                    ui.painter().text(
+                        Pos2::new(paste_rect.left() + 24.0, paste_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        t("粘贴"),
+                        FontId::proportional(15.0),
+                        PASTE_GREEN,
+                    );
+                    ui.painter().text(
+                        clear_rect.center(),
+                        Align2::CENTER_CENTER,
+                        t("清空"),
+                        FontId::proportional(15.0),
+                        PASTE_RED,
+                    );
+                }
+                if ui
+                    .interact(paste_rect, ui.id().with("paste_read_clip"), Sense::click())
+                    .clicked()
+                {
+                    paste_requested = true;
+                }
+                if ui
+                    .interact(clear_rect, ui.id().with("paste_clear"), Sense::click())
+                    .clicked()
+                {
+                    clear_requested = true;
+                }
+
+                // ---- two boxes ----
+                let bottom_h = 50.0;
+                let boxes_top = action_rect.bottom() + 6.0;
+                let boxes_bottom = root.bottom() - bottom_h - 10.0;
+                let boxes_h = (boxes_bottom - boxes_top).max(100.0);
+                let boxes_rect =
+                    Rect::from_min_size(Pos2::new(left, boxes_top), Vec2::new(inner_w, boxes_h));
+                let gap = 12.0;
+                let box_w = (inner_w - gap) * 0.5;
+                let left_box = Rect::from_min_size(boxes_rect.min, Vec2::new(box_w, boxes_h));
+                let right_box = Rect::from_min_size(
+                    Pos2::new(boxes_rect.left() + box_w + gap, boxes_rect.top()),
+                    Vec2::new(box_w, boxes_h),
+                );
+                let changed = multiline_text_area(
+                    ui,
+                    egui::Id::new("paste_input"),
+                    &mut self.paste_input,
+                    left_box,
+                    self.paste_mode.hint(),
+                    PASTE_RED_BORDER,
+                    15.0,
+                );
+                let _ = changed;
+                if clear_requested {
+                    self.paste_input.clear();
+                    sync_ime_host("");
+                }
+
+                // ---- parsed results ----
+                let tickets = parse_paste_tickets(&self.paste_input, self.paste_mode);
+                let total_qty: u32 = tickets.iter().map(|ticket| ticket.quantity).sum();
+
+                ui.painter().rect(
+                    right_box,
+                    8.0,
+                    Color32::WHITE,
+                    Stroke::new(1.2_f32, PASTE_GREEN),
+                    egui::StrokeKind::Inside,
+                );
+                let r_pad = 8.0;
+                let row_h = 30.0;
+                let painter = ui.painter().with_clip_rect(right_box.shrink(2.0));
+                if tickets.is_empty() {
+                    if !self.paste_input.trim().is_empty() {
+                        painter.text(
+                            Pos2::new(right_box.left() + 12.0, right_box.top() + 14.0),
+                            Align2::LEFT_TOP,
+                            t("没有可识别的号码"),
+                            FontId::proportional(13.0),
+                            MUTED,
+                        );
+                    }
+                } else {
+                    let max_rows = ((right_box.height() - r_pad * 2.0) / row_h).floor() as usize;
+                    for (row, ticket) in tickets.iter().enumerate() {
+                        let y = right_box.top() + r_pad + row as f32 * row_h;
+                        if row >= max_rows {
+                            break;
+                        }
+                        if row % 2 == 0 {
+                            painter.rect_filled(
+                                Rect::from_min_size(
+                                    Pos2::new(right_box.left() + 1.5, y),
+                                    Vec2::new(right_box.width() - 3.0, row_h),
+                                ),
+                                3.0,
+                                PASTE_STRIPE,
+                            );
+                        }
+                        let cy = y + row_h * 0.5;
+                        painter.text(
+                            Pos2::new(right_box.left() + 12.0, cy),
+                            Align2::LEFT_CENTER,
+                            ticket.number.clone(),
+                            FontId::proportional(15.0),
+                            PASTE_GREEN,
+                        );
+                        painter.text(
+                            Pos2::new(right_box.right() - 12.0, cy),
+                            Align2::RIGHT_CENTER,
+                            ticket.quantity.to_string(),
+                            FontId::proportional(15.0),
+                            PASTE_GREEN,
+                        );
+                    }
+                }
+
+                // ---- bottom bar ----
+                let bottom_rect = Rect::from_min_size(
+                    Pos2::new(left, root.bottom() - bottom_h),
+                    Vec2::new(inner_w, bottom_h),
+                );
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(bottom_rect.left(), bottom_rect.top() + 1.0),
+                        Pos2::new(bottom_rect.right(), bottom_rect.top() + 1.0),
+                    ],
+                    Stroke::new(1.0_f32, Color32::from_rgb(232, 232, 232)),
+                );
+                ui.painter().text(
+                    Pos2::new(bottom_rect.left() + 2.0, bottom_rect.center().y + 1.0),
+                    Align2::LEFT_CENTER,
+                    crate::tf!("{} 个号码 · {} 张", tickets.len(), total_qty),
+                    FontId::proportional(15.5),
+                    INK,
+                );
+                let add_rect = Rect::from_min_size(
+                    Pos2::new(bottom_rect.right() - 132.0, bottom_rect.top() + 4.0),
+                    Vec2::new(132.0, 44.0),
+                );
+                let add_enabled = !tickets.is_empty();
+                let add_bg = if add_enabled {
+                    PASTE_GREEN
+                } else {
+                    Color32::from_rgb(232, 232, 232)
+                };
+                let add_fg = if add_enabled {
+                    Color32::WHITE
+                } else {
+                    Color32::from_rgb(160, 160, 160)
+                };
+                ui.painter().rect_filled(add_rect, 13.0, add_bg);
+                {
+                    // 左侧「列表 + 加号」小图标
+                    let ic = Pos2::new(add_rect.left() + 26.0, add_rect.center().y);
+                    let stroke = Stroke::new(1.8_f32, add_fg);
+                    ui.painter().line_segment(
+                        [Pos2::new(ic.x - 7.0, ic.y - 5.0), Pos2::new(ic.x + 1.0, ic.y - 5.0)],
+                        stroke,
+                    );
+                    ui.painter().line_segment(
+                        [Pos2::new(ic.x - 7.0, ic.y), Pos2::new(ic.x - 1.0, ic.y)],
+                        stroke,
+                    );
+                    ui.painter().line_segment(
+                        [Pos2::new(ic.x - 7.0, ic.y + 5.0), Pos2::new(ic.x + 1.0, ic.y + 5.0)],
+                        stroke,
+                    );
+                    let plus = Pos2::new(ic.x + 7.0, ic.y);
+                    ui.painter().line_segment(
+                        [Pos2::new(plus.x - 4.0, plus.y), Pos2::new(plus.x + 4.0, plus.y)],
+                        stroke,
+                    );
+                    ui.painter().line_segment(
+                        [Pos2::new(plus.x, plus.y - 4.0), Pos2::new(plus.x, plus.y + 4.0)],
+                        stroke,
+                    );
+                }
+                ui.painter().text(
+                    Pos2::new(add_rect.left() + 44.0, add_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    t("加入订单"),
+                    FontId::proportional(15.5),
+                    add_fg,
+                );
+                if ui
+                    .interact(add_rect, ui.id().with("paste_add_order"), Sense::click())
+                    .clicked()
+                    && add_enabled
+                {
+                    add_requested = true;
+                }
+            });
+
+        if let Some(mode) = mode_switch {
+            self.paste_mode = mode;
+        }
+        if paste_requested {
+            request_clipboard_text();
+            // 桌面端是同步读入收件箱，但结果要下一帧才落地；Android 回调也会唤醒。
+            ctx.request_repaint();
+        }
+        if add_requested {
+            let tickets = parse_paste_tickets(&self.paste_input, self.paste_mode);
+            if !tickets.is_empty() {
+                if let Some(reason) = ordering_block_reason(&self.rules, self.now_seconds()) {
+                    self.toast = Some(crate::tf!("{reason}，不能再购买号码", reason));
+                } else if let Some(ticket) = tickets
+                    .iter()
+                    .find(|ticket| number_is_locked(&self.rules, ticket.kind, &ticket.number))
+                {
+                    let number = ticket.number.clone();
+                    self.toast = Some(crate::tf!("号码 {number} 已锁定，不能购买", number));
+                } else {
+                    for ticket in &tickets {
+                        if let Some(existing) = self
+                            .draft_tickets
+                            .iter_mut()
+                            .find(|t| t.kind == ticket.kind && t.number == ticket.number)
+                        {
+                            existing.quantity = existing.quantity.saturating_add(ticket.quantity);
+                        } else {
+                            self.draft_tickets.push(ticket.clone());
+                        }
+                    }
+                    let total_by_kind = |kind: TicketKind| -> u32 {
+                        self.draft_tickets
+                            .iter()
+                            .filter(|ticket| ticket.kind == kind)
+                            .map(|ticket| ticket.quantity)
+                            .sum()
+                    };
+                    if total_by_kind(TicketKind::TwoDigit) > self.rules.limit_two {
+                        let limit = self.rules.limit_two;
+                        self.toast = Some(crate::tf!("超过本店限购数量：{limit}", limit));
+                    } else if total_by_kind(TicketKind::FourDigit) > self.rules.limit_four {
+                        let limit = self.rules.limit_four;
+                        self.toast = Some(crate::tf!("超过本店限购数量：{limit}", limit));
+                    } else {
+                        self.toast = Some(t("号码已加入订单").to_owned());
+                    }
+                    self.paste_input.clear();
+                    sync_ime_host("");
+                    self.paste_open = false;
+                }
+            }
+        }
+        if close_requested {
+            self.paste_open = false;
+        }
+        self.paste_open = self.paste_open && visible;
+        if !self.paste_open {
+            // 关闭弹窗：一起放掉多行输入框占着的焦点与键盘。
+            let id = egui::Id::new("paste_input");
+            ctx.memory_mut(|m| m.surrender_focus(id));
+            ctx.data_mut(|d| d.remove::<(bool, u64)>(id.with("was-focused")));
+            ctx.output_mut(|o| o.ime = None);
+            #[cfg(target_os = "android")]
+            ime::force_hide();
         }
     }
 
@@ -12200,6 +12801,321 @@ fn soft_text_field_styled(
     }
 }
 
+/// 自绘多行文本区（「粘贴号码」弹窗左侧输入框）。
+///
+/// 与 [`soft_text_field_styled`] 共用一套焦点 / 输入法桥机制，区别是多行显示：
+/// 按 `\n` 分行，Enter 插入换行，粘贴保留换行；Android 上走多行 IME 宿主。
+/// 返回文本是否被修改。
+fn multiline_text_area(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    text: &mut String,
+    rect: Rect,
+    hint: &str,
+    border: Color32,
+    font_size: f32,
+) -> bool {
+    let font = FontId::proportional(font_size);
+    let pad = 12.0;
+    let line_h = font_size * 1.75;
+    let response = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::Text);
+    let caret_key = id.with("caret");
+    let focus_key = id.with("was-focused");
+
+    let focused_now = ui.memory(|m| m.has_focus(id));
+    let epoch = focus_epoch(ui.ctx());
+    let (was_focused, was_epoch) = ui
+        .data(|d| d.get_temp::<(bool, u64)>(focus_key))
+        .unwrap_or((false, epoch));
+    let was_focused = was_focused && was_epoch == epoch;
+    let nobody_focused = ui.memory(|m| m.focused().is_none());
+    let claimed = ui.data(|d| d.get_temp::<egui::Id>(sticky_claim_id()));
+    let can_claim = claimed.is_none() || claimed == Some(id);
+    let sticky = cfg!(target_os = "android") && was_focused && nobody_focused && can_claim;
+    if sticky {
+        ui.memory_mut(|m| m.request_focus(id));
+        ui.data_mut(|d| d.insert_temp(sticky_claim_id(), id));
+    }
+    #[cfg(target_os = "android")]
+    let ime_active = ime::is_active(id.value());
+    #[cfg(not(target_os = "android"))]
+    let ime_active = false;
+    let accept_input = focused_now || sticky || ime_active;
+
+    let mut caret = ui
+        .data(|d| d.get_temp::<usize>(caret_key))
+        .unwrap_or_else(|| text.chars().count())
+        .min(text.chars().count());
+    let mut changed = false;
+
+    if response.clicked() {
+        ui.memory_mut(|m| m.request_focus(id));
+        if let Some(pos) = response.interact_pointer_pos() {
+            caret = multiline_caret_from_pos(ui, text, &font, rect, pad, line_h, pos);
+        }
+        #[cfg(target_os = "android")]
+        ime::focus_multiline(id.value(), text, caret);
+    }
+
+    if accept_input {
+        // Android IME host snapshot（整段文本 + 光标，换行原样保留）。
+        #[cfg(target_os = "android")]
+        {
+            if let Some((host_text, host_caret)) =
+                ui.data(|d| d.get_temp::<(String, usize)>(ime_text_id()))
+            {
+                ui.data_mut(|d| d.remove::<(String, usize)>(ime_text_id()));
+                if host_text != *text {
+                    *text = host_text;
+                    changed = true;
+                }
+                caret = host_caret.min(text.chars().count());
+            }
+        }
+        let events = ui.input(|i| i.events.clone());
+        let mut chars: Vec<char> = text.chars().collect();
+        caret = caret.min(chars.len());
+        for event in events {
+            match event {
+                egui::Event::Text(inserted) | egui::Event::Ime(egui::ImeEvent::Commit(inserted)) => {
+                    for ch in inserted.chars() {
+                        if ch == '\r' || (ch.is_control() && ch != '\n') {
+                            continue;
+                        }
+                        chars.insert(caret, ch);
+                        caret += 1;
+                        changed = true;
+                    }
+                }
+                egui::Event::Paste(inserted) => {
+                    let normalized = inserted.replace("\r\n", "\n").replace('\r', "\n");
+                    for ch in normalized.chars() {
+                        if ch.is_control() && ch != '\n' {
+                            continue;
+                        }
+                        chars.insert(caret, ch);
+                        caret += 1;
+                        changed = true;
+                    }
+                }
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => match key {
+                    egui::Key::C if modifiers.command => {
+                        if !text.is_empty() {
+                            ui.ctx().copy_text(text.clone());
+                        }
+                    }
+                    egui::Key::Enter => {
+                        chars.insert(caret, '\n');
+                        caret += 1;
+                        changed = true;
+                    }
+                    egui::Key::Backspace => {
+                        if caret > 0 {
+                            caret -= 1;
+                            chars.remove(caret);
+                            changed = true;
+                        }
+                    }
+                    egui::Key::Delete => {
+                        if caret < chars.len() {
+                            chars.remove(caret);
+                            changed = true;
+                        }
+                    }
+                    egui::Key::ArrowLeft => caret = caret.saturating_sub(1),
+                    egui::Key::ArrowRight => caret = (caret + 1).min(chars.len()),
+                    egui::Key::ArrowUp => caret = multiline_vertical_move(&chars, caret, -1),
+                    egui::Key::ArrowDown => caret = multiline_vertical_move(&chars, caret, 1),
+                    egui::Key::Home => caret = multiline_line_bounds(&chars, caret).0,
+                    egui::Key::End => caret = multiline_line_bounds(&chars, caret).1,
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        if changed {
+            *text = chars.into_iter().collect();
+        }
+        caret = caret.min(text.chars().count());
+    }
+
+    ui.data_mut(|d| {
+        d.insert_temp(caret_key, caret);
+        d.insert_temp(focus_key, (focused_now || sticky, epoch));
+    });
+
+    // ---- paint ------------------------------------------------------------
+    ui.painter().rect(
+        rect,
+        8.0,
+        Color32::WHITE,
+        Stroke::new(1.2_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    let focused = focused_now || sticky || ime_active;
+    let painter = ui.painter().with_clip_rect(rect.shrink(2.0));
+    let text_color = PASTE_RED;
+
+    if text.is_empty() {
+        for (row, line) in hint.lines().enumerate() {
+            let y = rect.top() + pad + row as f32 * line_h;
+            if y > rect.bottom() - 6.0 {
+                break;
+            }
+            let galley = ui.fonts(|f| f.layout_no_wrap(line.to_owned(), font.clone(), MUTED));
+            painter.galley(Pos2::new(rect.left() + pad, y), galley, MUTED);
+        }
+    } else {
+        let mut offset = 0usize;
+        let mut caret_pos: Option<Pos2> = None;
+        let lines: Vec<&str> = text.split('\n').collect();
+        for (row, line) in lines.iter().enumerate() {
+            let y = rect.top() + pad + row as f32 * line_h;
+            if y > rect.bottom() - 4.0 {
+                break;
+            }
+            let line_chars = line.chars().count();
+            if caret >= offset && caret <= offset + line_chars {
+                let col = caret - offset;
+                let prefix: String = line.chars().take(col).collect();
+                let prefix_w = ui
+                    .fonts(|f| f.layout_no_wrap(prefix, font.clone(), text_color))
+                    .size()
+                    .x;
+                caret_pos = Some(Pos2::new(rect.left() + pad + prefix_w, y));
+            }
+            if !line.is_empty() {
+                let galley =
+                    ui.fonts(|f| f.layout_no_wrap((*line).to_owned(), font.clone(), text_color));
+                painter.galley(Pos2::new(rect.left() + pad, y), galley, text_color);
+            }
+            offset += line_chars + 1;
+        }
+        if focused {
+            if let Some(pos) = caret_pos {
+                let blink = (ui.input(|i| i.time) * 1.8) as i64 % 2 == 0;
+                if blink {
+                    painter.rect_filled(
+                        Rect::from_min_size(
+                            Pos2::new(pos.x, pos.y + 2.0),
+                            Vec2::new(1.6, line_h - 4.0),
+                        ),
+                        1.0,
+                        PASTE_RED,
+                    );
+                }
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(400));
+        }
+    }
+
+    if focused {
+        #[cfg(target_os = "android")]
+        ime::want_multiline(id.value(), text, caret);
+        #[cfg(not(target_os = "android"))]
+        {
+            let caret_row = text.chars().take(caret).filter(|ch| *ch == '\n').count() as f32;
+            let caret_y = rect.top() + pad + caret_row * line_h;
+            ui.ctx().output_mut(|o| {
+                o.ime = Some(egui::output::IMEOutput {
+                    rect,
+                    cursor_rect: Rect::from_min_size(
+                        Pos2::new(rect.left() + pad, caret_y),
+                        Vec2::new(1.0, line_h),
+                    ),
+                });
+            });
+        }
+    }
+
+    changed
+}
+
+/// 多行文本中光标所在行的 `[start, end)` 字符索引（不含换行符）。
+fn multiline_line_bounds(chars: &[char], caret: usize) -> (usize, usize) {
+    let caret = caret.min(chars.len());
+    let mut start = caret;
+    while start > 0 && chars[start - 1] != '\n' {
+        start -= 1;
+    }
+    let mut end = caret;
+    while end < chars.len() && chars[end] != '\n' {
+        end += 1;
+    }
+    (start, end)
+}
+
+/// 上下方向键：保持列号移到相邻行（到头时停在原处）。
+fn multiline_vertical_move(chars: &[char], caret: usize, delta: i32) -> usize {
+    let caret = caret.min(chars.len());
+    let (start, end) = multiline_line_bounds(chars, caret);
+    let col = caret - start;
+    if delta < 0 {
+        if start == 0 {
+            return caret;
+        }
+        let prev_end = start - 1;
+        let mut prev_start = prev_end;
+        while prev_start > 0 && chars[prev_start - 1] != '\n' {
+            prev_start -= 1;
+        }
+        (prev_start + col).min(prev_end)
+    } else {
+        if end >= chars.len() {
+            return caret;
+        }
+        let next_start = end + 1;
+        let mut next_end = next_start;
+        while next_end < chars.len() && chars[next_end] != '\n' {
+            next_end += 1;
+        }
+        (next_start + col).min(next_end)
+    }
+}
+
+/// 点击定位：按行高和该行前缀宽度求出最近的字符索引。
+fn multiline_caret_from_pos(
+    ui: &egui::Ui,
+    text: &str,
+    font: &FontId,
+    rect: Rect,
+    pad: f32,
+    line_h: f32,
+    pos: Pos2,
+) -> usize {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let row = (((pos.y - rect.top() - pad) / line_h).floor().max(0.0) as usize)
+        .min(lines.len().saturating_sub(1));
+    let mut offset = 0usize;
+    for line in lines.iter().take(row) {
+        offset += line.chars().count() + 1;
+    }
+    let line_chars: Vec<char> = lines[row].chars().collect();
+    let target_x = (pos.x - rect.left() - pad).max(0.0);
+    let mut best = 0usize;
+    let mut best_diff = f32::INFINITY;
+    for col in 0..=line_chars.len() {
+        let prefix: String = line_chars.iter().take(col).collect();
+        let width = ui
+            .fonts(|f| f.layout_no_wrap(prefix, font.clone(), INK))
+            .size()
+            .x;
+        let diff = (width - target_x).abs();
+        if diff < best_diff {
+            best_diff = diff;
+            best = col;
+        }
+    }
+    offset + best
+}
+
 fn display_text(text: &str, password: bool) -> String {
     if password {
         "\u{2022}".repeat(text.chars().count())
@@ -14644,9 +15560,146 @@ fn parse_ticket_entry(input: &str, kind: TicketKind) -> Result<(String, u32), St
     }
 }
 
+/// 「粘贴号码」弹窗的两种输入格式。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PasteMode {
+    /// 号码在前：`05-10` → 05 × 10
+    NumberQty,
+    /// 数量在前：`10-05` → 05 × 10
+    QtyNumber,
+}
+
+impl PasteMode {
+    /// 左侧输入框为空时的灰色示例文本。
+    fn hint(self) -> &'static str {
+        match self {
+            Self::NumberQty => "00-1\n11-1\n05 15\n1111-1",
+            Self::QtyNumber => "1-00\n1-11\n15 05\n1-1111",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::NumberQty => t("号码 - 数量"),
+            Self::QtyNumber => t("数量 - 号码"),
+        }
+    }
+
+    fn example(self) -> &'static str {
+        match self {
+            Self::NumberQty => "05-10 → 05 × 10",
+            Self::QtyNumber => "10-05 → 05 × 10",
+        }
+    }
+}
+
+/// 解析粘贴进来的多行号码文本，返回按号码合并后的票列表。
+///
+/// 每行一个票，支持这些写法：
+/// - `05-10` / `05 15` / `05*10` / `05|10` / `05，10`（分隔符后按模式决定哪边是号码）
+/// - 连写数字：`12` → 12 × 1；`123` → 12 × 3；`4213` → 4213 × 1；`42131` → 4213 × 1
+/// - 本单复制出来的 `*05*|10`
+///
+/// 号码必须是 2 位或 4 位纯数字；无效行直接忽略。同一号码多次出现时数量累加，
+/// 并保留首次出现的顺序。
+fn parse_paste_tickets(input: &str, mode: PasteMode) -> Vec<Ticket> {
+    let mut merged: Vec<Ticket> = Vec::new();
+    for line in input.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cleaned = trimmed.replace('*', " ");
+        let tokens: Vec<&str> = cleaned
+            .split(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '-' | '—' | '–' | '|' | ',' | '，' | '、' | ':' | '：' | '=' | '×' | 'x' | 'X'
+                    )
+            })
+            .filter(|token| !token.is_empty())
+            .collect();
+        let parsed = match tokens.as_slice() {
+            // 只有一串纯数字才按连写拆分；`05-` 这种缺数量的半截行直接忽略。
+            [number] if trimmed.chars().all(|c| c.is_ascii_digit()) => parse_pasted_single(number),
+            [a, b] => {
+                let (number, qty) = match mode {
+                    PasteMode::NumberQty => (*a, *b),
+                    PasteMode::QtyNumber => (*b, *a),
+                };
+                parse_pasted_pair(number, qty)
+            }
+            _ => None,
+        };
+        let Some((kind, number, quantity)) = parsed else {
+            continue;
+        };
+        if let Some(existing) = merged
+            .iter_mut()
+            .find(|ticket| ticket.kind == kind && ticket.number == number)
+        {
+            existing.quantity = existing.quantity.saturating_add(quantity);
+        } else {
+            merged.push(Ticket {
+                kind,
+                number,
+                quantity,
+            });
+        }
+    }
+    merged
+}
+
+/// 单个连写数字串：按位数自动拆成「号码 + 数量」。
+fn parse_pasted_single(token: &str) -> Option<(TicketKind, String, u32)> {
+    if !token.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let digits = token.len();
+    match digits {
+        2 => Some((TicketKind::TwoDigit, token.to_owned(), 1)),
+        3 => {
+            let quantity = token[2..].parse::<u32>().ok()?;
+            (quantity > 0).then(|| (TicketKind::TwoDigit, token[..2].to_owned(), quantity))
+        }
+        4 => Some((TicketKind::FourDigit, token.to_owned(), 1)),
+        _ if digits >= 5 => {
+            // 优先按 4 位号码拆（42131 → 4213 × 1）；数量解析不出时退回 2 位号码。
+            if let Ok(quantity) = token[4..].parse::<u32>() {
+                if quantity > 0 {
+                    return Some((TicketKind::FourDigit, token[..4].to_owned(), quantity));
+                }
+            }
+            let quantity = token[2..].parse::<u32>().ok()?;
+            (quantity > 0).then(|| (TicketKind::TwoDigit, token[..2].to_owned(), quantity))
+        }
+        _ => None,
+    }
+}
+
+/// 显式 `号码 数量` 两个 token。
+fn parse_pasted_pair(number: &str, qty: &str) -> Option<(TicketKind, String, u32)> {
+    if !(number.len() == 2 || number.len() == 4) || !number.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    if qty.is_empty() || !qty.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let quantity = qty.parse::<u32>().ok()?;
+    if quantity == 0 {
+        return None;
+    }
+    let kind = if number.len() == 2 {
+        TicketKind::TwoDigit
+    } else {
+        TicketKind::FourDigit
+    };
+    Some((kind, number.to_owned(), quantity))
+}
+
 /// 把秒数渲染成 `HH:MM:SS`，负数按 0 处理。
-fn seconds_clock_text(secs: i64) -> String {
-    let s = secs.max(0);
+fn seconds_clock_text(secs: i64) -> String {    let s = secs.max(0);
     format!("{:02}:{:02}:{:02}", s / 3_600, (s % 3_600) / 60, s % 60)
 }
 
@@ -16317,6 +17370,85 @@ mod full_entry_tests {
         assert_eq!(
             parse_ticket_entry("1|2", TicketKind::TwoDigit),
             Err("请输入 2 位号码与节数，例如 12*3".to_owned())
+        );
+    }
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::*;
+
+    fn summary(tickets: &[Ticket]) -> Vec<(TicketKind, &str, u32)> {
+        tickets
+            .iter()
+            .map(|ticket| (ticket.kind, ticket.number.as_str(), ticket.quantity))
+            .collect()
+    }
+
+    #[test]
+    fn parses_number_quantity_and_quantity_number_modes() {
+        let number_qty = parse_paste_tickets("00-1\n11-1\n05 15\n1111-1", PasteMode::NumberQty);
+        assert_eq!(
+            summary(&number_qty),
+            vec![
+                (TicketKind::TwoDigit, "00", 1),
+                (TicketKind::TwoDigit, "11", 1),
+                (TicketKind::TwoDigit, "05", 15),
+                (TicketKind::FourDigit, "1111", 1),
+            ]
+        );
+        let qty_number = parse_paste_tickets("10-05\n2 1111\n3，12", PasteMode::QtyNumber);
+        assert_eq!(
+            summary(&qty_number),
+            vec![
+                (TicketKind::TwoDigit, "05", 10),
+                (TicketKind::FourDigit, "1111", 2),
+                (TicketKind::TwoDigit, "12", 3),
+            ]
+        );
+    }
+
+    #[test]
+    fn splits_concatenated_digits_like_reference_screenshot() {
+        // 参考图：123 / 464 / 443 / 42131 → 12×3、46×4、44×3、4213×1，共 4 个号码 11 张。
+        let tickets = parse_paste_tickets("123\n464\n443\n42131", PasteMode::NumberQty);
+        assert_eq!(
+            summary(&tickets),
+            vec![
+                (TicketKind::TwoDigit, "12", 3),
+                (TicketKind::TwoDigit, "46", 4),
+                (TicketKind::TwoDigit, "44", 3),
+                (TicketKind::FourDigit, "4213", 1),
+            ]
+        );
+        assert_eq!(tickets.len(), 4);
+        assert_eq!(tickets.iter().map(|ticket| ticket.quantity).sum::<u32>(), 11);
+    }
+
+    #[test]
+    fn merges_duplicates_and_ignores_invalid_lines() {
+        let tickets = parse_paste_tickets(
+            "05-10\n05-5\n*1111*|2\nabc\n12-0\n123-4\n05-\n\n",
+            PasteMode::NumberQty,
+        );
+        assert_eq!(
+            summary(&tickets),
+            vec![
+                (TicketKind::TwoDigit, "05", 15),
+                (TicketKind::FourDigit, "1111", 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn single_numbers_default_to_one_ticket() {
+        let tickets = parse_paste_tickets("05\n4213", PasteMode::NumberQty);
+        assert_eq!(
+            summary(&tickets),
+            vec![
+                (TicketKind::TwoDigit, "05", 1),
+                (TicketKind::FourDigit, "4213", 1),
+            ]
         );
     }
 }

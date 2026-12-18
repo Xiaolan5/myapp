@@ -52,6 +52,9 @@ public class MainActivity extends NativeActivity {
     /** ZXing payload decoded by ScannerActivity, forwarded to Rust. */
     private static native void onScanResult(String text);
 
+    /** System clipboard text read by {@link #requestClipboard()}, forwarded to Rust. */
+    private static native void onClipboard(String text);
+
     private static final int REQ_CAMERA = 1001;
 
     /** 最近一次点扫码时的语言码，供权限授予后的延迟启动读取。 */
@@ -66,6 +69,9 @@ public class MainActivity extends NativeActivity {
 
     /** Input type currently applied to the hidden host; -1 means "not set yet". */
     private static int sInputType = -1;
+
+    /** True while the hidden host is serving the multi-line paste box. */
+    private static boolean sMultiline;
 
     /** Last IME inset height in logical pixels, used to detect a dismissal. */
     private static float sLastImeHeight;
@@ -108,24 +114,33 @@ public class MainActivity extends NativeActivity {
         }
         Editable editable = sField.getText();
         String value = editable == null ? "" : editable.toString();
-        // The fields are single line: an IME "enter" arrives as a newline, which
-        // means "submit", not "insert". Strip it and tell Rust.
-        boolean enter = value.indexOf('\n') >= 0 || value.indexOf('\r') >= 0;
-        if (enter) {
-            value = value.replace("\n", "").replace("\r", "");
-            sSyncing = true;
-            sField.setText(value);
-            sField.setSelection(value.length());
-            sSyncing = false;
+        // The single-line fields treat an IME "enter" as "submit": strip the
+        // newline and tell Rust. In multi-line mode (paste box) a newline is a
+        // real line break and must survive.
+        if (!sMultiline) {
+            boolean enter = value.indexOf('\n') >= 0 || value.indexOf('\r') >= 0;
+            if (enter) {
+                value = value.replace("\n", "").replace("\r", "");
+                sSyncing = true;
+                sField.setText(value);
+                sField.setSelection(value.length());
+                sSyncing = false;
+            }
+            int cursor = sField.getSelectionEnd();
+            if (cursor < 0 || cursor > value.length()) {
+                cursor = value.length();
+            }
+            onText(value, cursor);
+            if (enter) {
+                reportEnter();
+            }
+            return;
         }
         int cursor = sField.getSelectionEnd();
         if (cursor < 0 || cursor > value.length()) {
             cursor = value.length();
         }
         onText(value, cursor);
-        if (enter) {
-            reportEnter();
-        }
     }
 
     /** Reports the soft keyboard's height in dp so Rust can reserve room for it. */
@@ -174,6 +189,9 @@ public class MainActivity extends NativeActivity {
                 return new InputConnectionWrapper(base, false) {
                     @Override
                     public boolean commitText(CharSequence text, int newCursorPosition) {
+                        if (sMultiline) {
+                            return super.commitText(text, newCursorPosition);
+                        }
                         String raw = text == null ? "" : text.toString();
                         boolean enter = raw.indexOf('\n') >= 0 || raw.indexOf('\r') >= 0;
                         if (enter) {
@@ -188,7 +206,8 @@ public class MainActivity extends NativeActivity {
 
                     @Override
                     public boolean sendKeyEvent(KeyEvent event) {
-                        if (event != null
+                        if (!sMultiline
+                                && event != null
                                 && event.getKeyCode() == KeyEvent.KEYCODE_ENTER
                                 && event.getAction() == KeyEvent.ACTION_DOWN) {
                             reportEnter();
@@ -199,6 +218,9 @@ public class MainActivity extends NativeActivity {
 
                     @Override
                     public boolean performEditorAction(int editorAction) {
+                        if (sMultiline) {
+                            return super.performEditorAction(editorAction);
+                        }
                         // Deliberately do NOT forward to super: with an action
                         // button the IME would also close the keyboard, which
                         // breaks rapid entry of successive numbers.
@@ -232,7 +254,9 @@ public class MainActivity extends NativeActivity {
             }
         });
         field.setOnKeyListener((view, keyCode, event) -> {
-            if (keyCode == KeyEvent.KEYCODE_ENTER && event.getAction() == KeyEvent.ACTION_DOWN) {
+            if (!sMultiline
+                    && keyCode == KeyEvent.KEYCODE_ENTER
+                    && event.getAction() == KeyEvent.ACTION_DOWN) {
                 reportEnter();
                 return true;
             }
@@ -242,6 +266,9 @@ public class MainActivity extends NativeActivity {
         // nor GO, so accept every action here as well. reportEnter() collapses
         // the several channels reporting one physical key press.
         field.setOnEditorActionListener((view, actionId, event) -> {
+            if (sMultiline) {
+                return false;
+            }
             reportEnter();
             return true;
         });
@@ -287,6 +314,11 @@ public class MainActivity extends NativeActivity {
             try {
                 ensureField();
                 sHiding = false;
+                if (sMultiline) {
+                    // Switched from the multi-line paste box back to a single-line field.
+                    sMultiline = false;
+                    sField.setSingleLine(true);
+                }
                 final String seed = text == null ? "" : text;
                 final int type = numeric
                         ? InputType.TYPE_CLASS_NUMBER
@@ -416,6 +448,74 @@ public class MainActivity extends NativeActivity {
         });
     }
 
+
+    /**
+     * Multi-line variant of {@link #show} for the paste-numbers box: newlines
+     * are kept as real line breaks (no enter-reporting, no stripping) and the
+     * hidden host is switched to a multi-line text type.
+     */
+    public static void showMultiline(final String text, final int cursor) {
+        ui(() -> {
+            try {
+                ensureField();
+                sHiding = false;
+                final String seed = text == null ? "" : text;
+                final int type = InputType.TYPE_CLASS_TEXT
+                        | InputType.TYPE_TEXT_VARIATION_NORMAL
+                        | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                        | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+                final boolean typeChanged = sInputType != type || !sMultiline;
+                sMultiline = true;
+                String current = sField.getText() == null ? "" : sField.getText().toString();
+                if (typeChanged || !current.equals(seed)) {
+                    sSyncing = true;
+                    try {
+                        if (typeChanged) {
+                            sField.setSingleLine(false);
+                            sField.setInputType(type);
+                            sInputType = type;
+                        }
+                        sField.setText(seed);
+                    } finally {
+                        sSyncing = false;
+                    }
+                }
+                int length = sField.getText() == null ? 0 : sField.getText().length();
+                int at = cursor < 0 || cursor > length ? length : cursor;
+                sField.setSelection(at);
+                if (!sField.isFocused()) {
+                    sField.requestFocus();
+                }
+                sField.post(() -> raiseIme(typeChanged, 0));
+            } catch (Throwable t) {
+                Log.e(TAG, "showMultiline failed", t);
+            }
+        });
+    }
+
+    /** Read the system clipboard on the UI thread and hand the text to Rust. */
+    public static void requestClipboard() {
+        ui(() -> {
+            String value = "";
+            try {
+                if (sActivity != null) {
+                    android.content.ClipboardManager manager =
+                            (android.content.ClipboardManager) sActivity.getSystemService(
+                                    Activity.CLIPBOARD_SERVICE);
+                    if (manager != null && manager.hasPrimaryClip()) {
+                        android.content.ClipData clip = manager.getPrimaryClip();
+                        if (clip != null && clip.getItemCount() > 0) {
+                            CharSequence text = clip.getItemAt(0).coerceToText(sActivity);
+                            value = text == null ? "" : text.toString();
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                Log.e(TAG, "requestClipboard failed", t);
+            }
+            onClipboard(value);
+        });
+    }
 
     /** Called from the redeem page: open the camera scanner (after permission). */
     public static void startScanner(String lang) {

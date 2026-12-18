@@ -109,6 +109,15 @@ macro_rules! tf {
 
 fn table(zh: &str) -> Option<(&'static str, &'static str)> {
     match zh {
+        "粘贴号码" => Some(("Paste numbers", "Pegar números")),
+        "号码 - 数量" => Some(("Number - Qty", "Número - Cantidad")),
+        "数量 - 号码" => Some(("Qty - Number", "Cantidad - Número")),
+        "粘贴" => Some(("Paste", "Pegar")),
+        "清空" => Some(("Clear", "Limpiar")),
+        "加入订单" => Some(("Add to order", "Añadir al pedido")),
+        "剪贴板为空" => Some(("Clipboard is empty", "El portapapeles está vacío")),
+        "没有可识别的号码" => Some(("No valid numbers found", "No se encontraron números válidos")),
+        "{} 个号码 · {} 张" => Some(("{} numbers · {} tickets", "{} números · {} boletos")),
         "只读模式 · {reason}\n可查看数据、切换页面，但不能落单、开奖或修改资料" => Some(("Read-only · {reason}\nYou may view and switch pages, but cannot place orders, draw or edit", "Solo lectura · {reason}\nPuede ver y cambiar de página, pero no registrar, sortear ni editar")),
         "员工账号 {account_name} 已创建（默认密码 123456）" => Some(("Staff account {account_name} created (default password 123456)", "Cuenta {account_name} creada (contraseña predeterminada 123456)")),
         "确定把锁单时间设为 {value} 吗？\n到点后所有销售员都不能再落单。" => Some(("Set lock time to {value}?\nAll staff will be blocked after that time.", "¿Fijar bloqueo a las {value}?\nTodos los vendedores se bloquearán entonces.")),
@@ -987,4 +996,13 @@ const ALL_KEYS: &[&str] = &[
     "未中奖",
     "订单编号",
     "锁单之后才能更新开奖号码",
+    "粘贴号码",
+    "号码 - 数量",
+    "数量 - 号码",
+    "粘贴",
+    "清空",
+    "加入订单",
+    "剪贴板为空",
+    "没有可识别的号码",
+    "{} 个号码 · {} 张",
 ];

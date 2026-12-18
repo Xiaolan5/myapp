@@ -1,6 +1,6 @@
 [package]
 name = "sanbiao-lite"
-version = "0.11.5"
+version = "0.11.6"
 edition = "2021"
 
 [lib]
@@ -25,6 +25,10 @@ ureq = { version = "3.6", default-features = false, features = [
     "rustls-webpki-roots",
 ] }
 webpki-roots = "1"
+
+# 桌面端「粘贴号码」弹窗用 arboard 读取系统剪贴板；Android 端走 JNI 桥，不引这个依赖。
+[target.'cfg(not(target_os = "android"))'.dependencies]
+arboard = "3"
 
 # Needed so the Android entry point can name the `AndroidApp` handle type.
 [target.'cfg(target_os = "android")'.dependencies]
