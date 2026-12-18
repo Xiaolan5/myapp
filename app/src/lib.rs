@@ -3206,6 +3206,12 @@ impl App {
             app.printer_device = "POS-58 蓝牙打印机|AA:BB:CC:DD:EE:01".to_owned();
             app.printer_connected = true;
         }
+        // 桌面验证用：`--drawer-disconnect` 直接走抽屉「断开打印机」的断开逻辑
+        // （配合 --demo-printer 确认设备已清空、提示已断开）。
+        #[cfg(not(target_os = "android"))]
+        if std::env::args().any(|arg| arg == "--drawer-disconnect") && app.disconnect_printer() {
+            app.toast = Some(t("已断开打印设备").to_owned());
+        }
         app
     }
 
@@ -4441,7 +4447,14 @@ impl App {
         );
         y += 6.0;
 
-        let item_h = if rail { 42.0 } else { 46.0 };
+        let cell_h = 38.0;
+        // 手机抽屉：按可用高度压缩菜单行高（13 行 = 12 个页面 + 语言），保证
+        // 底部 2×2 功能网格完整落在「退出登录」上方，不被遮挡。
+        let item_h = if rail {
+            42.0
+        } else {
+            ((height - y - 80.0 - 2.0 * cell_h) / 13.0).clamp(34.0, 46.0)
+        };
         for page in Page::menu_for(self.current_role()) {
             let row = Rect::from_min_size(Pos2::new(whole.left(), y), Vec2::new(width, item_h));
             let response = ui.interact(row, ui.id().with(("menu", page.menu_label())), Sense::click());
@@ -4489,7 +4502,6 @@ impl App {
         let grid_top = y + 2.0;
         let grid_gap = 8.0;
         let cell_w = (width - pad * 2.0 - grid_gap) / 2.0;
-        let cell_h = 38.0;
         let action_labels = [
             t("店铺信息修改"),
             t("修改密码"),
@@ -4574,7 +4586,12 @@ impl App {
                         self.pwd_error = None;
                         self.set_page(Page::ChangePassword);
                     } else {
-                        self.toast = Some(t("功能开发中").to_owned());
+                        // 断开打印机：清空本机连接并通知系统侧断开；未连接时提示。
+                        if self.disconnect_printer() {
+                            self.toast = Some(t("已断开打印设备").to_owned());
+                        } else {
+                            self.toast = Some(t("尚未连接打印设备").to_owned());
+                        }
                     }
                 }
             }
@@ -11226,16 +11243,27 @@ impl App {
             }
         }
         if disconnect {
-            self.printer_device.clear();
-            self.printer_connected = false;
-            self.printer_connecting = None;
-            self.printer_pending_print = None;
-            printer::disconnect();
+            let _ = self.disconnect_printer();
             self.toast = Some(t("已断开打印设备").to_owned());
         }
         if open_settings {
             self.open_bluetooth_settings();
         }
+    }
+
+    /// 断开当前打印设备：清空本机 `printer_device`（persist 会随之下发清空并落盘）
+    /// 并通知 Android 侧关闭蓝牙 socket。返回断开前是否已连接 / 连接中。
+    fn disconnect_printer(&mut self) -> bool {
+        let was_linked = reset_printer_link(
+            &mut self.printer_device,
+            &mut self.printer_connected,
+            &mut self.printer_connecting,
+            &mut self.printer_pending_print,
+        );
+        if was_linked {
+            printer::disconnect();
+        }
+        was_linked
     }
 
     fn open_bluetooth_settings(&mut self) {
@@ -17031,6 +17059,22 @@ fn printer_ready(device: &str) -> bool {
     !device.trim().is_empty()
 }
 
+/// 断开打印机时复位本机连接状态（设备、已连接标记、连接中、待发送字节），
+/// 返回复位前是否处于已连接 / 连接中。供侧栏「断开打印机」与蓝牙页「断开连接」共用。
+fn reset_printer_link(
+    device: &mut String,
+    connected: &mut bool,
+    connecting: &mut Option<String>,
+    pending_print: &mut Option<Vec<u8>>,
+) -> bool {
+    let was_linked = !device.trim().is_empty() || *connected || connecting.is_some();
+    device.clear();
+    *connected = false;
+    *connecting = None;
+    *pending_print = None;
+    was_linked
+}
+
 /// 本机 `printer_device` 在 Android 上存 `名称|地址`（蓝牙设备名 + MAC），
 /// 桌面演示或旧版数据只有名称。取展示名用这个函数。
 fn printer_device_name(stored: &str) -> &str {
@@ -21634,6 +21678,51 @@ mod printer_tests {
         assert_eq!(printer_device_addr("POS-58 蓝牙打印机"), None);
         assert_eq!(printer_device_addr("POS-58|"), None);
         assert!(printer_ready("POS-58|11:22:33:44:55:66"));
+    }
+
+    #[test]
+    fn reset_printer_link_clears_device_and_reports_whether_linked() {
+        // 已连接：清空设备/连接标记/待打印字节，并返回 true。
+        let mut device = "POS-58|11:22:33:44:55:66".to_owned();
+        let mut connected = true;
+        let mut connecting = Some("POS-58".to_owned());
+        let mut pending = Some(vec![0x1B, 0x40]);
+        assert!(reset_printer_link(
+            &mut device,
+            &mut connected,
+            &mut connecting,
+            &mut pending
+        ));
+        assert!(device.is_empty());
+        assert!(!connected);
+        assert_eq!(connecting, None);
+        assert_eq!(pending, None);
+
+        // 未连接：状态保持为空，返回 false。
+        let mut device = String::new();
+        let mut connected = false;
+        let mut connecting = None;
+        let mut pending = None;
+        assert!(!reset_printer_link(
+            &mut device,
+            &mut connected,
+            &mut connecting,
+            &mut pending
+        ));
+        assert!(device.is_empty() && !connected);
+
+        // 仅剩连接中（socket 尚未回调）也算已连接，需要断开。
+        let mut device = String::new();
+        let mut connected = false;
+        let mut connecting = Some("POS-58".to_owned());
+        let mut pending = None;
+        assert!(reset_printer_link(
+            &mut device,
+            &mut connected,
+            &mut connecting,
+            &mut pending
+        ));
+        assert_eq!(connecting, None);
     }
 
     #[test]
