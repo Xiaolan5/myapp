@@ -1148,6 +1148,9 @@ struct Rules {
     locked_numbers: Vec<String>,
     /// 当前已连接的打印设备名；空字符串表示未连接。随 rules 一起云同步。
     printer_device: String,
+    /// 是否在票据上打印二维码。导航栏「二维码」开关控制；关闭后落单/票据
+    /// 不再显示二维码。随 rules 一起云同步。
+    qr_enabled: bool,
 }
 
 impl Default for Rules {
@@ -1182,6 +1185,7 @@ impl Default for Rules {
             order_lock_at: String::new(),
             locked_numbers: Vec::new(),
             printer_device: String::new(),
+            qr_enabled: true,
         }
     }
 }
@@ -3464,8 +3468,9 @@ impl App {
         }
         y += item_h + 8.0;
 
-        // 四个功能入口：店铺信息修改 / 修改密码 / 二维码 / 断开打印机。
-        // 「修改密码」已实现，其余仍是入口占位，点击给「功能开发中」提示。
+        // 四个功能入口：店铺信息修改 / 修改密码 / 二维码开关 / 断开打印机。
+        // 「二维码」已实现为开关：点击切换是否在票据上显示二维码，状态随
+        // 规则持久化并云同步；其余仍是入口占位。
         // 用 2×2 紧凑网格，避免手机抽屉纵向空间不足、与底部退出登录重叠。
         let grid_top = y + 2.0;
         let grid_gap = 8.0;
@@ -3477,6 +3482,7 @@ impl App {
             t("二维码"),
             t("断开打印机"),
         ];
+        let qr_on = self.rules.qr_enabled;
         for (index, label) in action_labels.iter().enumerate() {
             let col = index % 2;
             let row = index / 2;
@@ -3500,27 +3506,62 @@ impl App {
                 Stroke::new(1.0_f32, Color32::from_rgb(224, 232, 228)),
                 egui::StrokeKind::Inside,
             );
-            painter.text(
-                cell.center(),
-                Align2::CENTER_CENTER,
-                *label,
-                FontId::proportional(if rail { 11.0 } else { 11.5 }),
-                NAV_TEXT,
-            );
-            if resp.clicked() {
-                self.drawer_open = false;
-                if index == 0 {
-                    // 店铺信息修改：进入店铺管理页（一比一还原参考图）。
-                    self.set_page(Page::StoreManage);
-                } else if index == 1 {
-                    // 修改密码：清空旧表单并进入修改密码页面。
-                    self.pwd_old.clear();
-                    self.pwd_new.clear();
-                    self.pwd_confirm.clear();
-                    self.pwd_error = None;
-                    self.set_page(Page::ChangePassword);
-                } else {
-                    self.toast = Some(t("功能开发中").to_owned());
+
+            if index == 2 {
+                // 二维码开关：左侧文字，右侧滑块胶囊（绿=开 / 灰=关）。
+                let text_x = cell.left() + 12.0;
+                painter.text(
+                    Pos2::new(text_x, cell.center().y),
+                    Align2::LEFT_CENTER,
+                    *label,
+                    FontId::proportional(if rail { 11.0 } else { 11.5 }),
+                    NAV_TEXT,
+                );
+                let track = Rect::from_center_size(
+                    Pos2::new(cell.right() - 22.0, cell.center().y),
+                    Vec2::new(28.0, 15.0),
+                );
+                painter.rect_filled(
+                    track,
+                    7.5,
+                    if qr_on {
+                        Color32::from_rgb(0, 158, 134)
+                    } else {
+                        Color32::from_rgb(192, 198, 202)
+                    },
+                );
+                let knob_x = if qr_on { track.right() - 8.0 } else { track.left() + 8.0 };
+                painter.circle_filled(
+                    Pos2::new(knob_x, track.center().y),
+                    7.0,
+                    Color32::WHITE,
+                );
+                if resp.clicked() {
+                    self.rules.qr_enabled = !self.rules.qr_enabled;
+                }
+            } else {
+                painter.text(
+                    cell.center(),
+                    Align2::CENTER_CENTER,
+                    *label,
+                    FontId::proportional(if rail { 11.0 } else { 11.5 }),
+                    NAV_TEXT,
+                );
+                if resp.clicked() {
+                    self.drawer_open = false;
+                    if index == 0 {
+                        // 店铺信息修改：进入店铺管理页（一比一还原参考图）。
+                        self.set_page(Page::StoreManage);
+                    } else if index == 1 {
+                        // 修改密码：清空旧表单并进入修改密码页面。
+                        self.pwd_old.clear();
+                        self.pwd_new.clear();
+                        self.pwd_confirm.clear();
+                        self.pwd_error = None;
+                        self.set_page(Page::ChangePassword);
+                    } else {
+                        self.toast = Some(t("功能开发中").to_owned());
+                    }
                 }
             }
         }
@@ -8445,14 +8486,16 @@ impl App {
                                 Align2::CENTER_CENTER,
                             );
                             let payload = order_qr_payload(&order);
-                            paint_receipt_qr(
-                                &p,
-                                Rect::from_min_size(
-                                    c(118.0, tail(487.0)),
-                                    Vec2::splat(px(105.0)),
-                                ),
-                                &payload,
-                            );
+                            if self.rules.qr_enabled {
+                                paint_receipt_qr(
+                                    &p,
+                                    Rect::from_min_size(
+                                        c(118.0, tail(487.0)),
+                                        Vec2::splat(px(105.0)),
+                                    ),
+                                    &payload,
+                                );
+                            }
                             bold(170.0, tail(623.0), "AVISO IMPORTANTE", 24.0, RECEIPT_BLUE);
                             for (i, line_text) in AVISO_LINES.iter().enumerate() {
                                 let y = tail(653.0) + i as f32 * 30.0;
@@ -8947,6 +8990,11 @@ impl App {
         save_setting(connection, "order_lock_at", &self.rules.order_lock_at);
         save_setting(connection, "locked_numbers", &self.rules.locked_numbers.join(","));
         save_setting(connection, "printer_device", &self.rules.printer_device);
+        save_setting(
+            connection,
+            "qr_enabled",
+            if self.rules.qr_enabled { "1" } else { "0" },
+        );
         record_sync_changes(
             connection,
             // 首次写盘用「加载时的状态」当基线，否则整库会被当成新增推一遍。
@@ -9551,6 +9599,7 @@ fn rules_json(rules: &Rules) -> String {
         "order_lock_at": rules.order_lock_at,
         "locked_numbers": rules.locked_numbers,
         "printer_device": rules.printer_device,
+        "qr_enabled": rules.qr_enabled,
     })
     .to_string()
 }
@@ -10234,6 +10283,9 @@ fn load_rules(connection: &Connection, rules: &mut Rules) {
     }
     if let Some(value) = setting_value(connection, "printer_device") {
         rules.printer_device = value;
+    }
+    if let Some(value) = setting_value(connection, "qr_enabled") {
+        rules.qr_enabled = value == "1";
     }
 }
 
@@ -16332,6 +16384,35 @@ mod voided_order_tests {
         assert!(!loaded[0].voided);
     }
 
+
+    #[test]
+    fn qr_enabled_survives_rules_json_round_trip() {
+        let mut rules = Rules::default();
+        assert!(rules.qr_enabled, "默认应显示二维码");
+
+        // 关闭后序列化进 rules_json，再经同步白名单解析回 setting，再 load 回 Rules。
+        rules.qr_enabled = false;
+        let json = rules_json(&rules);
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["qr_enabled"], false);
+
+        // 模拟 sync::apply_rules 白名单逻辑：bool -> "1"/"0" 落 settings。
+        let bool_as_setting = match parsed["qr_enabled"] {
+            serde_json::Value::Bool(true) => "1",
+            serde_json::Value::Bool(false) => "0",
+            _ => panic!("qr_enabled 应为 bool"),
+        };
+        assert_eq!(bool_as_setting, "0");
+
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(
+            "CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+        ).unwrap();
+        save_setting(&connection, "qr_enabled", bool_as_setting);
+        let mut loaded = Rules::default();
+        load_rules(&connection, &mut loaded);
+        assert!(!loaded.qr_enabled, "load_rules 应把 0 解析回关闭");
+    }
 
     #[test]
     fn store_draft_round_trips_rules() {

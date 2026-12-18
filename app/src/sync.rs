@@ -63,6 +63,7 @@ const RULE_KEYS: &[&str] = &[
     "order_lock_at",
     "locked_numbers",
     "printer_device",
+    "qr_enabled",
 ];
 
 /// 后台线程上报给 UI 的结果。
@@ -1948,7 +1949,7 @@ mod tests {
             json!([{
                 "key": "rules",
                 "value": serde_json::json!({"price_two": 0.5, "drawn_first": "9999",
-                    "printer_device": "POS-58 蓝牙打印机", "sync_token": "hacked"}).to_string(),
+                    "printer_device": "POS-58 蓝牙打印机", "qr_enabled": false, "sync_token": "hacked"}).to_string(),
                 "updated_at": 10,
             }]),
         );
@@ -1956,6 +1957,7 @@ mod tests {
         assert_eq!(value(&connection, "price_two"), "0.5");
         assert_eq!(value(&connection, "drawn_first"), "9999");
         assert_eq!(value(&connection, "printer_device"), "POS-58 蓝牙打印机");
+        assert_eq!(value(&connection, "qr_enabled"), "0", "bool 应转成 0");
         assert_eq!(value(&connection, "sync_token"), "keep-me");
     }
 
