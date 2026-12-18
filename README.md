@@ -75,6 +75,7 @@ powershell -ExecutionPolicy Bypass -File .\build-rust-apk.ps1 -Release
 
 | 版本 | versionCode | 内容 |
 | --- | --- | --- |
+| 0.11.4 | 69 | 兑奖扫码界面改为参考图样式：中央**蓝色四角取景框**（外围半透明压暗）+ 取景框下方**引导文字**（跟随 App 三语 zh/en/es）。语言经 Rust JNI `startScanner(String)` + Intent extra 传给扫码 Activity；移除旧的全屏 + 左上角英文提示条。测试 126 项全过 |
 | 0.11.3 | 68 | 落单页卡片顶部新增**订单编号**展示：进入落单页即预生成编号（1 个英文字母 + 12 位随机数字，`new_ticket_no()`），落单提交时随订单入库、云同步到云端数据库，落单成功后立即为新一单换号。`Order` 新增 `ticket_no` 字段全链路覆盖（本地 SQLite + 云同步 + `order_no()` 优先返回它，老订单回退派生值）；SCHEMA_VERSION 5 迁移、云端 D1 orders 表加 `ticket_no` 列并部署 Worker。新增编号格式/迁移 2 项单测，测试 126 项全过 |
 | 0.11.2 | 67 | 导航栏「二维码」按钮改为**开关**：点击在开/关之间切换（右侧绿色滑块=开、灰色=关），关闭后落单/票据不再显示二维码。开关状态写入 `Rules.qr_enabled`（默认开），本地持久化 + 云同步（同步白名单新增 `qr_enabled`，bool 转 1/0）；票据绘制加 `if rules.qr_enabled` 守卫。新增序列化往返 + 同步白名单 2 项单测，测试 124 项全过 |
 | 0.11.1 | 66 | 「修改密码」从弹窗改为**独立页面**：导航栏入口改为跳转修改密码页，页面顶部标题/副标题由 top_bar 统一渲染，卡片式表单（旧密码 / 新密码 / 确认新密码 + 长度提示 + 确认修改 / 取消），改用页面级 set_page 导航，成功后留在页面并清空表单。保留 `--password-dialog` / 新增 `--page change-password` 截图参数，三语文案齐全，测试 123 项全过 |

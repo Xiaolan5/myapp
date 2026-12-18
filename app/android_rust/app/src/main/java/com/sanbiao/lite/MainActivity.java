@@ -54,6 +54,9 @@ public class MainActivity extends NativeActivity {
 
     private static final int REQ_CAMERA = 1001;
 
+    /** 最近一次点扫码时的语言码，供权限授予后的延迟启动读取。 */
+    private static String sPendingLang = "";
+
     private static EditText sField;
 
     private static Activity sActivity;
@@ -415,7 +418,8 @@ public class MainActivity extends NativeActivity {
 
 
     /** Called from the redeem page: open the camera scanner (after permission). */
-    public static void startScanner() {
+    public static void startScanner(String lang) {
+        sPendingLang = lang == null ? "" : lang;
         ui(() -> {
             if (sActivity == null) {
                 return;
@@ -425,18 +429,19 @@ public class MainActivity extends NativeActivity {
                 sActivity.requestPermissions(
                         new String[]{android.Manifest.permission.CAMERA}, REQ_CAMERA);
             } else {
-                launchScanner();
+                launchScanner(lang);
             }
         });
     }
 
-    private static void launchScanner() {
+    private static void launchScanner(String lang) {
         ui(() -> {
             if (sActivity == null) {
                 return;
             }
             try {
                 Intent intent = new Intent(sActivity, ScannerActivity.class);
+                intent.putExtra("lang", lang == null ? "" : lang);
                 sActivity.startActivity(intent);
             } catch (Throwable t) {
                 Log.e(TAG, "startScanner failed", t);
@@ -450,7 +455,7 @@ public class MainActivity extends NativeActivity {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == REQ_CAMERA) {
             if (grantResults.length > 0 && grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                launchScanner();
+                launchScanner(sPendingLang);
             } else {
                 android.widget.Toast.makeText(this, "需要相机权限才能扫码", android.widget.Toast.LENGTH_SHORT).show();
             }

@@ -1,12 +1,17 @@
 package com.sanbiao.lite;
 
 import android.app.Activity;
+import android.content.Context;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
 import android.hardware.Camera;
 import android.os.Bundle;
 import android.util.Log;
+import android.view.Gravity;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
+import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
@@ -27,8 +32,10 @@ import java.util.EnumMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/** Full-screen camera scanner for the redeem page. Pure ZXing core + the
- * platform camera API, so no extra Android library/GUI dependency is needed. */
+/** Full-screen camera scanner for the redeem page. Renders a blue cornered
+ * viewfinder frame in the centre with a hint line below it (matching the
+ * reference screenshot), decoding QR codes from the preview stream using pure
+ * ZXing core — no extra Android GUI library is needed. */
 public class ScannerActivity extends Activity implements SurfaceHolder.Callback, Camera.PreviewCallback {
     private static final String TAG = "SanbiaoScan";
 
@@ -43,23 +50,34 @@ public class ScannerActivity extends Activity implements SurfaceHolder.Callback,
         getWindow().setFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN,
                 WindowManager.LayoutParams.FLAG_FULLSCREEN);
 
+        String lang = getIntent().getStringExtra("lang");
+        if (lang == null) lang = "";
+        final String hint = hintText(lang);
+
         SurfaceView surface = new SurfaceView(this);
         surface.getHolder().addCallback(this);
         FrameLayout root = new FrameLayout(this);
         root.addView(surface, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
-        TextView hint = new TextView(this);
-        hint.setText("Scan order QR code");
-        hint.setTextColor(Color.WHITE);
-        hint.setBackgroundColor(Color.parseColor("#99000000"));
-        hint.setTextSize(15f);
-        hint.setPadding(24, 14, 24, 14);
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = 90;
-        lp.leftMargin = 40;
-        root.addView(hint, lp);
+        // 中央取景框（蓝色四角）的自定义叠加层，盖在相机预览之上。
+        ScannerFrameView frame = new ScannerFrameView(this);
+        root.addView(frame, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        // 引导文字：取景框下方居中，白字 + 半透明黑底。
+        TextView hintView = new TextView(this);
+        hintView.setText(hint);
+        hintView.setTextColor(Color.WHITE);
+        hintView.setBackgroundColor(Color.parseColor("#99000000"));
+        hintView.setTextSize(15f);
+        hintView.setPadding(24, 12, 24, 12);
+        hintView.setGravity(Gravity.CENTER);
+        FrameLayout.LayoutParams hintLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        hintLp.bottomMargin = dp(160);
+        root.addView(hintView, hintLp);
         setContentView(root);
 
         Map<DecodeHintType, Object> hints = new EnumMap<>(DecodeHintType.class);
@@ -67,6 +85,73 @@ public class ScannerActivity extends Activity implements SurfaceHolder.Callback,
         hints.put(DecodeHintType.TRY_HARDER, Boolean.TRUE);
         reader = new MultiFormatReader();
         reader.setHints(hints);
+    }
+
+    private static String hintText(String lang) {
+        if ("es".equals(lang)) {
+            return "Coloque el código QR dentro del marco";
+        }
+        if ("en".equals(lang)) {
+            return "Place the QR code inside the frame";
+        }
+        return "将二维码放入框内，即可自动扫描";
+    }
+
+    private int dp(float value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    /** Blue cornered viewfinder overlay drawn on top of the camera preview. */
+    private static class ScannerFrameView extends View {
+        private final Paint cornerPaint;
+        private final Paint maskPaint;
+
+        ScannerFrameView(Context context) {
+            super(context);
+            cornerPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            cornerPaint.setColor(Color.rgb(64, 150, 228)); // 蓝色四角
+            cornerPaint.setStyle(Paint.Style.STROKE);
+            cornerPaint.setStrokeWidth(dp(context, 4));
+            maskPaint = new Paint();
+            maskPaint.setColor(Color.argb(40, 0, 0, 0)); // 取景框外围压暗
+        }
+
+        private static int dp(Context c, float v) {
+            return Math.round(v * c.getResources().getDisplayMetrics().density);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float w = getWidth();
+            float h = getHeight();
+            float size = Math.min(w, h) * 0.62f;
+            float left = (w - size) / 2f;
+            float top = h * 0.22f;
+            float right = left + size;
+            float bottom = top + size;
+
+            // 取景框四周压暗，突出中央扫描区域。
+            canvas.drawRect(0, 0, w, top, maskPaint);
+            canvas.drawRect(0, bottom, w, h, maskPaint);
+            canvas.drawRect(0, top, left, bottom, maskPaint);
+            canvas.drawRect(right, top, w, bottom, maskPaint);
+
+            float corner = size * 0.16f;
+            float t = cornerPaint.getStrokeWidth();
+            // 左上
+            canvas.drawLine(left, top + corner, left, top + t, cornerPaint);
+            canvas.drawLine(left, top, left + corner, top, cornerPaint);
+            // 右上
+            canvas.drawLine(right - corner, top, right - t, top, cornerPaint);
+            canvas.drawLine(right, top, right, top + corner, cornerPaint);
+            // 左下
+            canvas.drawLine(left, bottom - corner, left, bottom - t, cornerPaint);
+            canvas.drawLine(left, bottom, left + corner, bottom, cornerPaint);
+            // 右下
+            canvas.drawLine(right - corner, bottom, right - t, bottom, cornerPaint);
+            canvas.drawLine(right, bottom - corner, right, bottom - t, cornerPaint);
+        }
     }
 
     @Override

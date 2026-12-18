@@ -363,6 +363,42 @@ mod ime {
         }
     }
 
+    /// `MainActivity.startScanner(String lang)` — 打开扫码页并把当前语言码传过去。
+    fn call_start_scan(lang: &str) {
+        let Some((env, class)) = class_and_env() else {
+            return;
+        };
+        let Ok(name) = std::ffi::CString::new("startScanner") else {
+            return;
+        };
+        let Ok(value) = std::ffi::CString::new(lang) else {
+            return;
+        };
+        let signature = c"(Ljava/lang/String;)V";
+        unsafe {
+            let (Some(get_id), Some(call_a), Some(new_string)) = (
+                (**env).GetStaticMethodID,
+                (**env).CallStaticVoidMethodA,
+                (**env).NewStringUTF,
+            ) else {
+                return;
+            };
+            let mid = get_id(env, class, name.as_ptr(), signature.as_ptr());
+            if mid.is_null() {
+                crate::input_log("ime: startScanner missing");
+                describe_exception(env, "startScanner");
+                return;
+            }
+            let arg = new_string(env, value.as_ptr());
+            if arg.is_null() {
+                return;
+            }
+            let args = [jvalue { l: arg }];
+            call_a(env, class, mid, args.as_ptr());
+            describe_exception(env, "startScanner");
+        }
+    }
+
     /// Rust changed the focused buffer programmatically (submit clears it,
     /// ticket-kind switch, prefilled value...). Mirror the new value into the
     /// hidden EditText and invalidate snapshots queued for the old one.
@@ -525,9 +561,10 @@ mod ime {
         SHOWN.load(Ordering::Relaxed) && !WANT.load(Ordering::Relaxed)
     }
 
-    /// 兑奖页右上角的扫码角标：让 Java 打开摄像头扫描活动。
-    pub fn start_scan() {
-        call_void("startScanner");
+    /// 兑奖页右上角的扫码角标：让 Java 打开摄像头扫描活动。`lang` 是当前
+    /// 语言码（zh/en/es），传给扫码页用它显示引导文字。
+    pub fn start_scan(lang: &str) {
+        call_start_scan(lang);
     }
 
     /// Immediate hide, used when the page changes under an open keyboard.
@@ -6816,7 +6853,7 @@ impl App {
         paint_scan_icon(&painter, scan_rect.center(), TEAL, 8.5);
         if scan_resp.clicked() {
             #[cfg(target_os = "android")]
-            ime::start_scan();
+            ime::start_scan(self.language.code());
             #[cfg(not(target_os = "android"))]
             {
                 self.toast = Some(t("请在手机上使用摄像头扫码").to_owned());
