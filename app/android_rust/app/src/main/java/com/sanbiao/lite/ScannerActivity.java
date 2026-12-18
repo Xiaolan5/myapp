@@ -5,6 +5,7 @@ import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.hardware.Camera;
 import android.os.Bundle;
 import android.util.Log;
@@ -52,6 +53,8 @@ public class ScannerActivity extends Activity implements SurfaceHolder.Callback,
 
         String lang = getIntent().getStringExtra("lang");
         if (lang == null) lang = "";
+        String mode = getIntent().getStringExtra("mode");
+        final boolean restoreMode = "restore".equals(mode);
         final String hint = hintText(lang);
 
         SurfaceView surface = new SurfaceView(this);
@@ -60,24 +63,27 @@ public class ScannerActivity extends Activity implements SurfaceHolder.Callback,
         root.addView(surface, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
-        // 中央取景框（蓝色四角）的自定义叠加层，盖在相机预览之上。
-        ScannerFrameView frame = new ScannerFrameView(this);
+        // 中央取景框的自定义叠加层，盖在相机预览之上：兑奖页是蓝色直角四角，
+        // 落单页恢复订单是参考图的橙红圆角四角。
+        ScannerFrameView frame = new ScannerFrameView(this, restoreMode);
         root.addView(frame, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
-        // 引导文字：取景框下方居中，白字 + 半透明黑底。
-        TextView hintView = new TextView(this);
-        hintView.setText(hint);
-        hintView.setTextColor(Color.WHITE);
-        hintView.setBackgroundColor(Color.parseColor("#99000000"));
-        hintView.setTextSize(15f);
-        hintView.setPadding(24, 12, 24, 12);
-        hintView.setGravity(Gravity.CENTER);
-        FrameLayout.LayoutParams hintLp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        hintLp.bottomMargin = dp(160);
-        root.addView(hintView, hintLp);
+        if (!restoreMode) {
+            // 引导文字：取景框下方居中，白字 + 半透明黑底（参考图一没有这行）。
+            TextView hintView = new TextView(this);
+            hintView.setText(hint);
+            hintView.setTextColor(Color.WHITE);
+            hintView.setBackgroundColor(Color.parseColor("#99000000"));
+            hintView.setTextSize(15f);
+            hintView.setPadding(24, 12, 24, 12);
+            hintView.setGravity(Gravity.CENTER);
+            FrameLayout.LayoutParams hintLp = new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+            hintLp.bottomMargin = dp(160);
+            root.addView(hintView, hintLp);
+        }
         setContentView(root);
 
         Map<DecodeHintType, Object> hints = new EnumMap<>(DecodeHintType.class);
@@ -105,13 +111,23 @@ public class ScannerActivity extends Activity implements SurfaceHolder.Callback,
     private static class ScannerFrameView extends View {
         private final Paint cornerPaint;
         private final Paint maskPaint;
+        private final boolean restoreMode;
 
-        ScannerFrameView(Context context) {
+        ScannerFrameView(Context context, boolean restoreMode) {
             super(context);
+            this.restoreMode = restoreMode;
             cornerPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-            cornerPaint.setColor(Color.rgb(64, 150, 228)); // 蓝色四角
             cornerPaint.setStyle(Paint.Style.STROKE);
-            cornerPaint.setStrokeWidth(dp(context, 4));
+            cornerPaint.setStrokeCap(Paint.Cap.ROUND);
+            cornerPaint.setStrokeJoin(Paint.Join.ROUND);
+            if (restoreMode) {
+                // 参考图一：珊瑚橙红圆角四角、线宽更粗。
+                cornerPaint.setColor(Color.rgb(210, 86, 72));
+                cornerPaint.setStrokeWidth(dp(context, 4.2f));
+            } else {
+                cornerPaint.setColor(Color.rgb(64, 150, 228)); // 蓝色四角
+                cornerPaint.setStrokeWidth(dp(context, 4));
+            }
             maskPaint = new Paint();
             maskPaint.setColor(Color.argb(40, 0, 0, 0)); // 取景框外围压暗
         }
@@ -125,9 +141,9 @@ public class ScannerActivity extends Activity implements SurfaceHolder.Callback,
             super.onDraw(canvas);
             float w = getWidth();
             float h = getHeight();
-            float size = Math.min(w, h) * 0.62f;
+            float size = Math.min(w, h) * (restoreMode ? 0.74f : 0.62f);
             float left = (w - size) / 2f;
-            float top = h * 0.22f;
+            float top = restoreMode ? (h - size) / 2f : h * 0.22f;
             float right = left + size;
             float bottom = top + size;
 
@@ -137,6 +153,16 @@ public class ScannerActivity extends Activity implements SurfaceHolder.Callback,
             canvas.drawRect(0, top, left, bottom, maskPaint);
             canvas.drawRect(right, top, w, bottom, maskPaint);
 
+            if (restoreMode) {
+                // 参考图一：四个圆角 L 形角标（拐角用圆弧过渡）。
+                float corner = size * 0.13f;
+                float r = dp(getContext(), 7f);
+                drawRoundedCorner(canvas, left, top, 1f, 1f, corner, r);
+                drawRoundedCorner(canvas, right, top, -1f, 1f, corner, r);
+                drawRoundedCorner(canvas, left, bottom, 1f, -1f, corner, r);
+                drawRoundedCorner(canvas, right, bottom, -1f, -1f, corner, r);
+                return;
+            }
             float corner = size * 0.16f;
             float t = cornerPaint.getStrokeWidth();
             // 左上
@@ -151,6 +177,17 @@ public class ScannerActivity extends Activity implements SurfaceHolder.Callback,
             // 右下
             canvas.drawLine(right - corner, bottom, right - t, bottom, cornerPaint);
             canvas.drawLine(right, bottom - corner, right, bottom - t, cornerPaint);
+        }
+
+        /** 从角点 (x,y) 沿 dx/dy 方向画一条 L 形圆角角标。 */
+        private void drawRoundedCorner(Canvas canvas, float x, float y,
+                                       float dx, float dy, float len, float r) {
+            Path path = new Path();
+            path.moveTo(x + dx * len, y);
+            path.lineTo(x + dx * r, y);
+            path.quadTo(x, y, x, y + dy * r);
+            path.lineTo(x, y + dy * len);
+            canvas.drawPath(path, cornerPaint);
         }
     }
 

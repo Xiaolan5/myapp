@@ -428,8 +428,9 @@ mod ime {
         }
     }
 
-    /// `MainActivity.startScanner(String lang)` — 打开扫码页并把当前语言码传过去。
-    fn call_start_scan(lang: &str) {
+    /// `MainActivity.startScanner(String lang, String mode)` — 打开扫码页并
+    /// 把当前语言码与来源（`redeem` 兑奖 / `restore` 落单页恢复）传过去。
+    fn call_start_scan(lang: &str, mode: &str) {
         let Some((env, class)) = class_and_env() else {
             return;
         };
@@ -439,7 +440,10 @@ mod ime {
         let Ok(value) = std::ffi::CString::new(lang) else {
             return;
         };
-        let signature = c"(Ljava/lang/String;)V";
+        let Ok(mode_value) = std::ffi::CString::new(mode) else {
+            return;
+        };
+        let signature = c"(Ljava/lang/String;Ljava/lang/String;)V";
         unsafe {
             let (Some(get_id), Some(call_a), Some(new_string)) = (
                 (**env).GetStaticMethodID,
@@ -458,7 +462,11 @@ mod ime {
             if arg.is_null() {
                 return;
             }
-            let args = [jvalue { l: arg }];
+            let mode_arg = new_string(env, mode_value.as_ptr());
+            if mode_arg.is_null() {
+                return;
+            }
+            let args = [jvalue { l: arg }, jvalue { l: mode_arg }];
             call_a(env, class, mid, args.as_ptr());
             describe_exception(env, "startScanner");
         }
@@ -696,10 +704,11 @@ mod ime {
         SHOWN.load(Ordering::Relaxed) && !WANT.load(Ordering::Relaxed)
     }
 
-    /// 兑奖页右上角的扫码角标：让 Java 打开摄像头扫描活动。`lang` 是当前
-    /// 语言码（zh/en/es），传给扫码页用它显示引导文字。
-    pub fn start_scan(lang: &str) {
-        call_start_scan(lang);
+    /// 落单页 / 兑奖页右上角的扫码角标：让 Java 打开摄像头扫描活动。`lang` 是
+    /// 当前语言码（zh/en/es），`mode` 区分来源：`redeem` 兑奖页（蓝色取景框 +
+    /// 提示文字），`restore` 落单页恢复订单（参考图橙红圆角取景框、无提示）。
+    pub fn start_scan(lang: &str, mode: &str) {
+        call_start_scan(lang, mode);
     }
 
     /// Immediate hide, used when the page changes under an open keyboard.
@@ -902,9 +911,26 @@ mod scan {
 
 #[cfg(not(target_os = "android"))]
 mod scan {
+    use std::sync::{Mutex, OnceLock};
+
+    static QUEUE: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+    /// Dev-only：桌面截图/测试用 `--scan-result <payload>` 把一条扫码结果
+    /// 塞进与真机相同的队列，走 update() 里同一条消费路径。
+    pub fn push_dev(text: &str) {
+        let queue = QUEUE.get_or_init(|| Mutex::new(Vec::new()));
+        if let Ok(mut q) = queue.lock() {
+            q.push(text.to_owned());
+        }
+    }
+
     pub fn set_ctx(_ctx: eframe::egui::Context) {}
     pub fn take() -> Vec<String> {
-        Vec::new()
+        QUEUE
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default()
     }
 }
 
@@ -1182,6 +1208,15 @@ fn restore_text_argument() -> Option<String> {
     args.windows(2)
         .find(|pair| pair[0] == "--restore-text")
         .map(|pair| pair[1].trim().to_owned())
+}
+
+/// Dev-only: `--scan-result <payload>` feeds a fake camera scan result through
+/// the same queue the Android scanner uses, for desktop screenshot checks.
+fn scan_result_argument() -> Option<String> {
+    let args: Vec<String> = std::env::args().collect();
+    args.windows(2)
+        .find(|pair| pair[0] == "--scan-result")
+        .map(|pair| pair[1].clone())
 }
 
 fn blank_user_edit(users: &[ManagedUser]) -> UserEdit {
@@ -2808,6 +2843,12 @@ impl App {
             let text = app.restore_input.clone();
             let _ = app.restore_order_by_no(&text);
             app.restore_open = false;
+        }
+        // 桌面验证用：`--scan-result <payload>` 模拟摄像头扫到一张订单二维码，
+        // 经 update() 的扫码结果队列走与真机完全相同的恢复路径。
+        #[cfg(not(target_os = "android"))]
+        if let Some(text) = scan_result_argument() {
+            scan::push_dev(&text);
         }
         app
     }
@@ -5516,7 +5557,27 @@ impl App {
                 false,
             );
         }
-        paint_qr(&painter, Pos2::new(left + w - 34.0, logo_y));
+        // 右上角二维码图标：打开扫码页（参考图一橙红取景框），扫到订单二维码
+        // 后把该单号码恢复到当前草稿；只读订单，不改动落单记录。
+        let qr_c = Pos2::new(left + w - 34.0, logo_y);
+        paint_qr(&painter, qr_c);
+        let qr_hit = Rect::from_center_size(qr_c, Vec2::splat(48.0));
+        if ui
+            .interact(qr_hit, ui.id().with("qr_scan"), Sense::click())
+            .clicked()
+        {
+            #[cfg(target_os = "android")]
+            {
+                // 进相机前先收起键盘与焦点，返回落单页时不被软键盘挡住。
+                ui.memory_mut(|m| m.stop_text_input());
+                ime::force_hide();
+                ime::start_scan(self.language.code(), "restore");
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                self.toast = Some(t("请在手机上使用摄像头扫码").to_owned());
+            }
+        }
 
         let title_font = FontId::proportional(17.0);
         let weekday = spanish_weekday();
@@ -8208,7 +8269,7 @@ impl App {
         paint_scan_icon(&painter, scan_rect.center(), TEAL, 8.5);
         if scan_resp.clicked() {
             #[cfg(target_os = "android")]
-            ime::start_scan(self.language.code());
+            ime::start_scan(self.language.code(), "redeem");
             #[cfg(not(target_os = "android"))]
             {
                 self.toast = Some(t("请在手机上使用摄像头扫码").to_owned());
@@ -12266,9 +12327,19 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // 每帧先用当前语言刷新线程局部；切换语言后下一帧所有文案立即跟随。
         i18n::set_current(self.language);
-        // 相机扫码结果：跳到兑奖页并把识别出的单号填进搜索框。
+        // 相机扫码结果：落单页扫码 → 把订单号码恢复到当前草稿（不改动落单
+        // 记录）；其他页面（兑奖页）→ 跳到兑奖页并把识别出的单号填进搜索框。
         if self.current_user.is_some() {
             for text in scan::take() {
+                if self.page == Page::NewOrder {
+                    if let Some(id) = parse_order_scan(&text) {
+                        let _ = self.restore_order_by_no(&id);
+                    } else {
+                        self.toast = Some(t("二维码无法识别为订单").to_owned());
+                    }
+                    ctx.request_repaint();
+                    continue;
+                }
                 if let Some(id) = parse_order_scan(&text) {
                     self.set_page(Page::Redeem);
                     self.redeem_search = id.clone();
@@ -19207,5 +19278,37 @@ mod restore_order_tests {
             .sum();
         assert!((total - 37.5).abs() < 1e-9);
         assert_eq!(found.tickets.len(), 2);
+    }
+
+    #[test]
+    fn scanned_qr_payload_restores_tickets_without_touching_orders() {
+        let order = order(
+            "S301560908336",
+            "127-0196",
+            false,
+            vec![
+                Ticket {
+                    kind: TicketKind::TwoDigit,
+                    number: "37".to_owned(),
+                    quantity: 100,
+                },
+                Ticket {
+                    kind: TicketKind::TwoDigit,
+                    number: "17".to_owned(),
+                    quantity: 50,
+                },
+            ],
+        );
+        let orders = vec![order];
+        let payload = order_qr_payload(&orders[0]);
+        let scanned = parse_order_scan(&payload).expect("payload parses");
+        assert_eq!(scanned, "127-0196");
+        let found = find_restorable_order(&orders, &scanned).expect("order found by scanned id");
+        assert_eq!(order_no(found), "S301560908336");
+        assert_eq!(found.tickets.len(), 2);
+        // 恢复只读取订单，落单记录本身（订单列表）保持不变。
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].tickets.len(), 2);
+        assert!(!orders[0].voided);
     }
 }
