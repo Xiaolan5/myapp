@@ -34,6 +34,10 @@ const PULL_EVERY_MS: i64 = 20_000;
 
 /// 云端 `settings` 里只认这些规则键，避免拉取时被别的键（比如同步令牌）覆盖。
 const RULE_KEYS: &[&str] = &[
+    "store_name",
+    "lottery_name",
+    "license_count",
+    "license_amount",
     "price_two",
     "price_four",
     "limit_two",

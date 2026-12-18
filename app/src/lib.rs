@@ -750,6 +750,7 @@ fn page_argument() -> Page {
         Some("people") => Page::People,
         Some("bluetooth") => Page::Bluetooth,
         Some("settings") => Page::Settings,
+        Some("store-manage") => Page::StoreManage,
         Some("monthly") => Page::MonthlySummary,
         Some("users") => Page::UserManagement,
         _ => Page::Summary,
@@ -862,6 +863,7 @@ enum Page {
     People,
     Bluetooth,
     Settings,
+    StoreManage,
     MonthlySummary,
     UserManagement,
 }
@@ -878,6 +880,7 @@ impl Page {
             Self::People => t("个人销售"),
             Self::Bluetooth => t("蓝牙打印"),
             Self::Settings => t("规则设置"),
+            Self::StoreManage => t("店铺管理"),
             // The reference screen calls this page "余额" in the top bar.
             Self::MonthlySummary => t("余额"),
             // The 用户管理 screenshot includes the ">>" chevrons in the title.
@@ -908,6 +911,7 @@ impl Page {
             Self::People => t("按日期与销售员查看每笔落单明细"),
             Self::Bluetooth => t("连接蓝牙打印设备后即可打印小票"),
             Self::Settings => t("集中调整价格、限量、赔率与佣金"),
+            Self::StoreManage => t("维护店铺信息、佣金与各项赔率"),
             Self::MonthlySummary => t("按月查看销售额、支出与余额"),
             Self::UserManagement => t("维护用户账号、佣金与位数限制"),
         }
@@ -1018,8 +1022,16 @@ struct SellerRow {
     commission: f64,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Debug)]
 struct Rules {
+    /// 店铺管理页：店铺名（截图「Store Name」左栏）。
+    store_name: String,
+    /// 店铺管理页：彩票名称（截图「Store Name」右栏，如 nacional）。
+    lottery_name: String,
+    /// 店铺管理页：许可证数量（截图「Licencia / 许可证数量」）。
+    license_count: f64,
+    /// 店铺管理页：许可证金额（截图「Licencia」右栏数值）。
+    license_amount: f64,
     price_two: f64,
     price_four: f64,
     limit_two: u32,
@@ -1053,6 +1065,10 @@ struct Rules {
 impl Default for Rules {
     fn default() -> Self {
         Self {
+            store_name: String::new(),
+            lottery_name: "nacional".to_owned(),
+            license_count: 3.0,
+            license_amount: 200.0,
             price_two: 0.25,
             price_four: 1.0,
             limit_two: 2000,
@@ -1079,6 +1095,124 @@ impl Default for Rules {
             locked_numbers: Vec::new(),
             printer_device: String::new(),
         }
+    }
+}
+
+/// 店铺管理页的可编辑草稿。数值先用字符串承载，点「更新」时统一解析回
+/// `Rules`，这样在手机上输入数字不会被 IME 竞态吞字符，也不用每帧写盘。
+#[derive(Clone, Default)]
+struct StoreDraft {
+    store_name: String,
+    lottery_name: String,
+    license_count: String,
+    license_amount: String,
+    commission: String,
+    limit_two: String,
+    price_two: String,
+    limit_four: String,
+    price_four: String,
+    four_first_full: String,
+    four_first_three: String,
+    four_first_two: String,
+    four_first_last: String,
+    four_second_full: String,
+    four_second_three: String,
+    four_second_two: String,
+    four_third_full: String,
+    four_third_three: String,
+    four_third_two: String,
+    chance_first: String,
+    chance_second: String,
+    chance_third: String,
+}
+
+impl StoreDraft {
+    fn from_rules(rules: &Rules) -> Self {
+        let n = |value: f64| value.to_string();
+        Self {
+            store_name: rules.store_name.clone(),
+            lottery_name: rules.lottery_name.clone(),
+            license_count: n(rules.license_count),
+            license_amount: n(rules.license_amount),
+            commission: n(rules.seller_commission),
+            limit_two: rules.limit_two.to_string(),
+            price_two: n(rules.price_two),
+            limit_four: rules.limit_four.to_string(),
+            price_four: n(rules.price_four),
+            four_first_full: n(rules.four_first_full),
+            four_first_three: n(rules.four_first_three),
+            four_first_two: n(rules.four_first_two),
+            four_first_last: n(rules.four_first_last),
+            four_second_full: n(rules.four_second_full),
+            four_second_three: n(rules.four_second_three),
+            four_second_two: n(rules.four_second_two),
+            four_third_full: n(rules.four_third_full),
+            four_third_three: n(rules.four_third_three),
+            four_third_two: n(rules.four_third_two),
+            chance_first: n(rules.chance_first),
+            chance_second: n(rules.chance_second),
+            chance_third: n(rules.chance_third),
+        }
+    }
+
+    /// 把草稿解析回 `Rules`。任一数值非法就整体拒绝，避免写进半截数据。
+    fn apply_to(&self, rules: &mut Rules) -> Result<(), ()> {
+        macro_rules! num {
+            ($field:ident) => {
+                self.$field.trim().parse::<f64>().map_err(|_| ())?
+            };
+        }
+        let u = |value: f64| -> u32 {
+            if !value.is_finite() || value < 0.0 {
+                0
+            } else {
+                value.round() as u32
+            }
+        };
+        let license_count = num!(license_count);
+        let license_amount = num!(license_amount);
+        let commission = num!(commission);
+        let limit_two = num!(limit_two);
+        let price_two = num!(price_two);
+        let limit_four = num!(limit_four);
+        let price_four = num!(price_four);
+        let four_first_full = num!(four_first_full);
+        let four_first_three = num!(four_first_three);
+        let four_first_two = num!(four_first_two);
+        let four_first_last = num!(four_first_last);
+        let four_second_full = num!(four_second_full);
+        let four_second_three = num!(four_second_three);
+        let four_second_two = num!(four_second_two);
+        let four_third_full = num!(four_third_full);
+        let four_third_three = num!(four_third_three);
+        let four_third_two = num!(four_third_two);
+        let chance_first = num!(chance_first);
+        let chance_second = num!(chance_second);
+        let chance_third = num!(chance_third);
+
+        rules.store_name = self.store_name.clone();
+        rules.lottery_name = self.lottery_name.clone();
+        rules.license_count = license_count;
+        rules.license_amount = license_amount;
+        rules.seller_commission = commission;
+        rules.limit_two = u(limit_two).max(1);
+        rules.price_two = price_two;
+        rules.limit_four = u(limit_four).max(1);
+        rules.price_four = price_four;
+        rules.four_first_full = four_first_full;
+        rules.four_first_three = four_first_three;
+        rules.four_first_two = four_first_two;
+        rules.four_first_last = four_first_last;
+        rules.four_second_full = four_second_full;
+        rules.four_second_three = four_second_three;
+        rules.four_second_two = four_second_two;
+        rules.four_third_full = four_third_full;
+        rules.four_third_three = four_third_three;
+        rules.four_third_two = four_third_two;
+        rules.chance_first = chance_first;
+        rules.chance_second = chance_second;
+        rules.chance_third = chance_third;
+        Ok(())
     }
 }
 
@@ -1444,6 +1578,10 @@ struct App {
     pwd_pending: bool,
     /// 改密后台线程结果接收端（ureq 阻塞，不能在 UI 线程调用）。
     pwd_rx: Option<Receiver<sync::ChangePasswordOutcome>>,
+    /// 店铺管理页草稿：进入页面时从 rules 灌入，点「更新」时写回。
+    store_draft: StoreDraft,
+    /// 本会话是否已从 rules 初始化过店铺草稿（进入店铺管理页时置 true）。
+    store_draft_ready: bool,
 }
 
 /// Touch inertia bookkeeping for the scrollable content.
@@ -1946,7 +2084,14 @@ impl App {
             pwd_error: None,
             pwd_pending: false,
             pwd_rx: None,
+            store_draft: StoreDraft::default(),
+            store_draft_ready: false,
         };
+        // 截图 harness 直接落到店铺管理页时，草稿也要有初值。
+        if app.page == Page::StoreManage {
+            app.store_draft = StoreDraft::from_rules(&app.rules);
+            app.store_draft_ready = true;
+        }
         // 把启动读到的语言写入线程局部，首帧绘制前所有 t() 调用就已是正确语言。
         i18n::set_current(language);
         // 启动时先预热一条到云端的 TLS 连接：用户填账号密码的几秒里
@@ -3206,7 +3351,10 @@ impl App {
             );
             if resp.clicked() {
                 self.drawer_open = false;
-                if index == 1 {
+                if index == 0 {
+                    // 店铺信息修改：进入店铺管理页（一比一还原参考图）。
+                    self.set_page(Page::StoreManage);
+                } else if index == 1 {
                     // 修改密码：清空旧表单并打开弹窗。
                     self.pwd_old.clear();
                     self.pwd_new.clear();
@@ -7427,6 +7575,256 @@ impl App {
         self.people_seller = people_seller;
     }
 
+    /// 店铺管理页：一比一还原参考图的下划线表单。所有字段先写进
+    /// `store_draft`，点「更新」时统一解析回 `rules`，随后由 `persist()`
+    /// 自动写盘并同步云端。
+    fn store_manage_page(&mut self, ui: &mut egui::Ui) {
+        if !self.store_draft_ready {
+            self.store_draft = StoreDraft::from_rules(&self.rules);
+            self.store_draft_ready = true;
+        }
+        let draft = &mut self.store_draft;
+
+        ui.add_space(6.0);
+        // Store Name（两列）：店铺名 / 彩票名称。
+        ui.columns(2, |cols| {
+            store_field(
+                &mut cols[0],
+                egui::Id::new("store_name"),
+                t("Store Name"),
+                &mut draft.store_name,
+                false,
+            );
+            store_field(
+                &mut cols[1],
+                egui::Id::new("lottery_name"),
+                "",
+                &mut draft.lottery_name,
+                false,
+            );
+        });
+        ui.add_space(4.0);
+
+        // 店铺佣金（单列）。
+        store_field(
+            ui,
+            egui::Id::new("store_commission"),
+            t("店铺佣金"),
+            &mut draft.commission,
+            true,
+        );
+        ui.add_space(4.0);
+
+        // 2 位数限制 / 单价，4 位数限制 / 单价（两列）。
+        ui.columns(2, |cols| {
+            store_field(
+                &mut cols[0],
+                egui::Id::new("limit_two"),
+                t("2 位数限制"),
+                &mut draft.limit_two,
+                true,
+            );
+            store_field(
+                &mut cols[1],
+                egui::Id::new("price_two"),
+                t("2 位数单价"),
+                &mut draft.price_two,
+                true,
+            );
+        });
+        ui.add_space(4.0);
+        ui.columns(2, |cols| {
+            store_field(
+                &mut cols[0],
+                egui::Id::new("limit_four"),
+                t("4 位数限制"),
+                &mut draft.limit_four,
+                true,
+            );
+            store_field(
+                &mut cols[1],
+                egui::Id::new("price_four"),
+                t("4 位数单价"),
+                &mut draft.price_four,
+                true,
+            );
+        });
+        ui.add_space(10.0);
+
+        // Licencia（居中添加粗标题）：许可证数量 / 许可证金额（两列）。
+        store_center_title(ui, "Licencia", true);
+        ui.add_space(4.0);
+        ui.columns(2, |cols| {
+            store_field(
+                &mut cols[0],
+                egui::Id::new("license_count"),
+                t("许可证数量"),
+                &mut draft.license_count,
+                true,
+            );
+            store_field(
+                &mut cols[1],
+                egui::Id::new("license_amount"),
+                t("许可证金额"),
+                &mut draft.license_amount,
+                true,
+            );
+        });
+        ui.add_space(10.0);
+
+        // 4位数>（居中添加粗标题）。
+        store_center_title(ui, t("4位数>"), true);
+        ui.add_space(6.0);
+
+        // 一标（居中）：中4位 / 中前后3位数（两列），前后2位数 / 中1位（两列）。
+        store_center_title(ui, t("一标"), false);
+        ui.add_space(2.0);
+        ui.columns(2, |cols| {
+            store_field(
+                &mut cols[0],
+                egui::Id::new("four_first_full"),
+                t("中4位"),
+                &mut draft.four_first_full,
+                true,
+            );
+            store_field(
+                &mut cols[1],
+                egui::Id::new("four_first_three"),
+                t("中前后3位数"),
+                &mut draft.four_first_three,
+                true,
+            );
+        });
+        ui.add_space(4.0);
+        ui.columns(2, |cols| {
+            store_field(
+                &mut cols[0],
+                egui::Id::new("four_first_two"),
+                t("前后2位数"),
+                &mut draft.four_first_two,
+                true,
+            );
+            store_field(
+                &mut cols[1],
+                egui::Id::new("four_first_last"),
+                t("中1位"),
+                &mut draft.four_first_last,
+                true,
+            );
+        });
+        ui.add_space(8.0);
+
+        // 二标（居中）：三列。
+        store_center_title(ui, t("二标"), false);
+        ui.add_space(2.0);
+        ui.columns(3, |cols| {
+            store_field(
+                &mut cols[0],
+                egui::Id::new("four_second_full"),
+                t("中4位"),
+                &mut draft.four_second_full,
+                true,
+            );
+            store_field(
+                &mut cols[1],
+                egui::Id::new("four_second_three"),
+                t("前后3位数"),
+                &mut draft.four_second_three,
+                true,
+            );
+            store_field(
+                &mut cols[2],
+                egui::Id::new("four_second_two"),
+                t("中后面2位数"),
+                &mut draft.four_second_two,
+                true,
+            );
+        });
+        ui.add_space(8.0);
+
+        // 三标（居中）：三列。
+        store_center_title(ui, t("三标"), false);
+        ui.add_space(2.0);
+        ui.columns(3, |cols| {
+            store_field(
+                &mut cols[0],
+                egui::Id::new("four_third_full"),
+                t("中4位"),
+                &mut draft.four_third_full,
+                true,
+            );
+            store_field(
+                &mut cols[1],
+                egui::Id::new("four_third_three"),
+                t("前后中3位数"),
+                &mut draft.four_third_three,
+                true,
+            );
+            store_field(
+                &mut cols[2],
+                egui::Id::new("four_third_two"),
+                t("后面2位数"),
+                &mut draft.four_third_two,
+                true,
+            );
+        });
+        ui.add_space(10.0);
+
+        // 2位数>（居中添加粗标题）：一标 / 二标 / 三标（三列）。
+        store_center_title(ui, t("2位数>"), true);
+        ui.add_space(6.0);
+        ui.columns(3, |cols| {
+            store_field(
+                &mut cols[0],
+                egui::Id::new("chance_first"),
+                t("一标"),
+                &mut draft.chance_first,
+                true,
+            );
+            store_field(
+                &mut cols[1],
+                egui::Id::new("chance_second"),
+                t("二标"),
+                &mut draft.chance_second,
+                true,
+            );
+            store_field(
+                &mut cols[2],
+                egui::Id::new("chance_third"),
+                t("三标"),
+                &mut draft.chance_third,
+                true,
+            );
+        });
+        ui.add_space(16.0);
+
+        // 更新按钮（居中，蓝色）。
+        let mut update = false;
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::top_down(Align::Center), |ui| {
+                let button = egui::Button::new(
+                    RichText::new(t("更新")).size(13.0).color(Color32::WHITE),
+                )
+                .fill(BLUE)
+                .corner_radius(7.0)
+                .min_size(Vec2::new(72.0, 34.0));
+                update = ui.add(button).clicked();
+            });
+        });
+        if update {
+            match self.store_draft.apply_to(&mut self.rules) {
+                Ok(()) => {
+                    self.toast = Some(t("店铺信息已更新").to_owned());
+                    self.sync.wake();
+                }
+                Err(()) => {
+                    self.toast = Some(t("数值格式不正确，请检查后重试").to_owned());
+                }
+            }
+        }
+        ui.add_space(24.0);
+    }
+
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         let event_name = self.rules.event_name.clone();
         let mut price_two = self.rules.price_two;
@@ -8381,6 +8779,10 @@ impl App {
                 ],
             );
         }
+        save_setting(connection, "store_name", &self.rules.store_name);
+        save_setting(connection, "lottery_name", &self.rules.lottery_name);
+        save_setting(connection, "license_count", &self.rules.license_count.to_string());
+        save_setting(connection, "license_amount", &self.rules.license_amount.to_string());
         save_setting(connection, "price_two", &self.rules.price_two.to_string());
         save_setting(connection, "price_four", &self.rules.price_four.to_string());
         save_setting(connection, "limit_two", &self.rules.limit_two.to_string());
@@ -9023,6 +9425,10 @@ fn record_account_changes(
 /// 规则 / 开奖号码的整体序列化，字段与 `Rules` 一一对应。
 fn rules_json(rules: &Rules) -> String {
     serde_json::json!({
+        "store_name": rules.store_name,
+        "lottery_name": rules.lottery_name,
+        "license_count": rules.license_count,
+        "license_amount": rules.license_amount,
         "price_two": rules.price_two,
         "price_four": rules.price_four,
         "limit_two": rules.limit_two,
@@ -9638,6 +10044,18 @@ fn setting_value(connection: &Connection, key: &str) -> Option<String> {
 
 fn load_rules(connection: &Connection, rules: &mut Rules) {
     let get_f64 = |key: &str| setting_value(connection, key).and_then(|value| value.parse().ok());
+    if let Some(value) = setting_value(connection, "store_name") {
+        rules.store_name = value;
+    }
+    if let Some(value) = setting_value(connection, "lottery_name") {
+        rules.lottery_name = value;
+    }
+    if let Some(value) = get_f64("license_count") {
+        rules.license_count = value;
+    }
+    if let Some(value) = get_f64("license_amount") {
+        rules.license_amount = value;
+    }
     if let Some(value) = get_f64("price_two") {
         rules.price_two = value;
     }
@@ -10335,6 +10753,7 @@ impl eframe::App for App {
                                     Page::People => self.people_page(ui),
                                     Page::Bluetooth => self.bluetooth_page(ui),
                                     Page::Settings => self.settings_page(ui),
+                                    Page::StoreManage => self.store_manage_page(ui),
                                     Page::MonthlySummary => self.monthly_summary_page(ui),
                                     Page::UserManagement => self.user_management_page(ui),
                                 }
@@ -12316,6 +12735,32 @@ fn summary_stat(ui: &mut egui::Ui, label: &str, value: &str, accent: Color32) {
             ui.label(RichText::new(label).size(10.0).color(MUTED));
             ui.label(RichText::new(value).size(17.0).strong().color(INK));
         });
+}
+
+/// 店铺管理页的字段容器：上方灰色小标签，下方一条带下划线的可编辑输入。
+/// 用 `soft_text_field_styled` 的 underline 样式，保证 Android 上逐字符输入
+/// 不被 IME 组合缓冲区吞掉。
+fn store_field(ui: &mut egui::Ui, id: egui::Id, label: &str, value: &mut String, numeric: bool) {
+    ui.vertical(|ui| {
+        ui.label(RichText::new(label).size(10.5).color(MUTED));
+        let style = FieldStyle::new()
+            .underline()
+            .height(26.0)
+            .text_size(13.0);
+        let style = if numeric { style.numeric() } else { style };
+        soft_text_field_styled(ui, id, value, "", false, style);
+    });
+}
+
+/// 店铺管理页的居中添加粗标题（Licencia / 4位数> / 2位数> / 一标…）。
+fn store_center_title(ui: &mut egui::Ui, title: &str, strong: bool) {
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::top_down(Align::Center), |ui| {
+            let text = RichText::new(title).size(if strong { 14.0 } else { 12.5 });
+            let text = if strong { text.strong().color(INK) } else { text.color(INK) };
+            ui.label(text);
+        });
+    });
 }
 
 fn settings_number_row(
@@ -15684,5 +16129,48 @@ mod voided_order_tests {
         load_orders(&connection, &mut loaded);
         assert_eq!(loaded.len(), 1);
         assert!(!loaded[0].voided);
+    }
+
+
+    #[test]
+    fn store_draft_round_trips_rules() {
+        let mut rules = Rules::default();
+        rules.store_name = "中心店".to_owned();
+        rules.lottery_name = "nacional".to_owned();
+        rules.license_count = 5.0;
+        rules.license_amount = 250.5;
+        rules.limit_two = 20000;
+        rules.price_two = 0.25;
+        let draft = StoreDraft::from_rules(&rules);
+        let mut target = Rules::default();
+        assert!(draft.apply_to(&mut target).is_ok());
+        assert_eq!(target.store_name, "中心店");
+        assert_eq!(target.lottery_name, "nacional");
+        assert_eq!(target.license_count, 5.0);
+        assert_eq!(target.license_amount, 250.5);
+        assert_eq!(target.limit_two, 20000);
+        assert_eq!(target.price_two, 0.25);
+        assert_eq!(target, rules);
+    }
+
+    #[test]
+    fn store_draft_rejects_bad_number_without_writing() {
+        let rules = Rules::default();
+        let mut draft = StoreDraft::from_rules(&rules);
+        draft.price_two = "abc".to_owned();
+        let mut target = Rules::default();
+        let before = target.clone();
+        assert!(draft.apply_to(&mut target).is_err());
+        assert_eq!(target, before);
+    }
+
+    #[test]
+    fn store_draft_clamps_nonpositive_limits() {
+        let rules = Rules::default();
+        let mut draft = StoreDraft::from_rules(&rules);
+        draft.limit_two = "-3".to_owned();
+        let mut target = Rules::default();
+        assert!(draft.apply_to(&mut target).is_ok());
+        assert_eq!(target.limit_two, 1);
     }
 }
