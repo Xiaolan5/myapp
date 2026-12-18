@@ -6751,11 +6751,14 @@ impl App {
         ui.add_space(10.0);
 
         let query = self.redeem_search.trim().to_lowercase();
+        // 搜索指定单号时连未中奖的单也要显示，才能看到「这张单没中奖」；
+        // 不搜索时只列需要处理的中奖订单。
+        let querying = !query.is_empty();
         let mut redeem_index = None;
         let mut winners = 0usize;
         for (index, order) in self.orders.iter().enumerate() {
             let winnings = self.order_winnings(order);
-            if order.voided || winnings <= 0.0 {
+            if order.voided || (winnings <= 0.0 && !querying) {
                 continue;
             }
             let matches = if query.is_empty() {
@@ -6798,6 +6801,8 @@ impl App {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if order.redeemed {
                                 ui.label(RichText::new(t("已兑奖")).size(11.0).color(TEAL));
+                            } else if winnings <= 0.0 {
+                                ui.label(RichText::new(t("未中奖")).size(11.0).color(MUTED));
                             } else if ui
                                 .add(
                                     egui::Button::new(
