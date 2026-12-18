@@ -7019,6 +7019,10 @@ impl App {
     /// 中奖信息录入（当前期编辑）：开奖号码 / 购买限制 / 锁单 / 中奖明细。
     fn winners_editor(&mut self, ui: &mut egui::Ui) {
         let event_name = self.rules.event_name.clone();
+        // 开奖号码只能在锁单之后更新：当前时间早于锁单时刻（或未设锁单）时
+        // 禁止保存，避免号码在可落单期间被改动。
+        let now_secs = self.now_seconds();
+        let lock_reached = order_lock_reason(&self.rules, now_secs).is_some();
         // Only reading the saved numbers here. The editable fields below write
         // into a draft buffer, because a plain local `String` gets rebuilt from
         // `self.rules` on every frame — any keystroke landed in that throwaway
@@ -7114,6 +7118,16 @@ impl App {
                             }
                         });
                         ui.add_space(16.0);
+                        // 锁单后才能更新开奖号码：未锁单时输入框与保存都禁用。
+                        if !lock_reached {
+                            ui.label(
+                                RichText::new(t("锁单之后才能更新开奖号码"))
+                                    .size(11.5)
+                                    .color(CORAL),
+                            );
+                            ui.add_space(6.0);
+                        }
+                        let save_ready = lock_reached;
                         if ui
                             .add_sized(
                                 [ui.available_width(), 38.0],
@@ -7123,10 +7137,15 @@ impl App {
                                         .strong()
                                         .color(Color32::WHITE),
                                 )
-                                .fill(TEAL)
+                                .fill(if save_ready {
+                                    TEAL
+                                } else {
+                                    Color32::from_rgb(176, 186, 199)
+                                })
                                 .corner_radius(7.0),
                             )
                             .clicked()
+                            && lock_reached
                         {
                             let valid_len = draft.iter().all(|value| value.chars().count() == 4);
                             let all_digits = draft

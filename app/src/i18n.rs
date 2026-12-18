@@ -510,6 +510,7 @@ fn table(zh: &str) -> Option<(&'static str, &'static str)> {
         "已识别订单 {id}" => Some(("Order {id} recognized", "Pedido {id} reconocido")),
         "二维码无法识别为订单" => Some(("QR code is not a valid order", "El código QR no es un pedido válido")),
         "订单编号" => Some(("Order No.", "N.º de pedido")),
+        "锁单之后才能更新开奖号码" => Some(("Draw numbers can only be updated after orders lock", "Los números del sorteo solo se actualizan tras el cierre")),
         _ => None,
     }
 }
@@ -985,4 +986,5 @@ const ALL_KEYS: &[&str] = &[
     "二维码无法识别为订单",
     "未中奖",
     "订单编号",
+    "锁单之后才能更新开奖号码",
 ];
