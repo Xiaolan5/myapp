@@ -2151,6 +2151,8 @@ struct App {
     /// 中奖单子详情弹窗正在查看的订单 id（`None` 表示弹窗关闭）。
     winning_detail: Option<String>,
     redeem_search: String,
+    /// 兑奖页扫到（或输入查到）的订单 id：页面下方展示这笔单的兑奖详情表。
+    redeem_order: Option<String>,
     selected_order: Option<usize>,
     print_order: Option<usize>,
     /// 点「打印」但未连接打印设备时弹出的引导确认框。
@@ -2928,6 +2930,7 @@ impl App {
             winning_redeemed: std::env::args().any(|arg| arg == "--winning-redeemed"),
             winning_detail: None,
             redeem_search: String::new(),
+            redeem_order: None,
             selected_order: order_detail_argument(),
             print_order: None,
             print_connect_confirm: false,
@@ -3112,6 +3115,26 @@ impl App {
                 printer_device: app.printer_device.clone(),
             });
         }
+        // 桌面截图验证用：`--demo-redeem-ref` 铺一笔与兑奖页参考图一致的订单
+        // （订单号 1797449328382、落单号码 *20*|5 *16*|5 *81*|5、合计 3.75），
+        // 配合 `--page redeem --scan-result SANBIAO:demo-redeem-ref:x` 拍扫码后的
+        // 兑奖详情表。
+        #[cfg(not(target_os = "android"))]
+        if std::env::args().any(|arg| arg == "--demo-redeem-ref") {
+            app.rules.drawn_first = "7124".to_owned();
+            app.rules.drawn_second = "3577".to_owned();
+            app.rules.drawn_third = "4935".to_owned();
+            app.rules.chance_first = 14.0;
+            app.rules.chance_third = 2.0;
+            app.orders = demo_redeem_ref_rows();
+            app.persisted = Some(PersistedState {
+                rules: app.rules.clone(),
+                orders: app.orders.clone(),
+                sellers: app.sellers.clone(),
+                stores: app.stores.clone(),
+                printer_device: app.printer_device.clone(),
+            });
+        }
         #[cfg(not(target_os = "android"))]
         if let Some(query) = winning_detail_argument() {
             let found = app
@@ -3217,36 +3240,7 @@ impl App {
     }
 
     fn ticket_winnings(&self, ticket: &Ticket) -> f64 {
-        match ticket.kind {
-            TicketKind::TwoDigit => self.chance_ticket_winnings(ticket),
-            TicketKind::FourDigit => self.billete_ticket_winnings(ticket),
-        }
-    }
-
-    fn chance_ticket_winnings(&self, ticket: &Ticket) -> f64 {
-        chance_prize(&self.rules, ticket.number.trim(), ticket.quantity)
-    }
-
-    fn billete_ticket_winnings(&self, ticket: &Ticket) -> f64 {
-        let number = ticket.number.trim();
-        let drawn = [
-            self.rules.drawn_first.as_str(),
-            self.rules.drawn_second.as_str(),
-            self.rules.drawn_third.as_str(),
-        ];
-        let best = drawn
-            .iter()
-            .enumerate()
-            .map(|(place, drawn)| self.billete_place_prize(number, drawn, place))
-            .fold(0.0_f64, f64::max);
-        ticket.quantity as f64 * best
-    }
-
-    /// Billete is compared strictly from the first digit: a ticket only wins
-    /// when its leading digits match the draw, so a four-digit number is never
-    /// split into a tail match ("last 2 digits") to produce a prize.
-    fn billete_place_prize(&self, number: &str, drawn: &str, place: usize) -> f64 {
-        billete_place_prize_for(&self.rules, number, drawn, place)
+        ticket_winnings_for(&self.rules, ticket)
     }
 
     fn total_unredeemed(&self) -> f64 {
@@ -4772,8 +4766,12 @@ impl App {
                                 }
                                 if billete_level(&ticket.number, &drawn, place) == Some(level) {
                                     quantity += ticket.quantity;
-                                    amount +=
-                                        self.billete_place_prize(&ticket.number, &drawn, place);
+                                    amount += billete_place_prize_for(
+                                        &self.rules,
+                                        &ticket.number,
+                                        &drawn,
+                                        place,
+                                    );
                                 }
                             }
                         }
@@ -8746,6 +8744,7 @@ impl App {
                             &painter,
                             at(0.0, title_cy),
                             s,
+                            15.0,
                             t("中奖号码:"),
                             "",
                             false,
@@ -8789,6 +8788,8 @@ impl App {
                             &painter,
                             at(0.0, t1_top),
                             s,
+                            15.0,
+                            WD_BORDER,
                             &[100.0, 100.0, 100.0],
                             &t1_rows,
                         );
@@ -8799,6 +8800,7 @@ impl App {
                             &painter,
                             at(0.0, date_cy),
                             s,
+                            15.0,
                             &format!("{} ", t("日期:")),
                             order.date.get(..10).unwrap_or(&order.date),
                             false,
@@ -8808,6 +8810,7 @@ impl App {
                             &painter,
                             at(0.0, no_cy),
                             s,
+                            15.0,
                             t("订单号: :"),
                             &order_no(&order),
                             false,
@@ -8817,6 +8820,7 @@ impl App {
                             &painter,
                             at(0.0, tickets_cy),
                             s,
+                            15.0,
                             t("落单号码:"),
                             "",
                             false,
@@ -8854,6 +8858,7 @@ impl App {
                             &painter,
                             at(0.0, total_cy),
                             s,
+                            15.0,
                             &format!("{}  ", t("合计:")),
                             &detail_number(order.total),
                             false,
@@ -8863,6 +8868,7 @@ impl App {
                             &painter,
                             at(0.0, label_cy),
                             s,
+                            15.0,
                             t("落款金额:"),
                             "",
                             false,
@@ -8917,6 +8923,8 @@ impl App {
                             &painter,
                             at(0.0, t2_top),
                             s,
+                            15.0,
+                            WD_BORDER,
                             &[60.0, 60.0, 60.0, 60.0, 60.0],
                             &t2_rows,
                         );
@@ -8955,6 +8963,8 @@ impl App {
                             &painter,
                             at(0.0, t3_top),
                             s,
+                            15.0,
+                            WD_BORDER,
                             &[128.0, 85.0, 87.0],
                             &t3_rows,
                         );
@@ -8965,6 +8975,7 @@ impl App {
                             &painter,
                             at(0.0, prize_cy),
                             s,
+                            15.0,
                             &format!("{} ", t("得奖金额:")),
                             &format!("${}", num(winning_amount)),
                             true,
@@ -8979,6 +8990,7 @@ impl App {
                             &painter,
                             at(0.0, redeemed_cy),
                             s,
+                            15.0,
                             &format!("{} ", t("是否兑奖:")),
                             redeemed_text,
                             true,
@@ -8988,6 +9000,7 @@ impl App {
                             &painter,
                             at(0.0, time_cy),
                             s,
+                            15.0,
                             &format!("{} ", t("兑奖时间:")),
                             &order.redeemed_at,
                             true,
@@ -9001,8 +9014,9 @@ impl App {
     }
 
     fn redeem_page(&mut self, ui: &mut egui::Ui) {
-        // 参考图：顶部一条蓝色下划线的「请输入单号」输入栏，右边一个扫码
-        // 角标和蓝色「确定」按钮。输入时即时筛选，点确定收起键盘。
+        // 参考图：顶部一条下划线的「请输入单号」输入栏，右边一个扫码角标和
+        // 蓝色「确定」按钮。下方不再列待兑奖 / 已兑奖表格；只有扫码（或输入
+        // 单号点确定）查到订单后，才在页面下方生成这笔单的兑奖详情表。
         ui.add_space(2.0);
         let row_h = 44.0_f32;
         let button_w = 66.0_f32;
@@ -9027,7 +9041,7 @@ impl App {
                 FieldStyle::new().height(row_h).underline(),
             );
         });
-        // 参考图里那根蓝色下划线。
+        // 参考图里那根下划线。
         painter.rect_filled(
             Rect::from_min_size(
                 Pos2::new(row.min.x, row.min.y + row_h - 1.0),
@@ -9056,7 +9070,7 @@ impl App {
             }
         }
 
-        // 蓝色「确定」按钮：结果已经在输入时实时刷新，这里只收起键盘并反馈。
+        // 蓝色「确定」按钮：按输入的单号查订单并展示兑奖详情。
         let btn_rect = Rect::from_min_size(
             Pos2::new(scan_rect.right() + gap, row.min.y + 3.0),
             Vec2::new(button_w, row_h - 8.0),
@@ -9082,134 +9096,36 @@ impl App {
             ui.memory_mut(|m| m.stop_text_input());
             #[cfg(target_os = "android")]
             ime::force_hide();
-            self.toast = Some(t("查询完成").to_owned());
-        }
-
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(crate::tf!("待兑奖 {}", money(self.total_unredeemed())))
-                    .size(10.5)
-                    .color(MUTED),
-            );
-            ui.label(RichText::new("  ·  ").size(10.5).color(MUTED));
-            ui.label(
-                RichText::new(crate::tf!("已兑奖 {}", money(self.total_redeemed())))
-                    .size(10.5)
-                    .color(MUTED),
-            );
-        });
-        ui.add_space(10.0);
-
-        let query = self.redeem_search.trim().to_lowercase();
-        // 搜索指定单号时连未中奖的单也要显示，才能看到「这张单没中奖」；
-        // 不搜索时只列需要处理的中奖订单。
-        let querying = !query.is_empty();
-        let mut redeem_index = None;
-        let mut winners = 0usize;
-        for (index, order) in self.orders.iter().enumerate() {
-            let winnings = self.order_winnings(order);
-            if order.voided || (winnings <= 0.0 && !querying) {
-                continue;
-            }
-            let matches = if query.is_empty() {
-                true
+            let raw = self.redeem_search.trim().to_owned();
+            if raw.is_empty() {
+                self.toast = Some(t("请输入单号").to_owned());
+            } else if let Some(order) = find_restorable_order(&self.orders, &raw) {
+                self.redeem_order = Some(order.id.clone());
             } else {
-                order.id.to_lowercase().contains(&query)
-                    || order_no(order).to_lowercase().contains(&query)
-                    || order.seller.to_lowercase().contains(&query)
-                    || order.customer.to_lowercase().contains(&query)
-                    || order
-                        .tickets
-                        .iter()
-                        .any(|ticket| ticket.number.contains(&query))
-            };
-            if !matches {
-                continue;
-            }
-            winners += 1;
-            Frame::new()
-                .fill(SURFACE)
-                .stroke(Stroke::new(1.0_f32, BORDER))
-                .corner_radius(8.0)
-                .inner_margin(Margin::symmetric(12, 9))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new(&order.id).size(13.0).strong().color(INK),
-                            );
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} · {}",
-                                    order.seller, order.customer
-                                ))
-                                .size(10.5)
-                                .color(MUTED),
-                            );
-                        });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if order.redeemed {
-                                ui.label(RichText::new(t("已兑奖")).size(11.0).color(TEAL));
-                            } else if winnings <= 0.0 {
-                                ui.label(RichText::new(t("未中奖")).size(11.0).color(MUTED));
-                            } else if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(t("确认兑奖"))
-                                            .size(11.0)
-                                            .strong()
-                                            .color(Color32::WHITE),
-                                    )
-                                    .fill(TEAL)
-                                    .corner_radius(6.0),
-                                )
-                                .clicked()
-                            {
-                                redeem_index = Some(index);
-                            }
-                            ui.label(
-                                RichText::new(money(winnings))
-                                    .size(17.0)
-                                    .strong()
-                                    .color(if order.redeemed { MUTED } else { CORAL }),
-                            );
-                        });
-                    });
-                    let tickets_text = order
-                        .tickets
-                        .iter()
-                        .map(|ticket| format!("{} ×{}", ticket.number, ticket.quantity))
-                        .collect::<Vec<_>>()
-                        .join("  ");
-                    ui.add_space(3.0);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(tickets_text).size(11.0).monospace().color(MUTED),
-                        )
-                        .wrap(),
-                    );
-                });
-            ui.add_space(7.0);
-        }
-        if winners == 0 {
-            ui.add_space(28.0);
-            ui.vertical_centered(|ui| {
-                if query.is_empty() {
-                    ui.label(RichText::new(t("当前没有待处理的中奖订单")).color(MUTED));
-                } else {
-                    ui.label(RichText::new(t("没有找到符合条件的订单")).color(MUTED));
-                }
-            });
-        }
-        if let Some(index) = redeem_index {
-            if let Some(order) = self.orders.get_mut(index) {
-                let timestamp = now_local_timestamp();
-                mark_order_redeemed(order, timestamp);
-                self.toast = Some(crate::tf!("订单 {} 已完成兑奖", order.id));
+                self.redeem_order = None;
+                self.toast = Some(t("未找到该单号").to_owned());
             }
         }
+
+        // 下方：扫到 / 查到订单时生成兑奖详情表；没扫之前这里留白。
+        let Some(id) = self.redeem_order.clone() else {
+            return;
+        };
+        let Some(order) = self
+            .orders
+            .iter()
+            .find(|order| order.id == id && !order.voided)
+            .cloned()
+        else {
+            self.redeem_order = None;
+            return;
+        };
+        let width = ui.available_width();
+        let s = width / REDEEM_DETAIL_WIDTH;
+        let content_h = redeem_detail_layout(order.tickets.len()).content_h * s;
+        let (canvas, _) = ui.allocate_exact_size(Vec2::new(width, content_h), Sense::hover());
+        let painter = ui.painter().clone();
+        paint_redeem_detail(ui, &painter, canvas.min, s, &order, &self.rules);
         ui.add_space(16.0);
     }
 
@@ -13253,8 +13169,18 @@ impl eframe::App for App {
                 }
                 if let Some(id) = parse_order_scan(&text) {
                     self.set_page(Page::Redeem);
-                    self.redeem_search = id.clone();
-                    self.toast = Some(crate::tf!("已识别订单 {id}", id));
+                    // 兑奖页：扫到的单号直接查订单，页面下方生成这笔单的兑奖
+                    // 详情表；查不到就清空表格并提示。
+                    if let Some(order) = find_restorable_order(&self.orders, &id).cloned() {
+                        let no = order_no(&order);
+                        self.redeem_order = Some(order.id);
+                        // 参考图扫码后输入栏回到占位提示，详情表在下方展开。
+                        self.redeem_search.clear();
+                        self.toast = Some(crate::tf!("已识别订单 {no}", no));
+                    } else {
+                        self.redeem_order = None;
+                        self.toast = Some(t("未找到该单号").to_owned());
+                    }
                 } else {
                     self.toast = Some(t("二维码无法识别为订单").to_owned());
                 }
@@ -13382,12 +13308,18 @@ impl eframe::App for App {
             }
 
             // 落单记录参考图是整页纯白无外边距：中央面板直接铺白，由页面自己留边。
+            // 兑奖页参考图也是纯白底，但保留 14px 左右边距，所以只换底色不换边距。
             let orders_full_bleed =
                 self.page == Page::Orders || self.page == Page::WinningTickets;
+            let redeem_white = self.page == Page::Redeem;
             egui::CentralPanel::default()
                 .frame(
                     Frame::new()
-                        .fill(if orders_full_bleed { SURFACE } else { BG })
+                        .fill(if orders_full_bleed || redeem_white {
+                            SURFACE
+                        } else {
+                            BG
+                        })
                         .inner_margin(if orders_full_bleed {
                             Margin::same(0)
                         } else if mobile {
@@ -13575,6 +13507,31 @@ fn demo_winning_rows() -> Vec<Order> {
 /// 三标 35），未兑奖 L797449780187（*24*|2 + *22*|1，得奖 $28）与已兑奖
 /// X797441975844（*15*|10 + *35*|6，得奖 $12，兑奖时间 2026-12-17 04:52:40.824）。
 #[cfg(not(target_os = "android"))]
+/// 桌面截图验证用：与兑奖页参考图一致的一笔订单（开奖号码 7124/3577/4935，
+/// 落单号码 *20*|5 *16*|5 *81*|5，合计 3.75）。
+fn demo_redeem_ref_rows() -> Vec<Order> {
+    let two = |number: &str, quantity: u32| Ticket {
+        kind: TicketKind::TwoDigit,
+        number: number.to_owned(),
+        quantity,
+    };
+    vec![Order {
+        id: "demo-redeem-ref".to_owned(),
+        date: "2026-12-16 10:00:00".to_owned(),
+        seller: "主号 管理员三标".to_owned(),
+        customer: "散客".to_owned(),
+        tickets: vec![two("20", 5), two("16", 5), two("81", 5)],
+        total: 3.75,
+        commission: 3.75 * 0.05,
+        redeemed: false,
+        qr_token: String::new(),
+        ticket_no: "1797449328382".to_owned(),
+        voided: false,
+        voided_at: String::new(),
+        redeemed_at: String::new(),
+    }]
+}
+
 fn demo_winning_ref_rows() -> Vec<Order> {
     let two = |number: &str, quantity: u32| Ticket {
         kind: TicketKind::TwoDigit,
@@ -16162,28 +16119,34 @@ fn settings_percent_row(ui: &mut egui::Ui, label: &str, value: &mut f64) -> bool
 
 /// 落单记录的可见范围判断：`scope` 为 None（管理员）看全部；为 Some(姓名)
 /// （员工）只看 seller 等于该姓名的记录。两个查看页面共用同一口径。
+/// 单张号码按当前开奖规则能中的奖金（2 位数走赔率表，4 位数取三标里最高的一标）。
+/// `order_winnings_for` 逐张求和得到整单奖金。
+fn ticket_winnings_for(rules: &Rules, ticket: &Ticket) -> f64 {
+    match ticket.kind {
+        TicketKind::TwoDigit => chance_prize(rules, ticket.number.trim(), ticket.quantity),
+        TicketKind::FourDigit => {
+            let number = ticket.number.trim();
+            let drawn = [
+                rules.drawn_first.as_str(),
+                rules.drawn_second.as_str(),
+                rules.drawn_third.as_str(),
+            ];
+            let best = drawn
+                .iter()
+                .enumerate()
+                .map(|(place, drawn)| billete_place_prize_for(rules, number, drawn, place))
+                .fold(0.0_f64, f64::max);
+            ticket.quantity as f64 * best
+        }
+    }
+}
+
 /// 一笔订单按当前开奖规则能中的总奖金；中奖单子页与统计共用同一套算法。
 fn order_winnings_for(rules: &Rules, order: &Order) -> f64 {
     order
         .tickets
         .iter()
-        .map(|ticket| match ticket.kind {
-            TicketKind::TwoDigit => chance_prize(rules, ticket.number.trim(), ticket.quantity),
-            TicketKind::FourDigit => {
-                let number = ticket.number.trim();
-                let drawn = [
-                    rules.drawn_first.as_str(),
-                    rules.drawn_second.as_str(),
-                    rules.drawn_third.as_str(),
-                ];
-                let best = drawn
-                    .iter()
-                    .enumerate()
-                    .map(|(place, drawn)| billete_place_prize_for(rules, number, drawn, place))
-                    .fold(0.0_f64, f64::max);
-                ticket.quantity as f64 * best
-            }
-        })
+        .map(|ticket| ticket_winnings_for(rules, ticket))
         .sum()
 }
 
@@ -16356,12 +16319,14 @@ fn paint_detail_table(
     painter: &egui::Painter,
     origin: Pos2,
     s: f32,
+    font_size: f32,
+    border: Color32,
     col_widths: &[f32],
     rows: &[(f32, Vec<DetailCell>)],
 ) -> f32 {
     let mut y = origin.y;
     let mut total = 0.0_f32;
-    let font = FontId::proportional(15.0 * s);
+    let font = FontId::proportional(font_size * s);
     for (row_h, cells) in rows {
         let h = row_h * s;
         let mut x = origin.x;
@@ -16377,7 +16342,7 @@ fn paint_detail_table(
             painter.rect_stroke(
                 rect,
                 0.0,
-                Stroke::new(1.0_f32, WD_BORDER),
+                Stroke::new(1.0_f32, border),
                 egui::StrokeKind::Inside,
             );
             let galley = ui.fonts(|f| f.layout_no_wrap(cell.text.clone(), font.clone(), cell.color));
@@ -16405,11 +16370,12 @@ fn paint_detail_line(
     painter: &egui::Painter,
     left_center: Pos2,
     s: f32,
+    font_size: f32,
     label: &str,
     value: &str,
     value_bold: bool,
 ) -> f32 {
-    let font = FontId::proportional(15.0 * s);
+    let font = FontId::proportional(font_size * s);
     let mut cursor = left_center.x;
     let label_galley =
         ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font.clone(), Color32::BLACK));
@@ -16432,6 +16398,369 @@ fn paint_detail_line(
         cursor += value_w;
     }
     cursor - left_center.x
+}
+
+/// 兑奖页详情表的设计稿宽度（对应 360 宽屏幕下左右各留 14px 后的内容宽）。
+const REDEEM_DETAIL_WIDTH: f32 = 331.0;
+/// 兑奖页详情表配色（对照参考图取色）。
+const RD_BORDER: Color32 = Color32::from_rgb(178, 178, 178);
+const RD_PEACH: Color32 = Color32::from_rgb(250, 225, 184);
+const RD_GREEN: Color32 = Color32::from_rgb(175, 214, 170);
+const RD_DIVIDER: Color32 = Color32::from_rgb(241, 241, 241);
+
+/// 兑奖页详情表各行在输入栏下方的纵向位置（设计稿单位，0 为输入栏下方开始
+/// 处）。落单号码每行 3 个胶囊，票数多时自动往下加行。
+struct RedeemDetailLayout {
+    label_cy: f32,
+    t1_top: f32,
+    date_cy: f32,
+    no_cy: f32,
+    tickets_cy: f32,
+    divider_y: f32,
+    pills_top: f32,
+    total_cy: f32,
+    amount_label_cy: f32,
+    t2_top: f32,
+    t3_top: f32,
+    prize_cy: f32,
+    redeemed_cy: f32,
+    time_cy: f32,
+    content_h: f32,
+}
+
+fn redeem_detail_layout(ticket_count: usize) -> RedeemDetailLayout {
+    let row = 35.8_f32;
+    let pill_rows = ticket_count.div_ceil(3);
+    let pills_h = if pill_rows == 0 {
+        0.0_f32
+    } else {
+        pill_rows as f32 * 28.0 + (pill_rows as f32 - 1.0) * 8.0
+    };
+    let label_cy = 36.0_f32;
+    let t1_top = 42.0_f32;
+    let date_cy = 172.7_f32;
+    let no_cy = 206.0_f32;
+    let tickets_cy = 239.0_f32;
+    let divider_y = 256.85_f32;
+    let pills_top = 268.0_f32;
+    let total_cy = pills_top + pills_h + 27.3;
+    let amount_label_cy = total_cy + 33.3;
+    let t2_top = amount_label_cy + 10.2;
+    let t3_top = t2_top + row * 6.0 + 14.4;
+    let prize_cy = t3_top + row * 5.0 + 24.0;
+    let redeemed_cy = prize_cy + 33.0;
+    let time_cy = redeemed_cy + 34.0;
+    RedeemDetailLayout {
+        label_cy,
+        t1_top,
+        date_cy,
+        no_cy,
+        tickets_cy,
+        divider_y,
+        pills_top,
+        total_cy,
+        amount_label_cy,
+        t2_top,
+        t3_top,
+        prize_cy,
+        redeemed_cy,
+        time_cy,
+        content_h: time_cy + 24.0,
+    }
+}
+
+/// 在兑奖页输入栏下方画出参考图样式的整宽兑奖详情表：中奖号码表、日期 /
+/// 订单号 / 落单号码胶囊、合计、落款金额、四位数与两位数中奖明细、得奖金额、
+/// 是否兑奖与兑奖时间。`origin` 为详情区左上角，`s` 为缩放系数；返回内容总高
+/// （像素）。
+fn paint_redeem_detail(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    origin: Pos2,
+    s: f32,
+    order: &Order,
+    rules: &Rules,
+) -> f32 {
+    let layout = redeem_detail_layout(order.tickets.len());
+    let detail = order_winning_detail(rules, order);
+    let ticket_wins: Vec<bool> = order
+        .tickets
+        .iter()
+        .map(|ticket| ticket_winnings_for(rules, ticket) > 0.0)
+        .collect();
+    let winning_amount = order_winnings_for(rules, order);
+    let font_size = 14.0_f32;
+    let row_h = 35.8_f32;
+    let x0 = origin.x;
+    let y0 = origin.y;
+    let at = |x: f32, y: f32| Pos2::new(x0 + x * s, y0 + y * s);
+
+    // ---- 中奖号码 --------------------------------------------------------
+    paint_detail_line(
+        ui,
+        painter,
+        at(0.0, layout.label_cy),
+        s,
+        font_size,
+        t("中奖号码:"),
+        "",
+        false,
+    );
+    let mut t1_rows: Vec<(f32, Vec<DetailCell>)> = Vec::new();
+    t1_rows.push((
+        row_h,
+        [t("一标"), t("二标"), t("三标")]
+            .iter()
+            .map(|label| DetailCell::new(*label, Color32::BLACK))
+            .collect(),
+    ));
+    let short: Vec<DetailCell> = detail
+        .four_rows
+        .iter()
+        .map(|row| {
+            let shown = if row.drawn.trim().is_empty() {
+                "null".to_owned()
+            } else {
+                suffix(&row.drawn, 2)
+            };
+            DetailCell::new(shown, WD_RED)
+        })
+        .collect();
+    t1_rows.push((row_h, short));
+    let full: Vec<DetailCell> = detail
+        .four_rows
+        .iter()
+        .map(|row| {
+            let shown = if row.drawn.trim().is_empty() {
+                "null".to_owned()
+            } else {
+                row.drawn.clone()
+            };
+            DetailCell::new(shown, WD_RED)
+        })
+        .collect();
+    t1_rows.push((row_h, full));
+    paint_detail_table(
+        ui,
+        painter,
+        at(0.0, layout.t1_top),
+        s,
+        font_size,
+        RD_BORDER,
+        &[110.3, 110.3, 110.4],
+        &t1_rows,
+    );
+
+    // ---- 日期 / 订单号 / 落单号码 ----------------------------------------
+    paint_detail_line(
+        ui,
+        painter,
+        at(0.0, layout.date_cy),
+        s,
+        font_size,
+        &format!("{} ", t("日期:")),
+        order.date.get(..10).unwrap_or(&order.date),
+        false,
+    );
+    paint_detail_line(
+        ui,
+        painter,
+        at(0.0, layout.no_cy),
+        s,
+        font_size,
+        t("订单号: :"),
+        &order_no(order),
+        false,
+    );
+    paint_detail_line(
+        ui,
+        painter,
+        at(0.0, layout.tickets_cy),
+        s,
+        font_size,
+        t("落单号码:"),
+        "",
+        false,
+    );
+    painter.hline(
+        x0..=(x0 + REDEEM_DETAIL_WIDTH * s),
+        y0 + layout.divider_y * s,
+        Stroke::new(1.0_f32, RD_DIVIDER),
+    );
+    let col_w = REDEEM_DETAIL_WIDTH / 3.0;
+    for (index, ticket) in order.tickets.iter().enumerate() {
+        let row = index / 3;
+        let col = index % 3;
+        let center = at(
+            (col as f32 + 0.5) * col_w,
+            layout.pills_top + row as f32 * 36.0 + 14.0,
+        );
+        if ticket_wins.get(index).copied().unwrap_or(false) {
+            let pill = Rect::from_center_size(center, Vec2::new(100.0 * s, 28.0 * s));
+            painter.rect_filled(pill, 2.0 * s, WD_PINK);
+        }
+        let text = format!("*{}*|{}", ticket.number, ticket.quantity);
+        let font = FontId::proportional(font_size * s);
+        let galley = ui.fonts(|f| f.layout_no_wrap(text, font, WD_PURPLE));
+        let pos = Pos2::new(
+            center.x - galley.size().x * 0.5,
+            center.y - galley.size().y * 0.5,
+        );
+        painter.galley(pos, galley.clone(), WD_PURPLE);
+        painter.galley(pos + Vec2::new(0.5 * s, 0.0), galley, WD_PURPLE);
+    }
+    paint_detail_line(
+        ui,
+        painter,
+        at(0.0, layout.total_cy),
+        s,
+        font_size,
+        &format!("{}  ", t("合计:")),
+        &detail_number(order.total),
+        false,
+    );
+    paint_detail_line(
+        ui,
+        painter,
+        at(0.0, layout.amount_label_cy),
+        s,
+        font_size,
+        t("落款金额:"),
+        "",
+        false,
+    );
+
+    // ---- 中奖情况（4 位数逐级） ------------------------------------------
+    let mut t2_rows: Vec<(f32, Vec<DetailCell>)> = Vec::new();
+    t2_rows.push((
+        row_h,
+        vec![DetailCell::new(t("中奖情况"), Color32::BLACK)
+            .span(5)
+            .bg(RD_PEACH)],
+    ));
+    t2_rows.push((
+        row_h,
+        [t("号码"), t("中4位"), t("中3位"), t("中2位"), t("中1位")]
+            .iter()
+            .map(|label| DetailCell::new(*label, Color32::BLACK))
+            .collect(),
+    ));
+    for row in &detail.four_rows {
+        let shown = if row.drawn.trim().is_empty() {
+            "null".to_owned()
+        } else {
+            row.drawn.clone()
+        };
+        let mut cells = vec![DetailCell::new(shown, WD_RED)];
+        // levels 下标 0..3 对应中1位..中4位，表格从左到右是中4位..中1位。
+        for level in row.levels.iter().rev() {
+            match level {
+                Some((qty, amount)) => cells.push(DetailCell::new(
+                    format!("{qty}|{}", num(*amount)),
+                    Color32::BLACK,
+                )),
+                None => cells.push(DetailCell::new("", Color32::BLACK)),
+            }
+        }
+        t2_rows.push((row_h, cells));
+    }
+    t2_rows.push((
+        row_h,
+        vec![
+            DetailCell::new(t("中奖金额合计"), Color32::BLACK)
+                .span(4)
+                .bg(RD_GREEN),
+            DetailCell::new(num(detail.four_total), Color32::BLACK).bg(RD_GREEN),
+        ],
+    ));
+    paint_detail_table(
+        ui,
+        painter,
+        at(0.0, layout.t2_top),
+        s,
+        font_size,
+        RD_BORDER,
+        &[66.2, 66.2, 66.2, 66.2, 66.2],
+        &t2_rows,
+    );
+
+    // ---- 2位数中奖情况 ----------------------------------------------------
+    let mut t3_rows: Vec<(f32, Vec<DetailCell>)> = Vec::new();
+    t3_rows.push((
+        row_h,
+        vec![
+            DetailCell::new(t("2位数中奖情况"), Color32::BLACK),
+            DetailCell::new(t("中奖节数"), Color32::BLACK),
+            DetailCell::new(t("得奖金额"), Color32::BLACK),
+        ],
+    ));
+    for (place, row) in detail.two_rows.iter().enumerate() {
+        let label = [t("一标"), t("二标"), t("三标")][place];
+        t3_rows.push((
+            row_h,
+            vec![
+                DetailCell::new(label, Color32::BLACK),
+                DetailCell::new(row.quantity.to_string(), Color32::BLACK),
+                DetailCell::new(num(row.amount), Color32::BLACK),
+            ],
+        ));
+    }
+    t3_rows.push((
+        row_h,
+        vec![
+            DetailCell::new(t("合计"), Color32::BLACK).span(2).bg(RD_GREEN),
+            DetailCell::new(num(detail.two_total), Color32::BLACK).bg(RD_GREEN),
+        ],
+    ));
+    paint_detail_table(
+        ui,
+        painter,
+        at(0.0, layout.t3_top),
+        s,
+        font_size,
+        RD_BORDER,
+        &[141.6, 94.5, 94.9],
+        &t3_rows,
+    );
+
+    // ---- 得奖金额 / 是否兑奖 / 兑奖时间 -----------------------------------
+    paint_detail_line(
+        ui,
+        painter,
+        at(0.0, layout.prize_cy),
+        s,
+        font_size,
+        &format!("{} ", t("得奖金额:")),
+        &format!("${}", num(winning_amount)),
+        true,
+    );
+    let redeemed_text = if order.redeemed {
+        t("已兑奖")
+    } else {
+        t("未兑奖")
+    };
+    paint_detail_line(
+        ui,
+        painter,
+        at(0.0, layout.redeemed_cy),
+        s,
+        font_size,
+        &format!("{} ", t("是否兑奖:")),
+        redeemed_text,
+        true,
+    );
+    paint_detail_line(
+        ui,
+        painter,
+        at(0.0, layout.time_cy),
+        s,
+        font_size,
+        &format!("{} ", t("兑奖时间:")),
+        &order.redeemed_at,
+        true,
+    );
+
+    layout.content_h * s
 }
 
 fn order_visible(scope: &Option<String>, order: &Order) -> bool {
@@ -21081,5 +21410,60 @@ mod printer_tests {
         assert!(bytes.starts_with(&[0x1B, 0x40, 0x1B, 0x61, 0x01, 0x1B, 0x45, 0x01, 0x1D, 0x21, 0x11]));
         // 中文“红姐”按 CP850 替换为 ??，不产生非法字节
         assert!(bytes.windows(2).any(|w| w == b"??"));
+    }
+}
+
+#[cfg(test)]
+mod redeem_detail_tests {
+    use super::*;
+
+    #[test]
+    fn redeem_detail_layout_matches_reference_rhythm() {
+        let layout = redeem_detail_layout(3);
+        assert!((layout.t1_top - 42.0).abs() < 0.01);
+        assert!((layout.divider_y - 256.85).abs() < 0.01);
+        // 3 个号码排成一行胶囊，总高与参考图 360 宽屏幕下的排版一致（约 890）。
+        assert!((layout.pills_top - 268.0).abs() < 0.01);
+        assert!((layout.total_cy - 323.3).abs() < 0.05);
+        assert!((layout.t2_top - 366.8).abs() < 0.05);
+        assert!((layout.t3_top - 596.0).abs() < 0.05);
+        assert!((layout.prize_cy - 799.0).abs() < 0.05);
+        assert!((layout.content_h - 890.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn redeem_detail_pills_wrap_every_three_tickets() {
+        let three = redeem_detail_layout(3).content_h;
+        let four = redeem_detail_layout(4).content_h;
+        let six = redeem_detail_layout(6).content_h;
+        let seven = redeem_detail_layout(7).content_h;
+        assert!((four - three - 36.0).abs() < 0.01);
+        assert!((six - three - 36.0).abs() < 0.01);
+        assert!((seven - three - 72.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn demo_redeem_ref_order_matches_reference() {
+        let rules = Rules {
+            drawn_first: "7124".to_owned(),
+            drawn_second: "3577".to_owned(),
+            drawn_third: "4935".to_owned(),
+            chance_first: 14.0,
+            chance_third: 2.0,
+            ..Rules::default()
+        };
+        let rows = demo_redeem_ref_rows();
+        assert_eq!(rows.len(), 1);
+        let order = &rows[0];
+        assert_eq!(order_no(order), "1797449328382");
+        assert_eq!(detail_number(order.total), "3.75");
+        let tickets: Vec<String> = order
+            .tickets
+            .iter()
+            .map(|ticket| format!("*{}*|{}", ticket.number, ticket.quantity))
+            .collect();
+        assert_eq!(tickets, vec!["*20*|5", "*16*|5", "*81*|5"]);
+        // 20 / 16 / 81 都不在开奖尾号 24 / 77 / 35 之列：未中奖。
+        assert_eq!(order_winnings_for(&rules, order), 0.0);
     }
 }
