@@ -393,8 +393,21 @@ if (exists) {
     run('git', ['add', '-A']);
     const status = spawnSync('git', ['status', '--porcelain'], { cwd: ROOT, encoding: 'utf8' });
     if ((status.stdout || '').trim()) {
-      run('git', ['commit', '-q', '-m', `${newVersion} ${notesShort}`]);
-      const push = spawnSync('git', ['push', 'origin', 'HEAD'], { cwd: ROOT, stdio: 'inherit', shell: process.platform === 'win32' });
+      // 提交信息经临时文件传给 git，避免 Windows shell 下中文/空格/引号被拆参数。
+      const msgFile = path.join(os.tmpdir(), `sanbiao-commit-${process.pid}.txt`);
+      fs.writeFileSync(msgFile, `${newVersion} ${notesShort}\n`, 'utf8');
+      let commitStatus = 1;
+      try {
+        const commit = spawnSync('git', ['commit', '-q', '-F', msgFile], {
+          cwd: ROOT,
+          stdio: 'inherit',
+        });
+        commitStatus = commit.status ?? 1;
+      } finally {
+        fs.rmSync(msgFile, { force: true });
+      }
+      if (commitStatus !== 0) fail(`git commit 失败（exit ${commitStatus}）`);
+      const push = spawnSync('git', ['push', 'origin', 'HEAD'], { cwd: ROOT, stdio: 'inherit' });
       if (push.status !== 0) console.warn('[warn] git push 失败，请稍后手动推送');
     } else {
       console.log('没有需要提交的改动');
