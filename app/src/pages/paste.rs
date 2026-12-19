@@ -426,36 +426,50 @@ pub(crate) fn paste_dialog(&mut self, ctx: &egui::Context) {
                 let number = ticket.number.clone();
                 self.toast = Some(crate::tf!("号码 {number} 已锁定，不能购买", number));
             } else {
-                for ticket in &tickets {
-                    if let Some(existing) = self
-                        .draft_tickets
-                        .iter_mut()
-                        .find(|t| t.kind == ticket.kind && t.number == ticket.number)
-                    {
-                        existing.quantity = existing.quantity.saturating_add(ticket.quantity);
-                    } else {
-                        self.draft_tickets.push(ticket.clone());
-                    }
-                }
-                let total_by_kind = |kind: TicketKind| -> u32 {
-                    self.draft_tickets
-                        .iter()
-                        .filter(|ticket| ticket.kind == kind)
-                        .map(|ticket| ticket.quantity)
-                        .sum()
-                };
-                if total_by_kind(TicketKind::TwoDigit) > self.rules.limit_two {
-                    let limit = self.rules.limit_two;
-                    self.toast = Some(crate::tf!("超过本店限购数量：{limit}", limit));
-                } else if total_by_kind(TicketKind::FourDigit) > self.rules.limit_four {
-                    let limit = self.rules.limit_four;
-                    self.toast = Some(crate::tf!("超过本店限购数量：{limit}", limit));
+                let add_two: u32 = tickets
+                    .iter()
+                    .filter(|ticket| ticket.kind == TicketKind::TwoDigit)
+                    .map(|ticket| ticket.quantity)
+                    .fold(0_u32, |sum, quantity| sum.saturating_add(quantity));
+                let add_four: u32 = tickets
+                    .iter()
+                    .filter(|ticket| ticket.kind == TicketKind::FourDigit)
+                    .map(|ticket| ticket.quantity)
+                    .fold(0_u32, |sum, quantity| sum.saturating_add(quantity));
+                let limit_two = self.rules.limit_two;
+                let limit_four = self.rules.limit_four;
+                // 任一种票超过限购整批拒绝，不往草稿里写入任何号码。
+                if App::draft_add_exceeds_limit(
+                    &self.draft_tickets,
+                    TicketKind::TwoDigit,
+                    add_two,
+                    limit_two,
+                ) {
+                    self.toast = Some(crate::tf!("超过本店限购数量：{limit_two}", limit_two));
+                } else if App::draft_add_exceeds_limit(
+                    &self.draft_tickets,
+                    TicketKind::FourDigit,
+                    add_four,
+                    limit_four,
+                ) {
+                    self.toast = Some(crate::tf!("超过本店限购数量：{limit_four}", limit_four));
                 } else {
+                    for ticket in &tickets {
+                        if let Some(existing) = self
+                            .draft_tickets
+                            .iter_mut()
+                            .find(|t| t.kind == ticket.kind && t.number == ticket.number)
+                        {
+                            existing.quantity = existing.quantity.saturating_add(ticket.quantity);
+                        } else {
+                            self.draft_tickets.push(ticket.clone());
+                        }
+                    }
                     self.toast = Some(t("号码已加入订单").to_owned());
+                    self.paste_input.clear();
+                    sync_ime_host("");
+                    self.paste_open = false;
                 }
-                self.paste_input.clear();
-                sync_ime_host("");
-                self.paste_open = false;
             }
         }
     }

@@ -111,11 +111,15 @@ pub(crate) fn orders_page(&mut self, ui: &mut egui::Ui) {
                 }
             }
             if let Some(index) = view_index {
+                // 查看与修改/打印/删除确认互斥：先收起旧弹窗再开小票。
+                self.close_order_overlays();
                 self.selected_order = Some(index);
             }
             if let Some(index) = edit_index {
-                if let Some(order) = self.orders.get(index) {
-                    self.edit_tickets = order.tickets.clone();
+                let tickets = self.orders.get(index).map(|order| order.tickets.clone());
+                if let Some(tickets) = tickets {
+                    self.close_order_overlays();
+                    self.edit_tickets = tickets;
                     self.editing_order = Some(index);
                 }
             }
@@ -123,6 +127,7 @@ pub(crate) fn orders_page(&mut self, ui: &mut egui::Ui) {
                 self.request_print(index);
             }
             if let Some(index) = delete_index {
+                self.close_order_overlays();
                 self.order_delete_confirm = Some(index);
             }
             if self.filtered_orders().is_empty() {

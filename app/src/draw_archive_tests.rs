@@ -43,6 +43,65 @@ fn upsert_draw_replaces_same_period_and_sorts_newest_first() {
 }
 
 #[test]
+fn lock_draw_date_uses_selected_date() {
+    assert_eq!(draw_date_for_lock("2026-12-21 15:00"), "2026-12-21");
+    assert_eq!(draw_date_for_lock("2026-12-21 15:00:45"), "2026-12-21");
+    let fallback = draw_date_for_lock("不是时间");
+    assert_eq!(fallback.len(), 10);
+    assert_eq!(fallback.chars().filter(|c| *c == '-').count(), 2);
+}
+
+#[test]
+fn previous_period_number_decrements_keeping_width() {
+    assert_eq!(previous_period_number("第 127 期").as_deref(), Some("126"));
+    assert_eq!(previous_period_number("第 100 期").as_deref(), Some("099"));
+    assert_eq!(previous_period_number("第 0 期"), None);
+    assert_eq!(previous_period_number("无数字"), None);
+}
+
+#[test]
+fn save_draw_record_updates_edited_history_and_outbox() {
+    use rusqlite::Connection;
+    let connection = Connection::open_in_memory().unwrap();
+    crate::init_schema(&connection);
+    let mut rules = Rules::default();
+    rules.event_name = "第 101 期".to_owned();
+    rules.order_lock_at = "2026-12-21 15:00".to_owned();
+    let mut record =
+        archive_draw_with_date(&connection, &rules, "2026-12-21".to_owned()).unwrap();
+    assert_eq!(record.draw_date, "2026-12-21");
+    assert_eq!(record.lock_at, "2026-12-21 15:00");
+    // 在「查看」弹窗里键入开奖号码并锁定特别号码后再保存。
+    record.first = "1024".to_owned();
+    record.second = "8308".to_owned();
+    record.third = "2451".to_owned();
+    record.locked = vec!["12".to_owned(), "3456".to_owned()];
+    assert!(save_draw_record(&connection, &record));
+    let count: i64 = connection
+        .query_row("SELECT COUNT(*) FROM draws WHERE id = '101'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+    let (first, locked): (String, String) = connection
+        .query_row(
+            "SELECT first, locked FROM draws WHERE id = '101'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(first, "1024");
+    assert_eq!(locked, "12,3456");
+    let payload: String = connection
+        .query_row(
+            "SELECT payload FROM sync_outbox WHERE tbl = 'draws' AND pk = '101'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(payload.contains("\"first\":\"1024\""), "payload={payload}");
+    assert!(payload.contains("\"locked\":\"12,3456\""), "payload={payload}");
+}
+
+#[test]
 fn archive_draw_writes_local_and_outbox() {
     use rusqlite::Connection;
     let connection = Connection::open_in_memory().unwrap();

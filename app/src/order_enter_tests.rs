@@ -50,6 +50,23 @@ fn remark_box_text_collapses_blank_and_newlines() {
     );
 }
 
+/// 限购校验必须在写入草稿之前：等于上限允许，超过上限（哪怕只多 1 节）
+/// 直接判定超限；异常大的节数饱和计算不会溢出回绕。
+#[test]
+fn draft_add_exceeds_limit_rejects_before_adding() {
+    let tickets = vec![
+        Ticket { kind: TicketKind::TwoDigit, number: "12".to_owned(), quantity: 5 },
+        Ticket { kind: TicketKind::FourDigit, number: "1234".to_owned(), quantity: 2 },
+    ];
+    assert!(!App::draft_add_exceeds_limit(&tickets, TicketKind::TwoDigit, 5, 10));
+    assert!(App::draft_add_exceeds_limit(&tickets, TicketKind::TwoDigit, 6, 10));
+    assert!(!App::draft_add_exceeds_limit(&tickets, TicketKind::FourDigit, 8, 10));
+    assert!(App::draft_add_exceeds_limit(&tickets, TicketKind::FourDigit, 9, 10));
+    assert!(App::draft_add_exceeds_limit(&tickets, TicketKind::TwoDigit, u32::MAX, 10));
+    assert!(!App::draft_add_exceeds_limit(&[], TicketKind::FourDigit, 10, 10));
+    assert!(App::draft_add_exceeds_limit(&[], TicketKind::FourDigit, 11, 10));
+}
+
 /// 落单页键盘弹出时上方内容平滑上移：首帧只挪一小步、单调逼近目标、
 /// 不越过目标，最终收敛；目标变回 0 时平滑回落并精确归零。
 #[test]

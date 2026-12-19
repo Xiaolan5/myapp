@@ -257,3 +257,71 @@ fn page_draft_survives_rebuild_and_leaves_saved_value_alone() {
     assert_eq!(draft_seen, "10245678", "typed digits must survive repaint");
     assert_eq!(saved, "1024", "saved rules stay untouched until a save");
 }
+
+/// 点击导航栏 / 切页时调用 reset_text_focus：当场放下输入框焦点并发布新
+/// epoch，之后同一输入框不再吃键，也不会把焦点和键盘抢回来。
+#[test]
+fn reset_text_focus_drops_focus_and_insulates_from_stale_claim() {
+    let ctx = egui::Context::default();
+    let mut text = String::new();
+    focus_field(&ctx, &mut text);
+    let id = egui::Id::new("field");
+    assert!(ctx.memory(|m| m.has_focus(id)), "前提：输入框已聚焦");
+
+    let mut epoch = focus_epoch(&ctx);
+    epoch += 1;
+    reset_text_focus(&ctx, epoch);
+    assert!(!ctx.memory(|m| m.has_focus(id)), "点导航后输入框必须失焦");
+    assert_eq!(
+        focus_epoch(&ctx),
+        epoch,
+        "新 epoch 必须立即发布，旧 was-focused 标记随之失效"
+    );
+
+    frame(&ctx, &mut text, vec![text_event("9")]);
+    assert_eq!(text, "", "失焦后的输入框不再接收按键");
+    assert!(
+        !ctx.memory(|m| m.has_focus(id)),
+        "下一帧也不能自动把焦点抢回来"
+    );
+}
+
+/// 导航栏 / 抽屉的点击判定：只认落在该区域内的点击，页面内容上的点击不算。
+#[test]
+fn click_inside_only_matches_clicks_within_the_bar() {
+    let ctx = egui::Context::default();
+    let bar = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 60.0));
+    let click_at = |pos: Pos2| {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            },
+        ]
+    };
+    let run = |events: Vec<egui::Event>| {
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 400.0)));
+        raw.events = events;
+        let mut hit = false;
+        let _ = ctx.run(raw, |ctx| {
+            hit = click_inside(ctx, bar);
+        });
+        hit
+    };
+
+    // 先跑一帧空输入，让指针状态初始化。
+    let _ = run(vec![]);
+    assert!(!run(vec![]), "没有点击时不应触发");
+    assert!(run(click_at(Pos2::new(100.0, 20.0))), "点导航栏内应触发");
+    assert!(!run(click_at(Pos2::new(100.0, 200.0))), "点页面内容不触发");
+}

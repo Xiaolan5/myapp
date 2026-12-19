@@ -87,7 +87,7 @@ const BLUETOOTH_PRINTERS: &[&str] = &[
 
 /// 本机 App 版本号：与 `build.gradle.kts` 的 versionCode 保持一致，
 /// 版本检查时与线上清单的 versionCode 比较。
-const APP_VERSION_CODE: u32 = 107;
+const APP_VERSION_CODE: u32 = 108;
 /// 版本名取自 Cargo.toml，随构建自动更新。
 const APP_VERSION_NAME: &str = env!("CARGO_PKG_VERSION");
 /// 用户点过「稍后」的版本号（本机设置；sync_ 前缀避免被 persist 清理）。
@@ -3486,6 +3486,25 @@ impl App {
                 printer_device: app.printer_device.clone(),
             });
         }
+        // 桌面验证用：`--demo-winners-history` 铺一组与参考图一致的往期开奖记录
+        // （第101期～第94期），配合 `--winners-history-tab` 截列表，
+        // 或配合 `--win-detail 101` 截可编辑详情弹窗。
+        #[cfg(not(target_os = "android"))]
+        if std::env::args().any(|arg| arg == "--demo-winners-history") {
+            app.draws = demo_draw_records();
+            app.rules.order_lock_at = "2026-12-21 15:00:00".to_owned();
+            app.persisted = Some(PersistedState {
+                rules: app.rules.clone(),
+                orders: app.orders.clone(),
+                sellers: app.sellers.clone(),
+                stores: app.stores.clone(),
+                printer_device: app.printer_device.clone(),
+            });
+        }
+        #[cfg(not(target_os = "android"))]
+        if std::env::args().any(|arg| arg == "--winners-history-tab") {
+            app.winners_history_tab = true;
+        }
         // 桌面验证用：`--draw-confirm` 打开「保存开奖号码」确认弹窗。
         #[cfg(not(target_os = "android"))]
         if std::env::args().any(|arg| arg == "--draw-confirm") {
@@ -3695,6 +3714,19 @@ impl App {
         }
     }
 
+    /// 立即收起当前输入框的焦点与软键盘（切页、点导航栏时调用）。
+    fn release_text_focus(&mut self, ctx: &egui::Context) {
+        reset_text_focus(ctx, self.focus_epoch);
+    }
+
+    /// 点击导航栏 / 导航抽屉：收起输入框焦点与软键盘。哪怕点的是当前页或
+    /// 不切页的开关（二维码、语言等），键盘也不应继续停留在导航上。
+    fn dismiss_keyboard(&mut self, ctx: &egui::Context) {
+        self.focus_epoch = self.focus_epoch.wrapping_add(1);
+        reset_text_focus(ctx, self.focus_epoch);
+        ctx.request_repaint();
+    }
+
     fn set_page(&mut self, page: Page) {
         // Employee accounts cannot be navigated to the three admin-only pages,
         // even if a stale id or a dev argument asks for one.
@@ -3722,6 +3754,9 @@ impl App {
             self.full_synced = false;
             self.entry_kind = TicketKind::FourDigit;
             self.entry_number.clear();
+        }
+        if page != Page::Winners {
+            self.winners_detail = None;
         }
         self.selected_order = None;
         self.toast = None;
@@ -5336,36 +5371,49 @@ impl App {
             });
 
         if confirmed {
-            // 锁单截止时刻用服务器校准时钟生成；写入 rules 后随 settings.rules
-            // 同步上云，各端再按同一基准算剩余时间。
-            let now = self.now_seconds();
-            let value = action.resolved_value(now);
-            let mut message = action.done_message(&value);
-            let starts_new_period = lock_starts_new_period(&action);
-            if starts_new_period {
-                if let Some(db) = self.db.as_ref() {
-                    if let Some(record) = archive_draw(db, &self.rules) {
-                        upsert_draw(&mut self.draws, record);
-                    }
-                }
-                advance_period(&mut self.rules);
-                message = crate::tf!(
-                    "{}，已进入{}",
-                    message,
-                    current_period_label(&self.rules)
-                );
-            }
-            self.rules.order_lock_at = value;
-            self.toast = Some(message);
             self.lock_confirm = None;
-            // 确认框在每帧 persist() 之后才处理：这里立刻落盘并入同步队列，
-            // 不依赖下一帧（界面静止时可能不再出帧）导致规则改动没推上云。
-            self.persist();
-            if starts_new_period {
-                self.sync.wake();
-            }
+            self.apply_lock_action(&action);
         } else if cancelled || !open {
             self.lock_confirm = None;
+        }
+    }
+
+    /// 真正执行锁单 / 解锁操作：保存锁单时间会先把当期按所选锁单日期归档到
+    /// 往期记录，再开启下一期（清空开奖号码）。
+    fn apply_lock_action(&mut self, action: &LockAction) {
+        // 锁单截止时刻用服务器校准时钟生成；写入 rules 后随 settings.rules
+        // 同步上云，各端再按同一基准算剩余时间。
+        let now = self.now_seconds();
+        let value = action.resolved_value(now);
+        let mut message = action.done_message(&value);
+        let starts_new_period = lock_starts_new_period(action);
+        if starts_new_period {
+            // 先把新锁单时间写进 rules，归档的快照才带的是新时间。
+            self.rules.order_lock_at = value.clone();
+            let draw_date = draw_date_for_lock(&value);
+            if let Some(db) = self.db.as_ref() {
+                if let Some(record) = archive_draw_with_date(db, &self.rules, draw_date.clone()) {
+                    upsert_draw(&mut self.draws, record);
+                }
+            } else {
+                let record = DrawRecord::from_rules(&self.rules, draw_date);
+                upsert_draw(&mut self.draws, record);
+            }
+            advance_period(&mut self.rules);
+            message = crate::tf!(
+                "{}，已进入{}",
+                message,
+                current_period_label(&self.rules)
+            );
+        } else {
+            self.rules.order_lock_at = value;
+        }
+        self.toast = Some(message);
+        // 确认框在每帧 persist() 之后才处理：这里立刻落盘并入同步队列，
+        // 不依赖下一帧（界面静止时可能不再出帧）导致规则改动没推上云。
+        self.persist();
+        if starts_new_period {
+            self.sync.wake();
         }
     }
 
@@ -5561,6 +5609,7 @@ impl App {
                     );
                     if response.clicked() {
                         self.drawer_open = false;
+                        self.dismiss_keyboard(ctx);
                     }
                 });
         }
@@ -5866,6 +5915,11 @@ impl App {
             self.drawer_open = false;
             self.logout_confirm = true;
         }
+        // 点击抽屉任意位置（切换页面、语言、功能入口、退出登录等）都收起
+        // 输入框焦点与软键盘：点的即使是当前页或不切页的开关也一样。
+        if click_inside(ui.ctx(), whole) {
+            self.dismiss_keyboard(ui.ctx());
+        }
     }
 
     /// 侧栏头像旁的名字：显示「昵称（账号）」，例如「红姐（c003）」。
@@ -5955,7 +6009,7 @@ impl App {
         } else {
             (12, 0)
         };
-        Frame::new()
+        let bar = Frame::new()
             .fill(SURFACE)
             .inner_margin(Margin {
                 left: pad_side,
@@ -6005,6 +6059,11 @@ impl App {
                     },
                 );
             });
+        // 顶栏（导航栏）任意位置被点击：收起输入框焦点与软键盘。顶栏里没有
+        // 输入框，所以哪怕只是点了标题 / 菜单键 / 退出登录，键盘也该消失。
+        if click_inside(ui.ctx(), bar.response.rect) {
+            self.dismiss_keyboard(ui.ctx());
+        }
         // 顶栏与内容之间的一条极淡分隔线，给页面一个清晰的视觉起点。
         // 落单记录参考图是整页纯白、没有这条线。
         if self.page != Page::Orders && self.page != Page::WinningTickets {
@@ -6601,6 +6660,26 @@ impl App {
         self.set_two_digit_quantity(number, quantity);
     }
 
+    /// 当前草稿某一票种已占用的总节数（饱和求和，避免异常大数溢出）。
+    fn draft_total_of_kind(tickets: &[Ticket], kind: TicketKind) -> u32 {
+        tickets
+            .iter()
+            .filter(|ticket| ticket.kind == kind)
+            .map(|ticket| ticket.quantity)
+            .fold(0_u32, |sum, quantity| sum.saturating_add(quantity))
+    }
+
+    /// 再给某一票种追加 `quantity` 节后，是否会超过本店限购上限。
+    /// 必须在写入草稿之前调用：超限的号码不应出现在落单页面。
+    fn draft_add_exceeds_limit(
+        tickets: &[Ticket],
+        kind: TicketKind,
+        quantity: u32,
+        limit: u32,
+    ) -> bool {
+        Self::draft_total_of_kind(tickets, kind).saturating_add(quantity) > limit
+    }
+
     /// 「输入全单」下方输入行提交：2 位数写入号码表，4 位数加入号码 chip。
     fn add_full_entry_ticket(&mut self) {
         let (number, quantity) = match parse_ticket_entry(&self.entry_number, self.entry_kind) {
@@ -6622,6 +6701,11 @@ impl App {
             TicketKind::TwoDigit => self.rules.limit_two,
             TicketKind::FourDigit => self.rules.limit_four,
         };
+        // 先校验限购再写草稿：超出的号码直接提示，不留在订单页面里。
+        if Self::draft_add_exceeds_limit(&self.draft_tickets, self.entry_kind, quantity, limit) {
+            self.toast = Some(crate::tf!("超过本店限购数量：{limit}", limit));
+            return;
+        }
         match self.entry_kind {
             TicketKind::TwoDigit => {
                 let index = number.parse::<usize>().unwrap_or(0).min(99);
@@ -6637,17 +6721,6 @@ impl App {
                 let next = current.saturating_add(quantity);
                 self.full_grid[index] = next.to_string();
                 self.set_two_digit_quantity(&number, next);
-                let total_by_kind: u32 = self
-                    .draft_tickets
-                    .iter()
-                    .filter(|ticket| ticket.kind == TicketKind::TwoDigit)
-                    .map(|ticket| ticket.quantity)
-                    .sum();
-                if total_by_kind > limit {
-                    self.toast = Some(crate::tf!("超过本店限购数量：{limit}", limit));
-                } else {
-                    self.toast = Some(t("号码已加入订单").to_owned());
-                }
             }
             TicketKind::FourDigit => {
                 if let Some(existing) = self
@@ -6663,19 +6736,9 @@ impl App {
                         quantity,
                     });
                 }
-                let total_by_kind: u32 = self
-                    .draft_tickets
-                    .iter()
-                    .filter(|ticket| ticket.kind == self.entry_kind)
-                    .map(|ticket| ticket.quantity)
-                    .sum();
-                if total_by_kind > limit {
-                    self.toast = Some(crate::tf!("超过本店限购数量：{limit}", limit));
-                } else {
-                    self.toast = Some(t("号码已加入订单").to_owned());
-                }
             }
         }
+        self.toast = Some(t("号码已加入订单").to_owned());
         self.entry_number.clear();
         sync_ime_host("");
     }
@@ -6696,6 +6759,15 @@ impl App {
             self.toast = Some(crate::tf!("号码 {number} 已锁定，不能购买", number));
             return;
         }
+        let limit = match self.entry_kind {
+            TicketKind::TwoDigit => self.rules.limit_two,
+            TicketKind::FourDigit => self.rules.limit_four,
+        };
+        // 先校验限购再写入草稿：超出的号码不显示在落单页面，只提示。
+        if Self::draft_add_exceeds_limit(&self.draft_tickets, self.entry_kind, quantity, limit) {
+            self.toast = Some(crate::tf!("超过本店限购数量：{limit}", limit));
+            return;
+        }
         if let Some(existing) = self
             .draft_tickets
             .iter_mut()
@@ -6709,21 +6781,7 @@ impl App {
                 quantity,
             });
         }
-        let total_by_kind: u32 = self
-            .draft_tickets
-            .iter()
-            .filter(|ticket| ticket.kind == self.entry_kind)
-            .map(|ticket| ticket.quantity)
-            .sum();
-        let limit = match self.entry_kind {
-            TicketKind::TwoDigit => self.rules.limit_two,
-            TicketKind::FourDigit => self.rules.limit_four,
-        };
-        if total_by_kind > limit {
-            self.toast = Some(crate::tf!("超过本店限购数量：{limit}", limit));
-        } else {
-            self.toast = Some(t("号码已加入订单").to_owned());
-        }
+        self.toast = Some(t("号码已加入订单").to_owned());
         self.entry_number.clear();
         // The hidden EditText is the IME's source of truth. Leaving the old
         // number there makes the next keystroke report "<old><new>" as a whole
@@ -6858,8 +6916,20 @@ impl App {
         }
     }
 
+    /// 落单记录里的弹窗（查看小票 / 修改落单 / 打印预览 / 删除确认 / 未连接
+    /// 打印机提示）互斥：同一时刻只允许存在一个。打开任意一个之前先收起其余
+    /// 几个，避免「修改」没关又点「查看」时两个弹窗叠在一起。
+    fn close_order_overlays(&mut self) {
+        self.selected_order = None;
+        self.editing_order = None;
+        self.print_order = None;
+        self.order_delete_confirm = None;
+        self.print_connect_confirm = false;
+    }
+
     /// 落单记录点「打印」：已连接打印设备才打开预览；否则弹确认框引导去连接。
     fn request_print(&mut self, index: usize) {
+        self.close_order_overlays();
         if printer_ready(&self.printer_device) {
             self.print_order = Some(index);
         } else {
@@ -9285,13 +9355,11 @@ fn upsert_draw(draws: &mut Vec<DrawRecord>, record: DrawRecord) {
     draws.sort_by(|a, b| b.draw_date.cmp(&a.draw_date).then(b.id.cmp(&a.id)));
 }
 
-/// 归档一期开奖记录：写本地 draws 表 + 入同步 outbox + 记本地版本。
+/// 写入一期开奖记录到本地 draws 表并加入同步 outbox（同期号覆盖）。
 /// 与账号体系一样是增量写，不进 `persist()` 的全量重写。
-/// 同期号再次归档会覆盖（LWW 依赖 `now` 递增）。
-fn archive_draw(connection: &Connection, rules: &Rules) -> Option<DrawRecord> {
-    let record = DrawRecord::from_rules(rules, local_date_string());
+fn save_draw_record(connection: &Connection, record: &DrawRecord) -> bool {
     if record.id.is_empty() {
-        return None;
+        return false;
     }
     // 与 persist() 一样用服务端校准过的时钟：多设备 LWW 判定才不会被本机偏差带歪。
     let now = sync::stamp_ms(connection);
@@ -9331,7 +9399,38 @@ fn archive_draw(connection: &Connection, rules: &Rules) -> Option<DrawRecord> {
         params![record.id, payload.to_string(), now],
     );
     sync::note_local_version(connection, "draws", &record.id, now);
-    Some(record)
+    true
+}
+
+/// 归档一期开奖记录到指定开奖日期。
+fn archive_draw_with_date(
+    connection: &Connection,
+    rules: &Rules,
+    draw_date: String,
+) -> Option<DrawRecord> {
+    let record = DrawRecord::from_rules(rules, draw_date);
+    if save_draw_record(connection, &record) {
+        Some(record)
+    } else {
+        None
+    }
+}
+
+/// 归档一期开奖记录时使用的开奖日期：优先取锁单时间里的日期部分
+/// （如 `2026-12-21 15:00` → `2026-12-21`），无法识别时退回今天。
+fn draw_date_for_lock(value: &str) -> String {
+    value
+        .split_whitespace()
+        .next()
+        .filter(|date| parse_lock_datetime(&format!("{date} 00:00")).is_some())
+        .map(str::to_owned)
+        .unwrap_or_else(local_date_string)
+}
+
+/// 归档一期开奖记录：写本地 draws 表 + 入同步 outbox + 记本地版本。
+/// 同期号再次归档会覆盖（LWW 依赖 `now` 递增）。
+fn archive_draw(connection: &Connection, rules: &Rules) -> Option<DrawRecord> {
+    archive_draw_with_date(connection, rules, local_date_string())
 }
 
 /// Billete prize for one drawn number; shared by the App method and the
@@ -9594,15 +9693,7 @@ impl eframe::App for App {
             // Drop the caret and hide the soft keyboard as soon as the page
             // changes, and publish the new focus epoch so every field forgets
             // that it used to be focused.
-            ctx.memory_mut(|m| m.stop_text_input());
-            ctx.output_mut(|o| o.ime = None);
-            let epoch = self.focus_epoch;
-            ctx.data_mut(|d| {
-                d.insert_temp(focus_epoch_id(), epoch);
-                d.remove::<egui::Id>(sticky_claim_id());
-            });
-            #[cfg(target_os = "android")]
-            ime::force_hide();
+            self.release_text_focus(ctx);
         }
         // Only one field may reclaim focus per frame; reset the claim each frame.
         ctx.data_mut(|d| d.remove::<egui::Id>(sticky_claim_id()));
@@ -9629,10 +9720,11 @@ impl eframe::App for App {
             let orders_full_bleed =
                 self.page == Page::Orders || self.page == Page::WinningTickets;
             let redeem_white = self.page == Page::Redeem;
+            let winners_white = self.page == Page::Winners;
             egui::CentralPanel::default()
                 .frame(
                     Frame::new()
-                        .fill(if orders_full_bleed || redeem_white {
+                        .fill(if orders_full_bleed || redeem_white || winners_white {
                             SURFACE
                         } else {
                             BG
@@ -9712,16 +9804,8 @@ impl eframe::App for App {
             self.edit_order_window(ctx);
             self.user_edit_window(ctx);
             self.winning_detail_window(ctx);
-            // 往期开奖详情只读抽屉（需要 Page::Winners 下点击「查看」打开）。
-            if let Some(id) = self.winners_detail.clone() {
-                if let Some(draw) = self.draws.iter().find(|d| d.id == id).cloned() {
-                    if draw_winners_detail(ctx, &draw) {
-                        self.winners_detail = None;
-                    }
-                } else {
-                    self.winners_detail = None;
-                }
-            }
+            // 往期开奖详情的编辑弹窗：点击「查看」打开，可改中奖号码与锁特别号码。
+            self.winners_detail_window(ctx);
             self.persist();
         } else {
             self.keyboard_gap(ctx);
@@ -9751,6 +9835,13 @@ impl eframe::App for App {
         self.language_window(ctx);
         self.handle_screenshot(ctx);
 
+        // 本帧内点击导航栏 / 切页等发起的焦点重置：当帧立即收键盘，不等下一帧
+        // （页面不变时 egui 可能不再自动出帧，键盘就会一直悬着）。
+        if std::mem::take(&mut self.pending_focus_reset) {
+            self.release_text_focus(ctx);
+            ctx.request_repaint();
+        }
+
         #[cfg(target_os = "android")]
         {
             ime::end_frame();
@@ -9769,6 +9860,31 @@ impl eframe::App for App {
 #[cfg(not(target_os = "android"))]
 /// 中奖单子页桌面截图演示数据：单号/金额对照参考图，号码按默认开奖号码
 /// （1024 / 8308 / 2451）构造，确保每笔都能算出中奖金额。
+#[cfg(not(target_os = "android"))]
+fn demo_draw_records() -> Vec<DrawRecord> {
+    let record = |id: &str, date: &str, first: &str, second: &str, third: &str, locked: Vec<&str>| DrawRecord {
+        id: id.to_owned(),
+        draw_date: date.to_owned(),
+        limit_two: 2000,
+        limit_four: 20,
+        lock_at: format!("{date} 15:00:00"),
+        first: first.to_owned(),
+        second: second.to_owned(),
+        third: third.to_owned(),
+        locked: locked.into_iter().map(str::to_owned).collect(),
+    };
+    vec![
+        record("101", "2026-12-21", "", "", "", vec![]),
+        record("100", "2026-12-16", "7124", "3577", "4935", vec!["12", "3456"]),
+        record("99", "2026-12-13", "1024", "8308", "2451", vec![]),
+        record("98", "2026-12-10", "2210", "4421", "6632", vec![]),
+        record("97", "2026-12-06", "3315", "5527", "7738", vec![]),
+        record("96", "2026-12-04", "4401", "6602", "8803", vec![]),
+        record("95", "2026-12-02", "5511", "7712", "9913", vec![]),
+        record("94", "2026-11-29", "6621", "8822", "1023", vec![]),
+    ]
+}
+
 fn demo_winning_rows() -> Vec<Order> {
     let four = |number: &str, quantity: u32| Ticket {
         kind: TicketKind::FourDigit,
@@ -10802,6 +10918,29 @@ fn sticky_claim_id() -> egui::Id {
 
 fn focus_epoch(ctx: &egui::Context) -> u64 {
     ctx.data(|d| d.get_temp::<u64>(focus_epoch_id()).unwrap_or(0))
+}
+
+/// 清掉当前输入框焦点并把新的 focus epoch 发布到 egui 数据：旧输入框的
+/// was-focused 标记随 epoch 失效，不会在下一帧把焦点和软键盘抢回来。
+fn reset_text_focus(ctx: &egui::Context, epoch: u64) {
+    ctx.memory_mut(|m| m.stop_text_input());
+    ctx.output_mut(|o| o.ime = None);
+    ctx.data_mut(|d| {
+        d.insert_temp(focus_epoch_id(), epoch);
+        d.remove::<egui::Id>(sticky_claim_id());
+    });
+    #[cfg(target_os = "android")]
+    ime::force_hide();
+}
+
+/// 本帧的指针点击是否落在 `area` 里（导航栏 / 抽屉识别点击用）。
+fn click_inside(ctx: &egui::Context, area: Rect) -> bool {
+    ctx.input(|i| {
+        i.pointer.any_click()
+            && i.pointer
+                .interact_pos()
+                .map_or(false, |pos| area.contains(pos))
+    })
 }
 
 /// Diagnostic sink for the soft-keyboard path; `adb logcat -s sanbiao` shows it.
@@ -12427,6 +12566,22 @@ fn advance_period(rules: &mut Rules) {
     rules.drawn_first.clear();
     rules.drawn_second.clear();
     rules.drawn_third.clear();
+}
+
+/// 上一期的期号（用于判断往期记录是不是当前刚锁定的那一期）。
+fn previous_period_number(event_name: &str) -> Option<String> {
+    let start = event_name
+        .char_indices()
+        .find(|(_, c)| c.is_ascii_digit())
+        .map(|(index, _)| index)?;
+    let width = event_name[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .count();
+    let end = start + width;
+    let current: u64 = event_name[start..end].parse().ok()?;
+    let previous = current.checked_sub(1)?;
+    Some(format!("{:0width$}", previous, width = width))
 }
 
 /// 下一期的事件名：把第一段数字 +1，保留前后缀与数字宽度，
@@ -14252,7 +14407,7 @@ fn weekday_sunday0(year: i64, month: u32, day: u32) -> i64 {
     (days_from_civil((year, month, day)) + 4).rem_euclid(7)
 }
 
-/// 点击日期 / 时间字段的样式：白底描边圆角框，右侧下拉箭头，显示已选值。
+/// 点击日期 / 时间字段的样式：白底圆角描边，右侧下拉箭头，显示已选值。
 fn lock_picker_field(
     ui: &mut egui::Ui,
     value: &str,
@@ -14261,31 +14416,42 @@ fn lock_picker_field(
     height: f32,
 ) -> bool {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
-    let fill = if response.hovered() {
-        Color32::from_rgb(247, 249, 252)
+    let hovered = response.hovered();
+    let fill = if hovered {
+        Color32::from_rgb(240, 247, 255)
     } else {
         Color32::WHITE
     };
-    let stroke = if response.hovered() {
-        Stroke::new(1.0_f32, USER_BLUE.gamma_multiply(0.75))
+    let stroke = if hovered {
+        Stroke::new(1.2_f32, USER_BLUE)
     } else {
-        Stroke::new(1.0_f32, BORDER)
+        Stroke::new(1.0_f32, Color32::from_rgb(205, 214, 226))
     };
     ui.painter()
-        .rect(rect, 5.0, fill, stroke, egui::StrokeKind::Inside);
+        .rect(rect, 8.0, fill, stroke, egui::StrokeKind::Inside);
     let empty = value.is_empty();
     let text = if empty { placeholder } else { value };
     let color = if empty { MUTED } else { INK };
-    ui.painter().text(
-        Pos2::new(rect.min.x + 11.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        text,
-        FontId::monospace(14.0),
+    // 文字区给右侧箭头留出固定位置；放不下时（窄屏或字体偏宽）自动缩字号，
+    // 保证 "2026-12-21" / "15:00:00" 完整显示、不压到箭头上。
+    let text_max = (width - 10.0 - 24.0).max(12.0);
+    let mut size = 14.0_f32;
+    let galley = loop {
+        let galley =
+            ui.fonts(|f| f.layout_no_wrap(text.to_owned(), FontId::monospace(size), color));
+        if galley.size().x <= text_max || size <= 9.0 {
+            break galley;
+        }
+        size -= 0.5;
+    };
+    ui.painter().galley(
+        Pos2::new(rect.min.x + 10.0, rect.center().y - galley.size().y * 0.5),
+        galley,
         color,
     );
-    let cx = rect.max.x - 16.0;
+    let cx = rect.max.x - 15.0;
     let cy = rect.center().y;
-    let arrow = Stroke::new(1.4_f32, MUTED);
+    let arrow = Stroke::new(1.5_f32, Color32::from_rgb(120, 136, 158));
     ui.painter()
         .line_segment([Pos2::new(cx - 4.0, cy - 2.0), Pos2::new(cx, cy + 2.5)], arrow);
     ui.painter()
@@ -14297,157 +14463,6 @@ fn lock_picker_field(
 
 /// 画日期 / 时间弹窗。返回 `Some((1, "YYYY-MM-DD"))` 或 `Some((2, "HH:MM"))`
 /// 表示点了「确定」，取消、点遮罩或按 Esc 返回 `None`。
-/// 往期开奖详情只读抽屉：遮罩 + 白色卡片，X / 点遮罩 / Esc 关闭。
-/// 返回 true 表示本帧请求关闭。
-fn draw_winners_detail(ctx: &egui::Context, draw: &DrawRecord) -> bool {
-    let screen = ctx.screen_rect();
-    let scrim_clicked = egui::Area::new(egui::Id::new("win_detail_scrim"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(screen.min)
-        .show(ctx, |ui| {
-            let response = ui.allocate_rect(screen, Sense::click());
-            ui.painter()
-                .rect_filled(screen, 0.0, Color32::from_black_alpha(140));
-            response.clicked()
-        })
-        .inner;
-
-    let mut close = scrim_clicked || ctx.input(|i| i.key_pressed(egui::Key::Escape));
-    let scale = (screen.width() / 500.0).min(screen.height() / 1100.0);
-    let px = |v: f32| v * scale;
-    let card = Rect::from_center_size(
-        screen.center(),
-        Vec2::new(px(410.0), px(940.0)),
-    );
-    egui::Area::new(egui::Id::new("win_detail_card"))
-        .order(egui::Order::Tooltip)
-        .fixed_pos(card.min)
-        .show(ctx, |ui| {
-            let (whole, _) = ui.allocate_exact_size(card.size(), Sense::click());
-            let painter = ui.painter().clone();
-            painter.rect_filled(whole, px(8.0), SURFACE);
-            let at = |x: f32, y: f32| Pos2::new(card.min.x + px(x), card.min.y + px(y));
-            let font = |size: f32| FontId::proportional(size * scale);
-
-            // 右上角关闭 X
-            let close_rect = Rect::from_min_size(at(352.0, 26.0), Vec2::new(px(34.0), px(34.0)));
-            if ui
-                .interact(close_rect, ui.id().with("win_detail_close"), Sense::click())
-                .clicked()
-            {
-                close = true;
-            }
-            painter.text(
-                close_rect.center(),
-                Align2::CENTER_CENTER,
-                "×",
-                font(26.0),
-                INK,
-            );
-
-            // 2 位数 / 4 位数限制
-            let label_y = 78.0_f32;
-            painter.text(at(24.0, label_y), Align2::LEFT_TOP, t("2位数限制"), font(13.0), MUTED);
-            painter.text(at(214.0, label_y), Align2::LEFT_TOP, t("4 位数限制"), font(13.0), MUTED);
-            painter.text(
-                at(24.0, label_y + 22.0),
-                Align2::LEFT_TOP,
-                draw.limit_two.to_string(),
-                font(19.0),
-                INK,
-            );
-            painter.text(
-                at(214.0, label_y + 22.0),
-                Align2::LEFT_TOP,
-                draw.limit_four.to_string(),
-                font(19.0),
-                INK,
-            );
-            for x in [24.0_f32, 214.0_f32] {
-                painter.line_segment(
-                    [at(x, label_y + 50.0), at(x + 166.0, label_y + 50.0)],
-                    Stroke::new(1.0_f32, BORDER),
-                );
-            }
-
-            // 锁单时间
-            let lock_y = 158.0_f32;
-            painter.text(at(24.0, lock_y), Align2::LEFT_TOP, t("锁单时间:"), font(16.0), INK);
-            let field_y = lock_y + 28.0;
-            let (date_text, time_text) = match draw.lock_at.split_once(' ') {
-                Some((d, t)) => (d.to_owned(), t.to_owned()),
-                None => (draw.lock_at.clone(), String::new()),
-            };
-            let draw_field = |x: f32, w: f32, text: &str| {
-                let r = Rect::from_min_size(at(x, field_y), Vec2::new(px(w), px(44.0)));
-                painter.rect_filled(r, px(5.0), SURFACE);
-                painter.rect_stroke(r, px(5.0), Stroke::new(1.0_f32, BORDER), egui::StrokeKind::Outside);
-                painter.text(r.center(), Align2::CENTER_CENTER, text, font(15.0), INK);
-            };
-            draw_field(24.0, 168.0, &date_text);
-            draw_field(200.0, 92.0, &time_text);
-            let confirm_rect = Rect::from_min_size(at(300.0, field_y), Vec2::new(px(78.0), px(44.0)));
-            painter.rect_filled(confirm_rect, px(5.0), BLUE);
-            painter.text(confirm_rect.center(), Align2::CENTER_CENTER, t("确认"), font(14.0), Color32::WHITE);
-
-            // 中奖号码 (nacional)
-            let prize_y = 250.0_f32;
-            painter.text(
-                at(24.0, prize_y),
-                Align2::LEFT_TOP,
-                t("中奖号码: (nacional)"),
-                font(17.0),
-                CORAL,
-            );
-            let table_top = prize_y + 32.0;
-            let col_w = 118.0_f32;
-            let row_h = 44.0_f32;
-            let table_left = 24.0_f32;
-            for (col, label) in [t("一标"), t("二标"), t("三标")].iter().enumerate() {
-                let cell = Rect::from_min_size(
-                    at(table_left + col as f32 * col_w, table_top),
-                    Vec2::new(px(col_w), px(row_h)),
-                );
-                painter.rect_filled(cell, 0.0, CARD_BLUE);
-                painter.rect_stroke(cell, 0.0, Stroke::new(1.0_f32, BORDER), egui::StrokeKind::Outside);
-                painter.text(cell.center(), Align2::CENTER_CENTER, *label, font(15.0), INK);
-            }
-            let values = [&draw.first, &draw.second, &draw.third];
-            for (col, value) in values.iter().enumerate() {
-                let cell = Rect::from_min_size(
-                    at(table_left + col as f32 * col_w, table_top + row_h),
-                    Vec2::new(px(col_w), px(row_h)),
-                );
-                painter.rect_filled(cell, 0.0, SURFACE);
-                painter.rect_stroke(cell, 0.0, Stroke::new(1.0_f32, BORDER), egui::StrokeKind::Outside);
-                painter.text(cell.center(), Align2::CENTER_CENTER, value, font(16.0), INK);
-            }
-            let prize_confirm = Rect::from_min_size(
-                at(300.0, table_top + row_h * 2.0 + 10.0),
-                Vec2::new(px(78.0), px(44.0)),
-            );
-            painter.rect_filled(prize_confirm, px(5.0), BLUE);
-            painter.text(prize_confirm.center(), Align2::CENTER_CENTER, t("确认"), font(14.0), Color32::WHITE);
-
-            // 锁特别号码
-            let locked_y = table_top + row_h * 2.0 + 84.0;
-            painter.text(at(24.0, locked_y), Align2::LEFT_TOP, t("锁特别号码:"), font(16.0), INK);
-            let plus_rect = Rect::from_min_size(at(300.0, locked_y - 4.0), Vec2::new(px(78.0), px(44.0)));
-            painter.rect_filled(plus_rect, px(5.0), BLUE);
-            painter.text(plus_rect.center(), Align2::CENTER_CENTER, "+", font(24.0), Color32::WHITE);
-            for (row, number) in draw.locked.iter().enumerate() {
-                painter.text(
-                    at(30.0, locked_y + 40.0 + row as f32 * 30.0),
-                    Align2::LEFT_TOP,
-                    number,
-                    font(15.0),
-                    INK,
-                );
-            }
-        });
-    close
-}
-
 fn draw_lock_picker(ctx: &egui::Context, state: &mut LockPickerState) -> Option<(u8, String)> {
     if state.open == 0 {
         return None;
