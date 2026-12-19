@@ -5576,7 +5576,8 @@ impl App {
             .inner_margin(Margin {
                 left: 12,
                 right: 12,
-                top: 8,
+                // 页头整体下移一点，避免标题/按钮贴着屏幕顶部（手机上尤其明显）。
+                top: if mobile { 20 } else { 14 },
                 bottom: 10,
             })
             .show(ui, |ui| {
@@ -9104,9 +9105,9 @@ impl eframe::App for App {
                         .inner_margin(if orders_full_bleed {
                             Margin::same(0)
                         } else if mobile {
-                            Margin::symmetric(14, 10)
+                            Margin::symmetric(14, 16)
                         } else {
-                            Margin::symmetric(22, 18)
+                            Margin::symmetric(22, 20)
                         }),
                 )
                 .show(ctx, |ui| {
