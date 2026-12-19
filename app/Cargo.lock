@@ -2121,7 +2121,7 @@ dependencies = [
 
 [[package]]
 name = "sanbiao-lite"
-version = "0.11.32"
+version = "0.11.33"
 dependencies = [
  "arboard",
  "eframe",
