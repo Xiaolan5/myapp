@@ -12235,6 +12235,20 @@ pub(crate) fn normalize_summary_seller(roster: &[Seller], store: &str, seller: &
     }
 }
 
+/// 用户明确切换了店铺下拉（包括从具体门店切回「所有店铺」）时，把销售员 /
+/// 人员筛选一律重置为默认的「全部」项。否则先选了某位销售员再切回所有店铺，
+/// 筛选仍停留在那个人身上，页面看起来就只剩一个销售员的数据。
+pub(crate) fn reset_choice_on_store_change(
+    store_before: &str,
+    store_after: &str,
+    choice: &mut String,
+    all_label: &str,
+) {
+    if store_before != store_after {
+        *choice = all_label.to_owned();
+    }
+}
+
 /// 汇总页顶部各表共用的合计数据。
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct SummaryTotals {

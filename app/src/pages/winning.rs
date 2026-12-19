@@ -116,9 +116,14 @@ pub(crate) fn winning_tickets_page(&mut self, ui: &mut egui::Ui) {
         s,
     );
     if self.winning_store != store_before {
-        let (_, chosen) =
-            winning_scope_choice(&roster, &self.winning_store, &self.winning_scope);
-        self.winning_scope = chosen;
+        // 切店（含切回「所有店铺」）后人员回到「团体汇总」，避免停留在某位
+        // 销售员身上导致切回所有店铺时只显示一个人的中奖单。
+        reset_choice_on_store_change(
+            &store_before,
+            &self.winning_store,
+            &mut self.winning_scope,
+            "团体汇总",
+        );
     }
     // 人员下拉：只列当前店铺的销售员；选中具体人员时左侧店铺跟随到其门店。
     let (scope_options, chosen_scope) =

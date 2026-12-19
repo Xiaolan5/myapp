@@ -277,6 +277,27 @@ fn winning_store_follows_selected_person() {
 }
 
 #[test]
+fn winning_store_switch_back_to_all_resets_scope_to_group() {
+    let roster = test_roster();
+    let mut store = "所有店铺".to_owned();
+    // 选人后店铺自动跟随到其门店。
+    let mut scope = "红姐".to_owned();
+    store = winning_store_for_scope(&roster, &scope, &store);
+    assert_eq!(store, "中心店");
+    // 再点回「所有店铺」：人员必须回到团体汇总，下拉恢复全部销售员。
+    reset_choice_on_store_change(&store, "所有店铺", &mut scope, "团体汇总");
+    store = "所有店铺".to_owned();
+    assert_eq!(scope, "团体汇总", "切回所有店铺后人员回到团体汇总");
+    let (options, chosen) = winning_scope_choice(&roster, &store, &scope);
+    assert_eq!(options, vec!["团体汇总", "红姐", "测试员工", "admin"]);
+    assert_eq!(chosen, "团体汇总");
+    // 店铺没变时保留已选人员。
+    let mut scope = "红姐".to_owned();
+    reset_choice_on_store_change("中心店", "中心店", &mut scope, "团体汇总");
+    assert_eq!(scope, "红姐");
+}
+
+#[test]
 fn winning_list_follows_store_and_seller_filters() {
     let rules = Rules::default();
     let roster = test_roster();

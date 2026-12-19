@@ -336,6 +336,65 @@ fn summary_store_change_resets_seller_from_other_store() {
 }
 
 #[test]
+fn summary_store_switch_back_to_all_restores_every_seller() {
+    let roster = vec![
+        Seller {
+            name: "红姐".to_owned(),
+            store: "中心店".to_owned(),
+            commission_rate: 0.2,
+            active: true,
+        },
+        Seller {
+            name: "测试员工".to_owned(),
+            store: "老街店".to_owned(),
+            commission_rate: 0.15,
+            active: true,
+        },
+        Seller {
+            name: "admin".to_owned(),
+            store: "中心店".to_owned(),
+            commission_rate: 0.05,
+            active: true,
+        },
+    ];
+    let names_for = |store: &str, seller: &str| -> (Vec<String>, String) {
+        let mut current = seller.to_owned();
+        normalize_summary_seller(&roster, store, &mut current);
+        let all: Vec<String> = roster
+            .iter()
+            .filter(|entry| store == "所有店铺" || entry.store == store)
+            .map(|entry| entry.name.clone())
+            .collect();
+        summary_seller_choice(None, all, &current)
+    };
+    // 先切到中心店并选中红姐。
+    let mut seller = "红姐".to_owned();
+    let mut store = "所有店铺".to_owned();
+    reset_choice_on_store_change(&store, "中心店", &mut seller, "全部销售员");
+    store = "中心店".to_owned();
+    assert_eq!(seller, "全部销售员", "切店后销售员回到全部销售员");
+    seller = "红姐".to_owned();
+    let (options, chosen) = names_for(&store, &seller);
+    assert_eq!(chosen, "红姐");
+    assert_eq!(options, vec!["全部销售员", "红姐", "admin"]);
+    // 再点回「所有店铺」：不能还停留在红姐身上，必须恢复全部销售员选项。
+    reset_choice_on_store_change(&store, "所有店铺", &mut seller, "全部销售员");
+    store = "所有店铺".to_owned();
+    assert_eq!(seller, "全部销售员", "切回所有店铺必须回到全部销售员");
+    let (options, chosen) = names_for(&store, &seller);
+    assert_eq!(chosen, "全部销售员");
+    assert_eq!(
+        options,
+        vec!["全部销售员", "红姐", "测试员工", "admin"],
+        "所有店铺时销售员下拉必须列出全部销售员"
+    );
+    // 店铺没变时不会误重置用户已选的人。
+    let mut seller = "红姐".to_owned();
+    reset_choice_on_store_change("中心店", "中心店", &mut seller, "全部销售员");
+    assert_eq!(seller, "红姐");
+}
+
+#[test]
 fn summary_commissions_follow_each_sellers_rate() {
     let roster = vec![
         Seller {

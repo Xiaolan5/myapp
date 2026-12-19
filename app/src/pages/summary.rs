@@ -445,9 +445,9 @@ pub(crate) fn summary_filters(&mut self, ui: &mut egui::Ui) {
     ui.add_space(8.0);
     let half = (full - gap) * 0.5;
     let store_dim = self.summary_store == "所有店铺";
-    let seller_dim = self.summary_seller == "全部销售员";
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
+        let store_before = self.summary_store.clone();
         select_field(
             ui,
             "summary_store",
@@ -456,6 +456,15 @@ pub(crate) fn summary_filters(&mut self, ui: &mut egui::Ui) {
             &stores,
             store_dim,
         );
+        // 切店（含切回「所有店铺」）后销售员回到「全部销售员」，避免停留在
+        // 某个人身上导致切回所有店铺时只剩一个销售员。
+        reset_choice_on_store_change(
+            &store_before,
+            &self.summary_store,
+            &mut self.summary_seller,
+            "全部销售员",
+        );
+        let seller_dim = self.summary_seller == "全部销售员";
         select_field(
             ui,
             "summary_seller",
