@@ -76,9 +76,6 @@ const WD_PURPLE: Color32 = Color32::from_rgb(151, 39, 168);
 const WD_PINK: Color32 = Color32::from_rgb(248, 200, 208);
 const WD_DIVIDER: Color32 = Color32::from_rgb(224, 224, 224);
 
-/// 新建员工账号时的默认密码；登录后若仍在使用它，会被强制要求修改。
-const DEFAULT_PASSWORD: &str = "123456";
-
 /// 可选的蓝牙打印设备（界面演示列表；真实配对在系统蓝牙里完成）。
 const BLUETOOTH_PRINTERS: &[&str] = &[
     "POS-58 蓝牙打印机",
@@ -89,7 +86,7 @@ const BLUETOOTH_PRINTERS: &[&str] = &[
 
 /// 本机 App 版本号：与 `build.gradle.kts` 的 versionCode 保持一致，
 /// 版本检查时与线上清单的 versionCode 比较。
-const APP_VERSION_CODE: u32 = 95;
+const APP_VERSION_CODE: u32 = 96;
 /// 版本名取自 Cargo.toml，随构建自动更新。
 const APP_VERSION_NAME: &str = env!("CARGO_PKG_VERSION");
 /// 用户点过「稍后」的版本号（本机设置；sync_ 前缀避免被 persist 清理）。
@@ -2206,8 +2203,6 @@ struct App {
     auth_error: Option<String>,
     /// 正在等服务器返回登录校验结果；期间禁用按钮，避免重复提交。
     auth_pending: bool,
-    /// 用默认密码 123456 登录后置真：必须先改密码，不能进入其它页面。
-    must_change_password: bool,
     /// 后台登录校验线程的结果接收端（ureq 阻塞，不能在 UI 线程调用）。
     login_rx: Option<Receiver<sync::LoginOutcome>>,
     /// 截图 harness 用 --login 预填并自动校验，成功后跳回 --page 指定页。
@@ -3000,7 +2995,6 @@ impl App {
             auth_password: harness_login.as_ref().map(|(_, p)| p.clone()).unwrap_or_default(),
             auth_error: None,
             auth_pending: false,
-            must_change_password: false,
             login_rx: None,
             harness_page: harness_login.as_ref().map(|_| initial_page),
             readonly_reason: None,
@@ -3326,14 +3320,11 @@ impl App {
             app.update_checked = true;
             app.open_version_window();
         }
-        // 桌面验证用：`--must-change-password` 展示默认密码强制改密弹窗；
-        // `--dead-letter-window` 打开死信明细弹窗；`--export-backup` 启动即导出一次备份。
+        // 桌面验证用：`--dead-letter-window` 打开死信明细弹窗；
+        // `--export-backup` 启动即导出一次备份。
         #[cfg(not(target_os = "android"))]
         if app.screenshot_path.is_some() {
             let has = |flag: &str| std::env::args().any(|arg| arg == flag);
-            if has("--must-change-password") {
-                app.must_change_password = true;
-            }
             if has("--dead-letter-window") {
                 app.dead_letters = sync::dead_letters(&database_path());
                 app.dead_letter_window = true;
@@ -3453,13 +3444,6 @@ impl App {
         // Employee accounts cannot be navigated to the three admin-only pages,
         // even if a stale id or a dev argument asks for one.
         if !page.allowed(self.current_role()) {
-            return;
-        }
-        // 还在用默认密码 123456：只能留在修改密码页，改完才能去其它页面。
-        if self.must_change_password && page != Page::ChangePassword {
-            if self.page != Page::ChangePassword {
-                self.page = Page::ChangePassword;
-            }
             return;
         }
         if self.page != page {
@@ -3741,8 +3725,6 @@ impl App {
                 self.current_user = Some(username);
                 self.current_store = store;
                 self.auth_error = None;
-                // 仍在使用默认密码：登录后强制先去修改密码。
-                self.must_change_password = self.auth_password == DEFAULT_PASSWORD;
                 self.clear_auth_fields();
                 // 服务器下发的同步令牌落库并立刻启用同步：新装设备不再需要
                 // 手工推送 sync.json，登录成功即具备云同步能力。
@@ -3765,9 +3747,6 @@ impl App {
                 let target = self.harness_page.take().unwrap_or(Page::Summary);
                 let target = if target.allowed(role) { target } else { Page::Summary };
                 self.set_page(target);
-                if self.must_change_password {
-                    self.set_page(Page::ChangePassword);
-                }
                 #[cfg(target_os = "android")]
                 ime::force_hide();
             }
@@ -3903,8 +3882,6 @@ impl App {
                         rusqlite::params![stored_hash, username],
                     );
                 }
-                // 默认密码已改掉：解除首次登录的强制改密弹窗。
-                self.must_change_password = false;
                 self.pwd_old.clear();
                 self.pwd_new.clear();
                 self.pwd_confirm.clear();
@@ -4358,7 +4335,6 @@ impl App {
         self.print_connect_confirm = false;
         self.lock_confirm = None;
         self.draw_save_confirm = None;
-        self.must_change_password = false;
         self.page = Page::Summary;
     }
 
@@ -4412,43 +4388,6 @@ impl App {
             });
         if !open {
             self.dead_letter_window = false;
-        }
-    }
-
-    /// 默认密码强制改密弹窗：不可关闭，点「去修改密码」进入改密页；
-    /// 改密成功后 `poll_password_change` 会把它关掉。
-    fn must_change_password_window(&mut self, ctx: &egui::Context) {
-        if !self.must_change_password {
-            return;
-        }
-        let mut go = false;
-        dialog_window(t("请修改默认密码")).show(ctx, |ui| {
-            ui.set_width(300.0);
-            ui.label(
-                RichText::new(t("当前仍在使用默认密码 123456，为账号安全请先修改密码。"))
-                    .size(12.5)
-                    .color(INK),
-            );
-            ui.add_space(16.0);
-            if ui
-                .add_sized(
-                    [ui.available_width(), 36.0],
-                    egui::Button::new(
-                        RichText::new(t("去修改密码"))
-                            .size(12.5)
-                            .strong()
-                            .color(Color32::WHITE),
-                    )
-                    .fill(BLUE)
-                    .corner_radius(7.0),
-                )
-                .clicked()
-            {
-                go = true;
-            }
-        });
-        if go {
-            self.page = Page::ChangePassword;
         }
     }
 
@@ -8998,7 +8937,6 @@ impl eframe::App for App {
         self.draw_save_confirm_window(ctx);
         self.update_window(ctx);
         self.version_window(ctx);
-        self.must_change_password_window(ctx);
         self.dead_letter_window(ctx);
         self.language_window(ctx);
         self.handle_screenshot(ctx);
