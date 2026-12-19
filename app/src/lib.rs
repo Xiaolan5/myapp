@@ -2198,6 +2198,14 @@ struct App {
     summary_sort_by_number: bool,
     /// Corner drawer (phone width only). The wide layout keeps the fixed rail.
     drawer_open: bool,
+    /// 抽屉动画线性进度 0..1：由 `advance_drawer_anim` 按真实时间推进，绘制时
+    /// 再套缓动曲线。不再用 egui 的布尔动画（按帧累计、带透明度淡入），避免
+    /// 手机上掉帧时忽快忽慢和滑出末尾突然消失。
+    drawer_progress: f32,
+    /// 上一帧时间戳（秒），用于按真实经过时间推进抽屉动画。
+    drawer_tick: Option<f64>,
+    /// 截图验证用：`--drawer-progress 0.5` 把抽屉停在指定进度，不播放动画。
+    drawer_preview: Option<f32>,
     auth_username: String,
     auth_password: String,
     auth_error: Option<String>,
@@ -2852,6 +2860,7 @@ impl App {
         // 启动时一律未登录；截图脚本登录后跳回 --page 指定页，校验放到
         // LoginOutcome 处理里按服务器返回的 role 做。
         let page = initial_page;
+        let drawer_initial_open = std::env::args().any(|arg| arg == "--drawer");
         let user_edit = if new_user_argument() {
             Some(blank_user_edit(&users))
         } else {
@@ -2995,7 +3004,15 @@ impl App {
             summary_store: "所有店铺".to_owned(),
             summary_seller: "全部销售员".to_owned(),
             summary_sort_by_number: true,
-            drawer_open: std::env::args().any(|arg| arg == "--drawer"),
+            drawer_open: drawer_initial_open,
+            drawer_progress: if drawer_initial_open { 1.0 } else { 0.0 },
+            drawer_tick: None,
+            drawer_preview: std::env::args()
+                .collect::<Vec<_>>()
+                .windows(2)
+                .find(|pair| pair[0] == "--drawer-progress")
+                .and_then(|pair| pair[1].parse::<f32>().ok())
+                .map(|value| value.clamp(0.0, 1.0)),
             // --login 只预填表单；校验仍走服务器，和真人点登录完全同一条路。
             auth_username: harness_login.as_ref().map(|(u, _)| u.clone()).unwrap_or_default(),
             auth_password: harness_login.as_ref().map(|(_, p)| p.clone()).unwrap_or_default(),
@@ -5195,6 +5212,35 @@ impl App {
         self.drawer_body(ui, width, height, true, false);
     }
 
+    /// 按真实经过时间推进抽屉动画：每帧只走真实 dt（掉帧时限幅，不会瞬移），
+    /// 动画期间主动请求下一帧，保证手机上也能匀速走完。
+    fn advance_drawer_anim(&mut self, ctx: &egui::Context) {
+        if let Some(preview) = self.drawer_preview {
+            self.drawer_progress = preview;
+            return;
+        }
+        let target = if self.drawer_open { 1.0 } else { 0.0 };
+        let now = ctx.input(|input| input.time);
+        let last = self.drawer_tick.replace(now).unwrap_or(now);
+        if self.drawer_progress == target {
+            return;
+        }
+        // 掉帧或从后台回来时 dt 可能很大，限幅到 50ms 避免动画一步跳完。
+        let elapsed = ((now - last) as f32).clamp(0.0, 0.05);
+        self.drawer_progress = drawer_step(self.drawer_progress, target, elapsed);
+        if (target - self.drawer_progress).abs() > 0.0005 {
+            // 还没走完：继续要帧，不等输入事件。
+            ctx.request_repaint();
+        } else {
+            self.drawer_progress = target;
+        }
+    }
+
+    /// 当前抽屉的缓动进度（0=完全收起，1=完全展开）。
+    fn drawer_visual(&self) -> f32 {
+        drawer_ease(self.drawer_progress)
+    }
+
     /// Phone drawer: scrim plus a sliding panel anchored to the left edge.
     ///
     /// The drawer is painted into the foreground layer so it covers the top bar
@@ -5202,18 +5248,13 @@ impl App {
     /// would otherwise reach the page underneath.
     fn drawer_overlay(&mut self, ctx: &egui::Context) {
         let screen = ctx.screen_rect();
-        // 与页头菜单图标的变形共用同一进度：滑入/滑出 0.26s，缓出更跟手。
-        let anim = ctx.animate_bool_with_time_and_easing(
-            egui::Id::new("drawer_slide"),
-            self.drawer_open,
-            0.26,
-            egui::emath::easing::cubic_out,
-        );
-        if anim <= 0.002 {
+        let progress = self.drawer_progress;
+        if progress <= 0.0005 {
             return;
         }
+        let eased = self.drawer_visual();
         let width = (screen.width() * 0.68).min(320.0);
-        let offset = -width * (1.0 - anim);
+        let offset = -width * (1.0 - eased);
 
         // Only dim the strip that is NOT covered by the panel. A full-screen
         // scrim shares `Order::Foreground` with the panel, and egui resolves
@@ -5225,15 +5266,20 @@ impl App {
         );
         if scrim_min.x < screen.max.x {
             let scrim_rect = Rect::from_min_max(scrim_min, screen.max);
+            // 遮罩透明度跟线性进度走：展开时均匀变暗，收起时均匀变亮。
+            let scrim_alpha = (132.0 * progress.clamp(0.0, 1.0)) as u8;
             egui::Area::new(egui::Id::new("drawer_scrim"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(scrim_min)
+                // 关键：Area 默认会把自身夹回屏幕内，导致面板停在 x=0 只能淡入
+                // 淡出、根本滑不动；关掉约束后 fixed_pos 的负偏移才能真正生效。
+                .constrain(false)
                 .show(ctx, |ui| {
                     let response = ui.allocate_rect(scrim_rect, Sense::click());
                     ui.painter().rect_filled(
                         scrim_rect,
                         0.0,
-                        Color32::from_black_alpha((132.0 * anim) as u8),
+                        Color32::from_black_alpha(scrim_alpha),
                     );
                     if response.clicked() {
                         self.drawer_open = false;
@@ -5246,9 +5292,11 @@ impl App {
         egui::Area::new(egui::Id::new("drawer_panel"))
             .order(egui::Order::Tooltip)
             .fixed_pos(Pos2::new(screen.min.x + offset, screen.min.y))
+            // 同上：不关约束的话负偏移会被夹回 0，面板只会原地淡入淡出。
+            .constrain(false)
             .show(ctx, |ui| {
-                // 滑入时轻微淡入，面板不会硬切进来。
-                ui.multiply_opacity(0.25 + 0.75 * anim);
+                // 面板始终保持不透明，只做位移：不做透明度淡入，避免滑入时
+                // 透出底页形成重影，以及滑出末尾从半透明突然消失的跳变。
                 self.drawer_body(ui, width, screen.height(), false, true);
             });
     }
@@ -5268,16 +5316,21 @@ impl App {
         if chrome {
             painter.rect_filled(whole, 0.0, NAV);
             // Soft shadow so the panel reads as a layer above the page.
-            for step in 0..7 {
-                let alpha = (30 - step * 4).max(0) as u8;
-                painter.line_segment(
-                    [
-                        Pos2::new(whole.right() + step as f32, whole.top()),
-                        Pos2::new(whole.right() + step as f32, whole.bottom()),
-                    ],
-                    Stroke::new(1.0_f32, Color32::from_black_alpha(alpha)),
-                );
-            }
+            // 用横向渐变网格代替 7 条硬边竖线：由面板边缘向外平滑淡出，
+            // 没有色阶断层，滑动时也不会看到条纹闪烁。
+            let shadow_w = 18.0;
+            let mut mesh = egui::epaint::Mesh::default();
+            let near = Color32::from_black_alpha(58);
+            let far = Color32::from_black_alpha(0);
+            let x0 = whole.right();
+            let x1 = whole.right() + shadow_w;
+            mesh.colored_vertex(Pos2::new(x0, whole.top()), near);
+            mesh.colored_vertex(Pos2::new(x1, whole.top()), far);
+            mesh.colored_vertex(Pos2::new(x1, whole.bottom()), far);
+            mesh.colored_vertex(Pos2::new(x0, whole.bottom()), near);
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            painter.add(mesh);
         }
         let pad = if rail { 14.0 } else { 26.0 };
         let mut y = whole.top() + if rail { 20.0 } else { 30.0 };
@@ -5637,13 +5690,7 @@ impl App {
                     Layout::left_to_right(Align::Center),
                     |ui| {
                         if mobile {
-                            let open = ui.ctx().animate_bool_with_time_and_easing(
-                                egui::Id::new("drawer_slide"),
-                                self.drawer_open,
-                                0.26,
-                                egui::emath::easing::cubic_out,
-                            );
-                            if menu_button(ui, open).clicked() {
+                            if menu_button(ui, self.drawer_visual()).clicked() {
                                 self.drawer_open = true;
                             }
                             ui.add_space(12.0);
@@ -8975,6 +9022,8 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // 每帧先用当前语言刷新线程局部；切换语言后下一帧所有文案立即跟随。
         i18n::set_current(self.language);
+        // 抽屉动画按真实时间推进（不受掉帧影响），必须在绘制页头和抽屉之前更新。
+        self.advance_drawer_anim(ctx);
         // 相机扫码结果：落单页扫码 → 把订单号码恢复到当前草稿（不改动落单
         // 记录）；其他页面（兑奖页）→ 跳到兑奖页并把识别出的单号填进搜索框。
         if self.current_user.is_some() {
@@ -11733,6 +11782,59 @@ fn round_query_button(ui: &mut egui::Ui) -> egui::Response {
         Stroke::NONE,
     ));
     response
+}
+
+/// 抽屉展开时长（秒）：展开稍慢留出收尾，收起略快显得跟手。
+const DRAWER_OPEN_SECS: f32 = 0.30;
+const DRAWER_CLOSE_SECS: f32 = 0.24;
+
+/// 三次贝塞尔缓动：给定时间进度 x（0..1），求曲线上的 y。
+/// 与 CSS `cubic-bezier(x1, y1, x2, y2)` 同义，二分反解参数 t。
+fn cubic_bezier_y(x: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+    for _ in 0..18 {
+        let t = (lo + hi) * 0.5;
+        let bx = 3.0 * (1.0 - t) * (1.0 - t) * t * x1
+            + 3.0 * (1.0 - t) * t * t * x2
+            + t * t * t;
+        if bx < x {
+            lo = t;
+        } else {
+            hi = t;
+        }
+    }
+    let t = (lo + hi) * 0.5;
+    3.0 * (1.0 - t) * (1.0 - t) * t * y1 + 3.0 * (1.0 - t) * t * t * y2 + t * t * t
+}
+
+/// 抽屉位移缓动：cubic-bezier(0.25, 0.46, 0.45, 0.94)。
+/// 起步速度有限（不像 cubic_out 第一帧就冲到最大速度），中段顺滑滑过、
+/// 尾段缓慢减速停住；展开和收起共用同一条单调曲线，动画中途反向也不会跳变。
+fn drawer_ease(progress: f32) -> f32 {
+    cubic_bezier_y(progress, 0.25, 0.46, 0.45, 0.94)
+}
+
+/// 单帧推进抽屉进度：按方向选时长（展开稍慢、收起略快），
+/// `elapsed` 为真实经过秒数（调用方已限幅），到达目标即停住。
+fn drawer_step(progress: f32, target: f32, elapsed: f32) -> f32 {
+    let duration = if target > progress {
+        DRAWER_OPEN_SECS
+    } else {
+        DRAWER_CLOSE_SECS
+    };
+    let step = elapsed.max(0.0) / duration;
+    if target > progress {
+        (progress + step).min(target)
+    } else {
+        (progress - step).max(target)
+    }
 }
 
 /// Three-bar menu glyph that opens the drawer. `open` (0..=1) animates the
@@ -14901,3 +15003,6 @@ mod period_tests;
 
 #[cfg(test)]
 mod cjk_font_tests;
+
+#[cfg(test)]
+mod drawer_anim_tests;
