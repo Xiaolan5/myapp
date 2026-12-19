@@ -24,6 +24,7 @@ fn win_order(
         voided: false,
         voided_at: String::new(),
         redeemed_at: String::new(),
+        remark: String::new(),
     }
 }
 

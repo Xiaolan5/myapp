@@ -22,6 +22,7 @@ fn order(ticket_no: &str, id: &str, voided: bool, tickets: Vec<Ticket>) -> Order
             String::new()
         },
         redeemed_at: String::new(),
+        remark: String::new(),
     }
 }
 

@@ -779,14 +779,15 @@ fn upsert_row(connection: &Connection, table: &str, row: &Value) -> rusqlite::Re
     };
     match table {
         "orders" => connection.execute(
-            "INSERT INTO orders(id, date, seller, customer, total, commission, redeemed, voided, qr_token, ticket_no, voided_at, redeemed_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            "INSERT INTO orders(id, date, seller, customer, total, commission, redeemed, voided, qr_token, ticket_no, voided_at, redeemed_at, remark)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(id) DO UPDATE SET
                 date = excluded.date, seller = excluded.seller, customer = excluded.customer,
                 total = excluded.total, commission = excluded.commission,
                 redeemed = excluded.redeemed, voided = excluded.voided,
                 qr_token = excluded.qr_token, ticket_no = excluded.ticket_no,
-                voided_at = excluded.voided_at, redeemed_at = excluded.redeemed_at",
+                voided_at = excluded.voided_at, redeemed_at = excluded.redeemed_at,
+                remark = excluded.remark",
             params![
                 s("id"),
                 s("date"),
@@ -799,7 +800,8 @@ fn upsert_row(connection: &Connection, table: &str, row: &Value) -> rusqlite::Re
                 s("qr_token"),
                 s("ticket_no"),
                 s("voided_at"),
-                s("redeemed_at")
+                s("redeemed_at"),
+                s("remark")
             ],
         ),
         "tickets" => {
@@ -2218,7 +2220,8 @@ mod tests {
                     customer TEXT NOT NULL, total REAL NOT NULL, commission REAL NOT NULL,
                     redeemed INTEGER NOT NULL, voided INTEGER NOT NULL DEFAULT 0,
                     qr_token TEXT NOT NULL DEFAULT '', ticket_no TEXT NOT NULL DEFAULT '',
-                    voided_at TEXT NOT NULL DEFAULT '', redeemed_at TEXT NOT NULL DEFAULT '');
+                    voided_at TEXT NOT NULL DEFAULT '', redeemed_at TEXT NOT NULL DEFAULT '',
+                    remark TEXT NOT NULL DEFAULT '');
                  CREATE TABLE tickets(id INTEGER PRIMARY KEY AUTOINCREMENT, order_id TEXT NOT NULL,
                     kind TEXT NOT NULL, number TEXT NOT NULL, quantity INTEGER NOT NULL);
                  CREATE TABLE sellers(name TEXT PRIMARY KEY, store TEXT NOT NULL,

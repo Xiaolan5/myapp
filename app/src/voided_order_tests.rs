@@ -28,6 +28,7 @@ fn order(id: &str, total: f64, voided: bool) -> Order {
         voided,
         voided_at: String::new(),
         redeemed_at: String::new(),
+        remark: String::new(),
     }
 }
 

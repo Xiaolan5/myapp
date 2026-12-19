@@ -184,6 +184,7 @@ fn summary_test_order(
         voided,
         voided_at: String::new(),
         redeemed_at: String::new(),
+        remark: String::new(),
     }
 }
 

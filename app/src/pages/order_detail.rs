@@ -72,6 +72,12 @@ pub(crate) fn order_details_window(&mut self, ctx: &egui::Context) {
 
             let inner = Rect::from_min_max(at(28.0, 25.0), at(369.0, 829.0));
             let extra = order.tickets.len().saturating_sub(3) as f32 * 30.0;
+            let remark_lines = receipt_remark_lines(&order.remark);
+            let remark_extra = if remark_lines.is_empty() {
+                0.0
+            } else {
+                remark_lines.len() as f32 * 22.0 + 6.0
+            };
             let scroll_offset = receipt_scroll_argument().map(px);
             ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
                 let mut area = egui::ScrollArea::vertical()
@@ -85,7 +91,7 @@ pub(crate) fn order_details_window(&mut self, ctx: &egui::Context) {
                 }
                 area.show(ui, |ui| {
                         let (content, _) = ui.allocate_exact_size(
-                            Vec2::new(px(341.0), px(960.0 + extra)),
+                            Vec2::new(px(341.0), px(960.0 + extra + remark_extra)),
                             Sense::hover(),
                         );
                         let p = ui.painter().with_clip_rect(inner);
@@ -240,20 +246,37 @@ pub(crate) fn order_details_window(&mut self, ctx: &egui::Context) {
                             INK,
                             Align2::CENTER_CENTER,
                         );
+                        // 有备注时原样显示在二维码正上方，行距与高度预留一致。
+                        for (i, line_text) in remark_lines.iter().enumerate() {
+                            text(
+                                170.0,
+                                tail(487.0) + i as f32 * 22.0,
+                                line_text,
+                                16.0,
+                                INK,
+                                Align2::CENTER_CENTER,
+                            );
+                        }
                         let payload = order_qr_payload(&order);
                         if self.rules.qr_enabled {
                             paint_receipt_qr(
                                 &p,
                                 Rect::from_min_size(
-                                    c(118.0, tail(487.0)),
+                                    c(118.0, tail(487.0 + remark_extra)),
                                     Vec2::splat(px(105.0)),
                                 ),
                                 &payload,
                             );
                         }
-                        bold(170.0, tail(623.0), "AVISO IMPORTANTE", 24.0, RECEIPT_BLUE);
+                        bold(
+                            170.0,
+                            tail(623.0 + remark_extra),
+                            "AVISO IMPORTANTE",
+                            24.0,
+                            RECEIPT_BLUE,
+                        );
                         for (i, line_text) in AVISO_LINES.iter().enumerate() {
-                            let y = tail(653.0) + i as f32 * 30.0;
+                            let y = tail(653.0 + remark_extra) + i as f32 * 30.0;
                             let emphasize = i >= 7;
                             let color = if emphasize { RECEIPT_BLUE_DEEP } else { RECEIPT_BLUE };
                             if emphasize {

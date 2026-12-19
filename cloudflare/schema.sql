@@ -64,6 +64,7 @@ CREATE TABLE IF NOT EXISTS orders (
     ticket_no  TEXT NOT NULL DEFAULT '',
     voided_at  TEXT NOT NULL DEFAULT '',
     redeemed_at TEXT NOT NULL DEFAULT '',
+    remark     TEXT NOT NULL DEFAULT '',
     updated_at INTEGER NOT NULL,
     deleted    INTEGER NOT NULL DEFAULT 0,
     device_id  TEXT NOT NULL DEFAULT ''

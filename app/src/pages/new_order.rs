@@ -369,7 +369,7 @@ pub(crate) fn new_order_page(&mut self, ui: &mut egui::Ui) {
         } else if self.draft_tickets.is_empty() {
             self.toast = Some(t("请先添加号码").to_owned());
         } else {
-            let _ = self.save_order();
+            self.save_order_and_print();
         }
     }
     if ui

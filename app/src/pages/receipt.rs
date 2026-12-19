@@ -4,53 +4,32 @@ use crate::*;
 impl App {
 pub(crate) fn render_receipt(&self, ui: &mut egui::Ui, order: &Order) {
     let receipt = self.receipt_text(order);
-    ui.label(RichText::new(receipt).monospace().size(12.0).color(INK));
+    for line in receipt.lines() {
+        if line == RECEIPT_QR_MARKER {
+            let width = ui.available_width();
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 126.0), Sense::hover());
+            paint_receipt_qr(
+                ui.painter(),
+                Rect::from_center_size(rect.center(), Vec2::splat(116.0)),
+                &order_qr_payload(order),
+            );
+        } else {
+            ui.label(RichText::new(line).monospace().size(12.0).color(INK));
+        }
+    }
 }
 
 pub(crate) fn receipt_text(&self, order: &Order) -> String {
-    let (date, time) = order
-        .date
-        .split_once(' ')
-        .map(|(date, time)| (date.to_owned(), time.to_owned()))
-        .unwrap_or_else(|| (order.date.clone(), String::new()));
-    let mut lines = vec![
-        "buenas suerte".to_owned(),
-        format!("{date} {time}"),
-        format!("FacturaID: {}", order.id),
-        format!("Tiempo: {time}"),
-        format!("VendedorID: {}", order.seller),
-        "Efectivo: $0.00".to_owned(),
-        "Precio: $0.25".to_owned(),
-        "--------------------------------".to_owned(),
-        "Numero  Cantidad  Subtotal".to_owned(),
-    ];
-    for ticket in &order.tickets {
-        let price = match ticket.kind {
-            TicketKind::TwoDigit => self.rules.price_two,
-            TicketKind::FourDigit => self.rules.price_four,
-        };
-        let subtotal = ticket.quantity as f64 * price;
-        lines.push(format!(
-            "{:<7} {:<8} {:>8}",
-            ticket.number,
-            ticket.quantity,
-            money(subtotal)
-        ));
-    }
-    lines.push("--------------------------------".to_owned());
-    lines.push(format!("Precio Total: {}", money(order.total)));
-    lines.push(format!("Total: {}", money(order.total)));
-    lines.push("Firma: __________________".to_owned());
-    lines.push("Confirmed".to_owned());
-    lines.push("Guarde su recibo para el canje".to_owned());
-    lines.join("\n")
+    receipt_lines(&self.rules, order).join("\n")
 }
 
 pub(crate) fn print_order_ticket(&mut self, order: &Order) {
     let receipt = self.receipt_text(order);
     #[cfg(target_os = "android")]
     {
-        let bytes = escpos_receipt(&receipt);
+        let payload = order_qr_payload(order);
+        let qr_payload = self.rules.qr_enabled.then_some(payload.as_str());
+        let bytes = escpos_receipt_with_qr(&receipt, qr_payload);
         if self.printer_connected {
             printer::print_bytes(&bytes);
             self.toast = Some(t("正在发送到打印机…").to_owned());
@@ -71,7 +50,11 @@ pub(crate) fn print_order_ticket(&mut self, order: &Order) {
     #[cfg(not(target_os = "android"))]
     {
         let path = std::env::temp_dir().join(format!("sanbiao_receipt_{}.txt", order.id));
-        if std::fs::write(&path, &receipt).is_ok() {
+        let printable = receipt.replace(
+            RECEIPT_QR_MARKER,
+            &format!("QR: {}", order_qr_payload(order)),
+        );
+        if std::fs::write(&path, &printable).is_ok() {
             let _ = std::process::Command::new("notepad")
                 .arg("/p")
                 .arg(&path)

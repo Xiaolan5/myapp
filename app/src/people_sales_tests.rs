@@ -22,6 +22,7 @@ fn demo_order(id: &str, date: &str, seller: &str, total: f64, quantity: u32) -> 
         voided: false,
         voided_at: String::new(),
         redeemed_at: String::new(),
+        remark: String::new(),
     }
 }
 

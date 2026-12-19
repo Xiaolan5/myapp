@@ -87,7 +87,7 @@ const BLUETOOTH_PRINTERS: &[&str] = &[
 
 /// 本机 App 版本号：与 `build.gradle.kts` 的 versionCode 保持一致，
 /// 版本检查时与线上清单的 versionCode 比较。
-const APP_VERSION_CODE: u32 = 105;
+const APP_VERSION_CODE: u32 = 106;
 /// 版本名取自 Cargo.toml，随构建自动更新。
 const APP_VERSION_NAME: &str = env!("CARGO_PKG_VERSION");
 /// 用户点过「稍后」的版本号（本机设置；sync_ 前缀避免被 persist 清理）。
@@ -1733,6 +1733,8 @@ struct Order {
     /// 兑奖时间，格式 `YYYY-MM-DD HH:MM:SS.mmm`（如 `2026-12-17 04:52:40.824`）；
     /// 未兑奖为空串。中奖单子详情弹窗显示，随订单云同步。
     redeemed_at: String,
+    /// 落单页「备注」填写的内容；随订单落库、云同步，并显示/打印在二维码上方。
+    remark: String,
 }
 
 #[derive(Clone, PartialEq)]
@@ -2193,6 +2195,7 @@ struct SlipData {
     pedido: String,
     payload: String,
     tickets: Vec<Ticket>,
+    remark: String,
 }
 
 struct App {
@@ -2647,6 +2650,9 @@ fn monthly_select(
 
 /// Spanish warning printed under the QR code, transcribed verbatim from the
 /// reference receipt. The last three lines are set heavier in the original.
+/// 小票文本里的二维码占位行：屏幕预览绘制成点阵，ESC/POS 打印时替换成栅格指令。
+const RECEIPT_QR_MARKER: &str = "{{SANBIAO_QR}}";
+
 const AVISO_LINES: [&str; 10] = [
     "Revise su comprobante al ser",
     "emitido, de contener algun",
@@ -2796,6 +2802,72 @@ fn parse_order_scan(text: &str) -> Option<String> {
         return Some(value.to_owned());
     }
     None
+}
+
+/// 备注在小票上位于二维码上方。按 58mm 小票约 32 个字符一行换行，
+/// 保留用户输入的换行，空备注不占版面。
+fn receipt_remark_lines(remark: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    for paragraph in remark.trim().lines() {
+        let mut current = String::new();
+        for ch in paragraph.trim().chars() {
+            current.push(ch);
+            if current.chars().count() >= 32 {
+                lines.push(std::mem::take(&mut current));
+            }
+        }
+        if !current.trim().is_empty() {
+            lines.push(current);
+        }
+    }
+    lines
+}
+
+/// 小票行组装（纯函数，方便单测与预览/打印共用）：备注在二维码占位符上方，
+/// 顺序与参考图一致；`qr_enabled` 关闭时不输出二维码占位符。
+fn receipt_lines(rules: &Rules, order: &Order) -> Vec<String> {
+    let weekday = spanish_weekday_name();
+    let first = weekday.chars().next().unwrap_or('d');
+    let title = format!(
+        "{}{}",
+        first.to_uppercase().collect::<String>(),
+        &weekday[first.len_utf8()..]
+    );
+    let mut lines = vec![
+        title,
+        next_sunday_date_string(),
+        format!("orderNo: {}", order_no(order)),
+        format!("Pedido: {}", order.date),
+        format!(
+            "Chance {:.2}  Billete {:.2}",
+            rules.price_two, rules.price_four
+        ),
+        "--------------------------------".to_owned(),
+        "Numero  Cantidad  Subtotal".to_owned(),
+    ];
+    let mut total_qty = 0_u32;
+    for ticket in &order.tickets {
+        let price = match ticket.kind {
+            TicketKind::TwoDigit => rules.price_two,
+            TicketKind::FourDigit => rules.price_four,
+        };
+        let subtotal = ticket.quantity as f64 * price;
+        total_qty = total_qty.saturating_add(ticket.quantity);
+        lines.push(format!(
+            "*{}*  {:<8} {:>8.2}",
+            ticket.number, ticket.quantity, subtotal
+        ));
+    }
+    lines.push("--------------------------------".to_owned());
+    lines.push(format!("Total  {total_qty}  {:.2}", order.total));
+    lines.push(format!("-{}-", order.seller));
+    lines.extend(receipt_remark_lines(&order.remark));
+    if rules.qr_enabled {
+        lines.push(RECEIPT_QR_MARKER.to_owned());
+    }
+    lines.push("AVISO IMPORTANTE".to_owned());
+    lines.extend(AVISO_LINES.iter().map(|line| (*line).to_owned()));
+    lines
 }
 
 /// 用 qrcode 编码器生成真正的二维码点阵（25x25 假图案只留在测试里做对照）。
@@ -3203,6 +3275,7 @@ impl App {
                 pedido,
                 payload,
                 tickets: app.draft_tickets.clone(),
+                remark: app.order_remark.clone(),
             });
         }
         // 把启动读到的语言写入线程局部，首帧绘制前所有 t() 调用就已是正确语言。
@@ -6095,6 +6168,7 @@ impl App {
             pedido: order.date.clone(),
             payload: order_qr_payload(&order),
             tickets: order.tickets.clone(),
+            remark: order.remark.clone(),
         });
         self.draft_slip_open = true;
         self.slip_share_pending = false;
@@ -6674,6 +6748,7 @@ impl App {
             voided: false,
             voided_at: String::new(),
             redeemed_at: String::new(),
+            remark: std::mem::take(&mut self.order_remark),
         };
         // 落单成功后为新一单预生成下一个编号，落单页顶部立即展示。
         self.draft_ticket_no = new_ticket_no();
@@ -6683,6 +6758,15 @@ impl App {
         }
         self.toast = Some(t("落单已保存").to_owned());
         Some(order)
+    }
+
+    /// 「落单」按钮的唯一提交入口：订单保存成功后立即出票。
+    /// 打印未连接或发送失败只给出提示，不回滚已经保存的订单；「电子单」预览
+    /// 仍直接调用 save_order()，不会因为查看电子单而重复打印。
+    fn save_order_and_print(&mut self) {
+        if let Some(order) = self.save_order() {
+            self.print_order_ticket(&order);
+        }
     }
 
     /// 处理 Android 蓝牙打印桥回传的事件：设备列表 / 连接结果 / 打印结果。
@@ -7317,8 +7401,8 @@ impl App {
         );
         for order in &self.orders {
             let _ = connection.execute(
-                "INSERT INTO orders(id, date, seller, customer, total, commission, redeemed, voided, qr_token, ticket_no, voided_at, redeemed_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                "INSERT INTO orders(id, date, seller, customer, total, commission, redeemed, voided, qr_token, ticket_no, voided_at, redeemed_at, remark)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     order.id,
                     order.date,
@@ -7332,6 +7416,7 @@ impl App {
                     order.ticket_no,
                     order.voided_at,
                     order.redeemed_at,
+                    order.remark,
                 ],
             );
             for ticket in &order.tickets {
@@ -7667,6 +7752,7 @@ fn record_sync_changes(
                 "ticket_no": order.ticket_no,
                 "voided_at": order.voided_at,
                 "redeemed_at": order.redeemed_at,
+                "remark": order.remark,
                 "updated_at": now,
             }),
         );
@@ -8041,7 +8127,8 @@ fn rules_json(rules: &Rules) -> String {
 /// 5: 随机订单编号（orders.ticket_no），落单时生成、展示并云同步
 /// 6: 删除时间（orders.voided_at），落单记录显示「次单已删除 MM/DD HH:MM」
 /// 7: 兑奖时间（orders.redeemed_at），中奖单子详情显示「兑奖时间」
-const SCHEMA_VERSION: i64 = 7;
+/// 8: 落单备注（orders.remark），小票显示/打印在二维码上方
+const SCHEMA_VERSION: i64 = 8;
 
 fn init_schema(connection: &Connection) {
     // WAL keeps the (now rare) rewrite off the render thread's critical path:
@@ -8064,7 +8151,8 @@ fn init_schema(connection: &Connection) {
             qr_token TEXT NOT NULL DEFAULT '',
             ticket_no TEXT NOT NULL DEFAULT '',
             voided_at TEXT NOT NULL DEFAULT '',
-            redeemed_at TEXT NOT NULL DEFAULT ''
+            redeemed_at TEXT NOT NULL DEFAULT '',
+            remark TEXT NOT NULL DEFAULT ''
         );
         CREATE TABLE IF NOT EXISTS tickets(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -8210,6 +8298,10 @@ fn migrate(connection: &Connection) {
     if from < 7 {
         // 兑奖时间：老已兑奖单留空，详情弹窗只显示「已兑奖」不带时间。
         ensure_column(connection, "orders", "redeemed_at", "TEXT NOT NULL DEFAULT ''");
+    }
+    if from < 8 {
+        // 落单备注：老订单默认为空，新订单在二维码上方显示并打印。
+        ensure_column(connection, "orders", "remark", "TEXT NOT NULL DEFAULT ''");
     }
     let _ = connection.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"));
     let _ = connection.execute_batch("COMMIT");
@@ -8839,13 +8931,14 @@ fn load_orders(connection: &Connection, orders: &mut Vec<Order>) {
         }
     };
     let select = format!(
-        "SELECT id, date, seller, customer, total, commission, redeemed, {}, {}, {}, {}, {}
+        "SELECT id, date, seller, customer, total, commission, redeemed, {}, {}, {}, {}, {}, {}
          FROM orders ORDER BY rowid DESC",
         col("voided", "0"),
         col("qr_token", "''"),
         col("ticket_no", "''"),
         col("voided_at", "''"),
         col("redeemed_at", "''"),
+        col("remark", "''"),
     );
     let mut statement = connection.prepare(&select).ok();
     let Some(statement) = statement.as_mut() else {
@@ -8866,6 +8959,7 @@ fn load_orders(connection: &Connection, orders: &mut Vec<Order>) {
                 row.get::<_, String>(9).unwrap_or_default(),
                 row.get::<_, String>(10).unwrap_or_default(),
                 row.get::<_, String>(11).unwrap_or_default(),
+                row.get::<_, String>(12).unwrap_or_default(),
             ))
         })
         .ok();
@@ -8885,6 +8979,7 @@ fn load_orders(connection: &Connection, orders: &mut Vec<Order>) {
             ticket_no,
             voided_at,
             redeemed_at,
+            remark,
         ) = row;
         let tickets = load_tickets(connection, &id);
         loaded.push(Order {
@@ -8901,6 +8996,7 @@ fn load_orders(connection: &Connection, orders: &mut Vec<Order>) {
             voided,
             voided_at,
             redeemed_at,
+            remark,
         });
     }
     if !loaded.is_empty() {
@@ -9672,6 +9768,7 @@ fn demo_winning_rows() -> Vec<Order> {
             } else {
                 String::new()
             },
+            remark: String::new(),
         }
     };
     vec![
@@ -9718,6 +9815,7 @@ fn demo_redeem_ref_rows() -> Vec<Order> {
         voided: false,
         voided_at: String::new(),
         redeemed_at: String::new(),
+        remark: "放门口，谢谢".to_owned(),
     }]
 }
 
@@ -9748,6 +9846,7 @@ fn demo_winning_ref_rows() -> Vec<Order> {
             voided: false,
             voided_at: String::new(),
             redeemed_at: redeemed_at.to_owned(),
+            remark: String::new(),
         }
     };
     vec![
@@ -9792,6 +9891,7 @@ fn demo_order_rows() -> Vec<Order> {
             voided: !voided_at.is_empty(),
             voided_at: voided_at.to_owned(),
             redeemed_at: String::new(),
+            remark: String::new(),
         }
     };
     let two = |number: &str, quantity: u32| Ticket {
@@ -9958,6 +10058,7 @@ fn seed_orders(rules: &Rules) -> Vec<Order> {
             voided: false,
             voided_at: String::new(),
             redeemed_at: String::new(),
+            remark: String::new(),
         });
     }
     orders
@@ -13470,9 +13571,15 @@ fn open_update_url(url: &str) {
     }
 }
 
-/// 把 `receipt_text` 的纯文本小票封装成 ESC/POS 指令流（58mm 热敏机，32 列）：
-/// 初始化 → 首行店名居中加粗倍宽倍高 → 其余行普通字号左对齐 → 走纸 4 行 → 切纸。
+/// 把 `receipt_text` 的纯文本小票封装成 ESC/POS 指令流（58mm 热敏机，32 列）。
+/// 保留这个无二维码入口供旧测试和桌面文本验证使用。
 fn escpos_receipt(receipt: &str) -> Vec<u8> {
+    escpos_receipt_with_qr(receipt, None)
+}
+
+/// 小票中的 `RECEIPT_QR_MARKER` 会被替换成真实订单二维码的栅格位图，
+/// 不会把占位文字打到纸上，也不依赖打印机厂商实现原生 QR 指令。
+fn escpos_receipt_with_qr(receipt: &str, qr_payload: Option<&str>) -> Vec<u8> {
     const ESC_INIT: [u8; 2] = [0x1B, 0x40];
     const ALIGN_CENTER: [u8; 3] = [0x1B, 0x61, 0x01];
     const ALIGN_LEFT: [u8; 3] = [0x1B, 0x61, 0x00];
@@ -13483,7 +13590,7 @@ fn escpos_receipt(receipt: &str) -> Vec<u8> {
     const FEED: [u8; 3] = [0x1B, 0x64, 0x04];
     const CUT: [u8; 3] = [0x1D, 0x56, 0x00];
 
-    let mut out = Vec::with_capacity(receipt.len() + 40);
+    let mut out = Vec::with_capacity(receipt.len() + 12_000);
     out.extend_from_slice(&ESC_INIT);
     let mut lines = receipt.lines();
     if let Some(first) = lines.next() {
@@ -13496,13 +13603,82 @@ fn escpos_receipt(receipt: &str) -> Vec<u8> {
         out.extend_from_slice(&BOLD_OFF);
         out.extend_from_slice(&ALIGN_LEFT);
     }
+    let mut centered = false;
     for line in lines {
+        if line == RECEIPT_QR_MARKER {
+            if let Some(payload) = qr_payload {
+                if let Some(qr) = escpos_qr_raster(payload) {
+                    out.extend_from_slice(&qr);
+                    centered = true;
+                }
+            }
+            continue;
+        }
+        if line == "AVISO IMPORTANTE" {
+            out.extend_from_slice(&ALIGN_CENTER);
+            out.extend_from_slice(&BOLD_ON);
+            out.extend_from_slice(&cp850_encode(line));
+            out.push(b'\n');
+            out.extend_from_slice(&BOLD_OFF);
+            centered = true;
+            continue;
+        }
+        let seller = line.len() > 2
+            && line.starts_with('-')
+            && line.ends_with('-')
+            && !line.chars().all(|ch| ch == '-');
+        if seller && !centered {
+            out.extend_from_slice(&ALIGN_CENTER);
+            centered = true;
+        }
         out.extend_from_slice(&cp850_encode(line));
         out.push(b'\n');
     }
     out.extend_from_slice(&FEED);
     out.extend_from_slice(&CUT);
     out
+}
+
+/// 生成通用 ESC/POS 栅格二维码（`GS v 0`）。包含 4 个模块的静区，
+/// 目标宽约 240 dots，适用于常见 58mm / 384 dots 热敏打印机。
+fn escpos_qr_raster(payload: &str) -> Option<Vec<u8>> {
+    const QUIET_ZONE: usize = 4;
+    let matrix = qr_payload_matrix(payload)?;
+    let modules = matrix.len() + QUIET_ZONE * 2;
+    let scale = (240 / modules).clamp(2, 8);
+    let width = modules * scale;
+    let row_bytes = width.div_ceil(8);
+    let height = width;
+    let data_len = row_bytes.checked_mul(height)?;
+    let mut out = Vec::with_capacity(11 + data_len + 1);
+    // 居中 + GS v 0，模式 0，x/y 尺寸均为小端 16 位。
+    out.extend_from_slice(&[0x1B, 0x61, 0x01, 0x1D, 0x76, 0x30, 0x00]);
+    out.extend_from_slice(&(row_bytes as u16).to_le_bytes());
+    out.extend_from_slice(&(height as u16).to_le_bytes());
+    for y in 0..height {
+        let module_y = y / scale;
+        for byte_x in 0..row_bytes {
+            let mut byte = 0_u8;
+            for bit in 0..8 {
+                let x = byte_x * 8 + bit;
+                if x >= width {
+                    continue;
+                }
+                let module_x = x / scale;
+                let dark = module_x >= QUIET_ZONE
+                    && module_y >= QUIET_ZONE
+                    && module_x < modules - QUIET_ZONE
+                    && module_y < modules - QUIET_ZONE
+                    && matrix[module_y - QUIET_ZONE][module_x - QUIET_ZONE];
+                if dark {
+                    byte |= 0x80 >> bit;
+                }
+            }
+            out.push(byte);
+        }
+    }
+    out.push(b'\n');
+    Some(out)
 }
 
 /// 小票文本编码：ASCII 直通；常见西语重音/符号按 CP850 单字节输出（热敏机

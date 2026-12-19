@@ -46,6 +46,7 @@ fn sample_order(id: &str, quantity: u32) -> Order {
         voided: false,
         voided_at: String::new(),
         redeemed_at: String::new(),
+        remark: String::new(),
     }
 }
 
@@ -432,7 +433,7 @@ fn outbox_payloads_cover_every_cloud_column() {
         "orders",
         &[
             "id", "date", "seller", "customer", "total", "commission", "redeemed",
-            "voided", "qr_token", "ticket_no", "voided_at", "redeemed_at", "updated_at",
+            "voided", "qr_token", "ticket_no", "voided_at", "redeemed_at", "remark", "updated_at",
         ],
     );
     check("tickets", &["order_id", "kind", "number", "quantity", "updated_at"]);
