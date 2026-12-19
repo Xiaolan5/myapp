@@ -220,33 +220,37 @@ pub(crate) fn summary_page(&mut self, ui: &mut egui::Ui) {
             ui.add_space(10.0);
 
             // ── 当前销售员 ────────────────────────────────────────────
-            draw_table(
-                ui,
-                &[
-                    TRow::pair_blue(t("日期:"), self.summary_date.clone()),
-                    TRow::pair_blue(t("销售员:"), self.summary_seller.clone()),
-                    TRow::new(
-                        vec![
-                            TCell::label(t("总销量")).tint(CARD_BLUE),
-                            TCell::label(crate::tf!("佣金 {}%", (rate * 100.0).round() as i64))
-                                .tint(CARD_BLUE),
-                            TCell::label(t("中奖金额合计")).tint(CARD_BLUE),
-                            TCell::label(t("收入")).tint(CARD_BLUE),
-                        ],
-                        40.0,
-                    ),
-                    TRow::new(
-                        vec![
-                            TCell::figure(plain(turnover)).tint(CARD_BLUE),
-                            TCell::figure(plain(commission)).tint(CARD_BLUE),
-                            TCell::figure(plain(winnings)).tint(CARD_BLUE),
-                            TCell::figure(plain(income)).tint(CARD_BLUE),
-                        ],
-                        40.0,
-                    ),
-                ],
-            );
-            ui.add_space(14.0);
+            // 管理员页面底部已有每位销售员的蓝色卡片，这里不再重复显示；
+            // 员工看不到底部卡片区，保留本人的汇总表格。
+            if !self.is_admin() {
+                draw_table(
+                    ui,
+                    &[
+                        TRow::pair_blue(t("日期:"), self.summary_date.clone()),
+                        TRow::pair_blue(t("销售员:"), self.summary_seller.clone()),
+                        TRow::new(
+                            vec![
+                                TCell::label(t("总销量")).tint(CARD_BLUE),
+                                TCell::label(crate::tf!("佣金 {}%", (rate * 100.0).round() as i64))
+                                    .tint(CARD_BLUE),
+                                TCell::label(t("中奖金额合计")).tint(CARD_BLUE),
+                                TCell::label(t("收入")).tint(CARD_BLUE),
+                            ],
+                            40.0,
+                        ),
+                        TRow::new(
+                            vec![
+                                TCell::figure(plain(turnover)).tint(CARD_BLUE),
+                                TCell::figure(plain(commission)).tint(CARD_BLUE),
+                                TCell::figure(plain(winnings)).tint(CARD_BLUE),
+                                TCell::figure(plain(income)).tint(CARD_BLUE),
+                            ],
+                            40.0,
+                        ),
+                    ],
+                );
+                ui.add_space(14.0);
+            }
 
             // ── 号码排序 / 打印 ───────────────────────────────────────
             ui.horizontal(|ui| {
