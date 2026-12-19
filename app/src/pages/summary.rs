@@ -407,18 +407,19 @@ pub(crate) fn summary_filters(&mut self, ui: &mut egui::Ui) {
     let mut stores = vec!["所有店铺".to_owned()];
     stores.extend(self.stores.iter().map(|store| store.name.clone()));
 
-    let mut sellers = vec!["全部销售员".to_owned()];
-    sellers.extend(
-        self.sellers
-            .iter()
-            .filter(|seller| {
-                self.summary_store == "所有店铺" || seller.store == self.summary_store
-            })
-            .map(|seller| seller.name.clone()),
-    );
-    if !sellers.iter().any(|name| name == &self.summary_seller) {
-        self.summary_seller = "全部销售员".to_owned();
-    }
+    // 员工账号的销售员固定为登录账号本人（姓名，无姓名回退账号），
+    // 汇总数据也只统计本人名下的订单；管理员照常可选全部销售员。
+    let all_sellers: Vec<String> = self
+        .sellers
+        .iter()
+        .filter(|seller| {
+            self.summary_store == "所有店铺" || seller.store == self.summary_store
+        })
+        .map(|seller| seller.name.clone())
+        .collect();
+    let (sellers, chosen_seller) =
+        summary_seller_choice(self.visible_seller(), all_sellers, &self.summary_seller);
+    self.summary_seller = chosen_seller;
 
     let gap = 10.0;
     // A full-width date field looks stretched on a wide window, so the filter

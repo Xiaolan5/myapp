@@ -124,3 +124,36 @@ fn rule_settings_are_read_only_for_employees() {
     assert!(settings_editable(AccountRole::Admin), "管理员可以修改规则设置");
     assert!(!settings_editable(AccountRole::Employee), "员工账号只能查看规则设置");
 }
+
+#[test]
+fn employee_summary_seller_is_the_logged_in_account() {
+    // 员工：销售员固定为本人姓名，下拉里也只有本人一项。
+    let (options, chosen) = summary_seller_choice(
+        Some("红姐".to_owned()),
+        vec!["红姐".to_owned(), "阿强".to_owned()],
+        "全部销售员",
+    );
+    assert_eq!(chosen, "红姐");
+    assert_eq!(options, vec!["红姐".to_owned()]);
+
+    // 没有员工姓名时 visible_seller 已回退为登录账号，同样固定为账号。
+    let (options, chosen) = summary_seller_choice(
+        Some("c002".to_owned()),
+        vec!["红姐".to_owned()],
+        "全部销售员",
+    );
+    assert_eq!(chosen, "c002");
+    assert_eq!(options, vec!["c002".to_owned()]);
+
+    // 管理员：仍可选「全部销售员」或任意销售员。
+    let (options, chosen) = summary_seller_choice(
+        None,
+        vec!["红姐".to_owned(), "阿强".to_owned()],
+        "全部销售员",
+    );
+    assert_eq!(chosen, "全部销售员");
+    assert_eq!(
+        options,
+        vec!["全部销售员".to_owned(), "红姐".to_owned(), "阿强".to_owned()]
+    );
+}

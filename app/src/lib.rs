@@ -11972,6 +11972,31 @@ fn settings_editable(role: AccountRole) -> bool {
     role.is_admin()
 }
 
+/// 汇总页「销售员」筛选的选项与选中值：员工账号固定为登录账号本人
+/// （`visible_seller` 传入 `current_seller_name()`：员工姓名，没有姓名时回退
+/// 登录账号），下拉里也只有本人一项；管理员仍可选「全部销售员」或任意销售员。
+fn summary_seller_choice(
+    visible_seller: Option<String>,
+    all_sellers: Vec<String>,
+    current: &str,
+) -> (Vec<String>, String) {
+    if let Some(mine) = visible_seller {
+        return (vec![mine.clone()], mine);
+    }
+    let mut options = vec!["全部销售员".to_owned()];
+    for name in all_sellers {
+        if !options.iter().any(|existing| existing == &name) {
+            options.push(name);
+        }
+    }
+    let chosen = if options.iter().any(|name| name == current) {
+        current.to_owned()
+    } else {
+        "全部销售员".to_owned()
+    };
+    (options, chosen)
+}
+
 fn settings_number_row(
     ui: &mut egui::Ui,
     label: &str,
