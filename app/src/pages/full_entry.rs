@@ -345,8 +345,8 @@ pub(crate) fn full_entry_page(&mut self, ui: &mut egui::Ui) {
                 )
             })
         });
-    let ime_enter = std::mem::take(&mut self.ime_enter_pending) && !self.remark_open;
-    if Self::order_submit_requested(submitted, enter_pressed, ime_enter) {
+    let ime_enter = std::mem::take(&mut self.ime_enter_pending);
+    if !self.remark_open && Self::order_submit_requested(submitted, enter_pressed, ime_enter) {
         if !open {
             self.toast = Some(
                 lock_reason
@@ -430,16 +430,14 @@ pub(crate) fn full_entry_page(&mut self, ui: &mut egui::Ui) {
         Stroke::new(1.2_f32, Color32::from_rgb(130, 130, 135)),
         egui::StrokeKind::Inside,
     );
-    let remark_empty = self.order_remark.trim().is_empty();
-    let remark_text = if remark_empty {
-        "备注".to_owned()
-    } else {
-        self.order_remark.clone()
-    };
-    let remark_color = if remark_empty {
-        Color32::from_rgb(110, 110, 110)
-    } else {
-        INK
+    let remark_box = remark_box_text(&self.order_remark);
+    let remark_font = FontId::proportional(15.0);
+    let (remark_text, remark_color) = match remark_box {
+        None => (t("备注").to_owned(), Color32::from_rgb(110, 110, 110)),
+        Some(text) => (
+            ellipsize_single_line(ui, &text, &remark_font, remark_rect.width() - 36.0),
+            INK,
+        ),
     };
     ui.painter()
         .with_clip_rect(remark_rect.shrink2(Vec2::new(16.0, 4.0)))
@@ -447,7 +445,7 @@ pub(crate) fn full_entry_page(&mut self, ui: &mut egui::Ui) {
             Pos2::new(remark_rect.left() + 18.0, remark_rect.center().y),
             Align2::LEFT_CENTER,
             remark_text,
-            FontId::proportional(15.0),
+            remark_font,
             remark_color,
         );
     if ui
@@ -470,6 +468,7 @@ pub(crate) fn full_entry_page(&mut self, ui: &mut egui::Ui) {
     if self.remark_open {
         let mut visible = self.remark_open;
         let mut remark = self.order_remark.clone();
+        let mut remark_submitted = false;
         dialog_window(t("备注"))
             .open(&mut visible)
             .collapsible(false)
@@ -481,16 +480,21 @@ pub(crate) fn full_entry_page(&mut self, ui: &mut egui::Ui) {
                 if !ui.memory(|m| m.has_focus(remark_id)) {
                     ui.memory_mut(|m| m.request_focus(remark_id));
                 }
-                soft_text_field_styled(
+                remark_submitted = soft_text_field_styled(
                     ui,
                     remark_id,
                     &mut remark,
                     t("输入本单备注"),
                     false,
                     FieldStyle::new(),
-                );
+                )
+                .submitted;
             });
         self.order_remark = remark;
+        // 回车即确认备注并收起弹窗，备注内容随即显示在备注框里。
+        if Self::remark_dialog_confirmed(remark_submitted, ime_enter) {
+            visible = false;
+        }
         self.remark_open = visible;
         if !visible {
             // 关闭备注弹窗：一起放掉它占着的焦点与键盘。

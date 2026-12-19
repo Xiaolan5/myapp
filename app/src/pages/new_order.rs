@@ -14,19 +14,66 @@ pub(crate) fn new_order_page(&mut self, ui: &mut egui::Ui) {
     let gap_pad = 10.0;
     let row_h = 46.0;
     let row_gap = 6.0;
-    // Everything but the ticket canvas has a fixed height. When the soft
-    // keyboard takes the lower part of the screen the canvas shrinks, so
-    // the countdown, header, chips and action pad all stay visible - the
-    // reference screenshots do exactly this instead of scrolling away.
-    let fixed_h = count_h + gap_card + tools_h + gap_pad + row_h + row_gap + row_h + 12.0;
+    let head_h = 96.0;
+    let chip_pad = 14.0;
+    let chip_gap = 8.0;
+    let chip_h = 38.0;
+    let chip_row_gap = 10.0;
+    let chip_w = (w - chip_pad * 2.0 - chip_gap * 2.0) / 3.0;
+    let ticket_count = self.draft_tickets.len();
+    let chip_rows = (ticket_count + 2) / 3;
+    let chips_block_h = if chip_rows == 0 {
+        0.0
+    } else {
+        chip_rows as f32 * chip_h + (chip_rows - 1) as f32 * chip_row_gap
+    };
+    // 键盘弹出时底部工具行/操作区/输入框钉在键盘上方，上方倒计时+卡片占满
+    // 剩余高度；号码多到装不下时卡片随行数增高，内容平滑上移（参考图）。
+    let keyboard_up = keyboard_height() > 4.0;
     let viewport_h = ui.clip_rect().height();
-    let card_h = (viewport_h - fixed_h).clamp(180.0, 500.0);
-    let total_h = fixed_h + card_h;
+    let bottom_block_h = tools_h + gap_pad + row_h + row_gap + row_h + 12.0;
+    let (total_h, card_h, keyboard_tools_y) = if keyboard_up {
+        let total_h = viewport_h.max(bottom_block_h + count_h + 60.0);
+        let tools_y = total_h - bottom_block_h;
+        let top_area_h = (tools_y - gap_card).max(count_h + 60.0);
+        let fill_card_h = (top_area_h - count_h).max(60.0);
+        let needed_card_h = head_h + chips_block_h + chip_pad * 2.0;
+        (total_h, needed_card_h.max(fill_card_h), Some(tools_y))
+    } else {
+        let fixed_h = count_h + gap_card + bottom_block_h;
+        let card_h = (viewport_h - fixed_h).clamp(180.0, 500.0);
+        (fixed_h + card_h, card_h, None)
+    };
     let (area, _) =
         ui.allocate_exact_size(Vec2::new(ui.available_width().max(w), total_h), Sense::hover());
     let left = area.left() + (area.width() - w) * 0.5;
-    let top = area.top();
     let painter = ui.painter().clone();
+    let (tools_y, content_bottom, top_clip) = if let Some(rel_y) = keyboard_tools_y {
+        let tools_y = area.top() + rel_y;
+        let content_bottom = tools_y - gap_card;
+        let clip = Rect::from_min_max(
+            Pos2::new(area.left(), area.top()),
+            Pos2::new(area.right(), content_bottom),
+        );
+        (tools_y, content_bottom, clip)
+    } else {
+        let tools_y = area.top() + count_h + card_h + gap_card;
+        (tools_y, area.bottom(), area)
+    };
+    if keyboard_up {
+        let target_shift = (count_h + card_h - (content_bottom - area.top())).max(0.0);
+        let dt = ui.input(|i| i.stable_dt).min(0.05).max(0.0);
+        let next = animate_shift(self.new_order_shift, target_shift, dt);
+        if (next - target_shift).abs() > 0.01 {
+            ui.ctx().request_repaint();
+        }
+        self.new_order_shift = next;
+    } else {
+        self.new_order_shift = 0.0;
+    }
+    let shift = if keyboard_up { self.new_order_shift } else { 0.0 };
+    let top = area.top() - shift;
+    let top_painter = painter.with_clip_rect(top_clip);
     let now_secs = self.now_seconds();
     let lock_reason = ordering_block_reason(&self.rules, now_secs);
     let open = lock_reason.is_none();
@@ -40,11 +87,11 @@ pub(crate) fn new_order_page(&mut self, ui: &mut egui::Ui) {
     let icon_w = 30.0;
     let start = left + (w - (icon_w + 6.0 + galley.size().x)) * 0.5;
     let cy = top + count_h * 0.5;
-    paint_stopwatch(&painter, Pos2::new(start + icon_w * 0.5, cy), 13.0);
+    paint_stopwatch(&top_painter, Pos2::new(start + icon_w * 0.5, cy), 13.0);
     // The reference uses a heavy black face; our font has no bold cut, so
     // the glyphs are stamped a few times with sub-pixel offsets.
     for (dx, dy) in [(0.0, 0.0), (0.7, 0.0), (0.0, 0.7)] {
-        painter.galley(
+        top_painter.galley(
             Pos2::new(start + icon_w + 6.0 + dx, cy - galley.size().y * 0.5 + dy),
             galley.clone(),
             Color32::BLACK,
@@ -52,7 +99,7 @@ pub(crate) fn new_order_page(&mut self, ui: &mut egui::Ui) {
     }
     if let Some(badge) = countdown_badge(&self.rules, now_secs) {
         let urgent = badge == t("已锁单");
-        painter.text(
+        top_painter.text(
             Pos2::new(count_rect.right() - 4.0, cy),
             Align2::RIGHT_CENTER,
             badge,
@@ -63,15 +110,14 @@ pub(crate) fn new_order_page(&mut self, ui: &mut egui::Ui) {
 
     // ---- grey ticket canvas --------------------------------------------
     let card = Rect::from_min_size(Pos2::new(left, top + count_h), Vec2::new(w, card_h));
-    painter.rect_filled(card, 0.0, ENTRY_CARD);
-    let head_h = 96.0;
+    top_painter.rect_filled(card, 0.0, ENTRY_CARD);
     let head = Rect::from_min_size(card.min, Vec2::new(w, head_h));
     let cx = left + w * 0.5;
 
     // 订单编号：落单页卡片顶部独立一行，进入页面即预生成、落单后立即
     // 换新。提示用户这是本单在云端数据库里的正式编号。
     let no_y = head.top() + 14.0;
-    painter.text(
+    top_painter.text(
         Pos2::new(left + 20.0, no_y),
         Align2::LEFT_CENTER,
         t("订单编号"),
@@ -86,19 +132,20 @@ pub(crate) fn new_order_page(&mut self, ui: &mut egui::Ui) {
     let no_g = ui.fonts(|f| {
         f.layout_no_wrap(no_text.clone(), FontId::proportional(15.0), ENTRY_BLUE_DARK)
     });
-    painter.galley(Pos2::new(left + w - 20.0 - no_g.size().x, no_y - no_g.size().y * 0.5), no_g, ENTRY_BLUE_DARK);
+    top_painter.galley(Pos2::new(left + w - 20.0 - no_g.size().x, no_y - no_g.size().y * 0.5), no_g, ENTRY_BLUE_DARK);
 
     let logo_y = head.top() + 52.0;
-    paint_tt(&painter, Pos2::new(left + 20.0, logo_y));
+    paint_tt(&top_painter, Pos2::new(left + 20.0, logo_y));
     // 左上角 TT 图标：点击弹出「请输入单号」，按落单记录里的单号把该单
     // 的号码恢复回当前草稿（参考图：TT → 输入单号 → 恢复后的落单页）。
     let tt_hit = Rect::from_min_size(
         Pos2::new(left + 4.0, logo_y - 24.0),
         Vec2::new(64.0, 48.0),
     );
-    if ui
-        .interact(tt_hit, ui.id().with("tt_restore"), Sense::click())
-        .clicked()
+    if top_clip.contains(tt_hit.center())
+        && ui
+            .interact(tt_hit, ui.id().with("tt_restore"), Sense::click())
+            .clicked()
     {
         self.restore_open = true;
         self.restore_input.clear();
@@ -114,11 +161,12 @@ pub(crate) fn new_order_page(&mut self, ui: &mut egui::Ui) {
     // 右上角二维码图标：打开扫码页（参考图一橙红取景框），扫到订单二维码
     // 后把该单号码恢复到当前草稿；只读订单，不改动落单记录。
     let qr_c = Pos2::new(left + w - 34.0, logo_y);
-    paint_qr(&painter, qr_c);
+    paint_qr(&top_painter, qr_c);
     let qr_hit = Rect::from_center_size(qr_c, Vec2::splat(48.0));
-    if ui
-        .interact(qr_hit, ui.id().with("qr_scan"), Sense::click())
-        .clicked()
+    if top_clip.contains(qr_hit.center())
+        && ui
+            .interact(qr_hit, ui.id().with("qr_scan"), Sense::click())
+            .clicked()
     {
         #[cfg(target_os = "android")]
         {
@@ -141,8 +189,8 @@ pub(crate) fn new_order_page(&mut self, ui: &mut egui::Ui) {
     });
     let g1w = g1.size().x;
     let line1_w = g1w + g2.size().x;
-    painter.galley(Pos2::new(cx - line1_w * 0.5, head.top() + 32.0), g1, ENTRY_RED);
-    painter.galley(
+    top_painter.galley(Pos2::new(cx - line1_w * 0.5, head.top() + 32.0), g1, ENTRY_RED);
+    top_painter.galley(
         Pos2::new(cx - line1_w * 0.5 + g1w, head.top() + 32.0),
         g2,
         ENTRY_GREEN,
@@ -150,12 +198,12 @@ pub(crate) fn new_order_page(&mut self, ui: &mut egui::Ui) {
     let date_g = ui.fonts(|f| {
         f.layout_no_wrap(local_date_string(), title_font.clone(), ENTRY_RED)
     });
-    painter.galley(
+    top_painter.galley(
         Pos2::new(cx - date_g.size().x * 0.5, head.top() + 55.0),
         date_g,
         ENTRY_RED,
     );
-    painter.line_segment(
+    top_painter.line_segment(
         [
             Pos2::new(card.left(), head.bottom()),
             Pos2::new(card.right(), head.bottom()),
@@ -163,43 +211,37 @@ pub(crate) fn new_order_page(&mut self, ui: &mut egui::Ui) {
         Stroke::new(1.0_f32, Color32::from_rgb(210, 210, 210)),
     );
 
-    // Everything below the header is clipped to the canvas: when the soft
-    // keyboard squeezes the card, neither the watermark nor the chips may
-    // spill over the tool row and action pad underneath.
+    // Everything below the header is clipped to the canvas; the top-region
+    // painter is additionally clipped to the space above the pinned tool row.
     let canvas = Rect::from_min_max(Pos2::new(card.left(), head.bottom()), card.max);
-    let canvas_painter = painter.with_clip_rect(canvas);
+    let canvas_painter = top_painter.with_clip_rect(canvas);
     // Scale the mark with the available height so it stays entirely inside
     // the shrunken canvas instead of being sliced in half by the clip.
     let wm_scale = (canvas.height() / 148.0).clamp(0.45, 1.0);
     paint_lnb_watermark(&canvas_painter, canvas.center(), wm_scale);
 
     // ---- number chips (3 per row, × removes one ticket) -----------------
-    // Newest ticket first: the canvas is smallest while the keyboard is up,
-    // and row 0 is the only row guaranteed to stay visible. Showing the
-    // just-typed number at the top keeps it from being pushed under the
-    // tool row / keyboard when many numbers are on the slip.
-    let chip_pad = 14.0;
-    let chip_gap = 8.0;
-    let chip_h = 38.0;
-    let chip_w = (w - chip_pad * 2.0 - chip_gap * 2.0) / 3.0;
+    // 按录入顺序从旧到新排列，最新号码固定在最后一行；装不下时整块贴底、
+    // 旧行从画布顶部滑出，配合键盘弹出时内容上移，最新号码始终看得见。
+    let chips_fit = chips_block_h + chip_pad * 2.0 <= canvas.height();
+    let chip_y0 = if chips_fit {
+        canvas.top() + chip_pad
+    } else {
+        canvas.bottom() - chip_pad - chips_block_h
+    };
     let mut remove_index = None;
-    let ticket_count = self.draft_tickets.len();
-    for slot in 0..ticket_count {
-        let index = ticket_count - 1 - slot;
-        let ticket = &self.draft_tickets[index];
-        let col = slot % 3;
-        let row = slot / 3;
+    for (index, ticket) in self.draft_tickets.iter().enumerate() {
+        let col = index % 3;
+        let row = index / 3;
         let chip = Rect::from_min_size(
             Pos2::new(
                 left + chip_pad + col as f32 * (chip_w + chip_gap),
-                canvas.top() + 14.0 + row as f32 * (chip_h + 10.0),
+                chip_y0 + row as f32 * (chip_h + chip_row_gap),
             ),
             Vec2::new(chip_w, chip_h),
         );
-        // Later rows are always lower, so we can stop as soon as one no
-        // longer fits. This also keeps their × hit areas out of the pad.
-        if chip.max.y > canvas.bottom() {
-            break;
+        if !chip.intersects(canvas) || !chip.intersects(top_clip) {
+            continue;
         }
         canvas_painter.rect_filled(chip, 5.0, Color32::WHITE);
         canvas_painter.text(
@@ -211,13 +253,15 @@ pub(crate) fn new_order_page(&mut self, ui: &mut egui::Ui) {
         );
         let cross = Pos2::new(chip.right() - 15.0, chip.center().y);
         paint_cross(&canvas_painter, cross, 6.0, ENTRY_ORDER_RED);
-        if ui
-            .interact(
-                Rect::from_center_size(cross, Vec2::splat(28.0)),
-                ui.id().with(("chip_remove", index)),
-                Sense::click(),
-            )
-            .clicked()
+        if canvas.contains(cross)
+            && top_clip.contains(cross)
+            && ui
+                .interact(
+                    Rect::from_center_size(cross, Vec2::splat(28.0)),
+                    ui.id().with(("chip_remove", index)),
+                    Sense::click(),
+                )
+                .clicked()
         {
             remove_index = Some(index);
         }
@@ -227,7 +271,6 @@ pub(crate) fn new_order_page(&mut self, ui: &mut egui::Ui) {
     }
 
     // ---- 备注 / clipboard / 电子单 --------------------------------------
-    let tools_y = card.bottom() + gap_card;
     let tool_gap = 8.0;
     let clip_w = 64.0;
     let side_w = (w - clip_w - tool_gap * 2.0) * 0.5;
@@ -240,15 +283,39 @@ pub(crate) fn new_order_page(&mut self, ui: &mut egui::Ui) {
         Pos2::new(r_clip.right() + tool_gap, tools_y),
         Vec2::new(side_w, tools_h),
     );
-    paint_outline_button(
-        &painter,
+    let note_stroke = Stroke::new(1.0_f32, Color32::from_rgb(150, 150, 150));
+    painter.rect(
         r_note,
         23.0,
-        Stroke::new(1.0_f32, Color32::from_rgb(150, 150, 150)),
-        t("备注"),
-        16.0,
-        Color32::from_rgb(90, 90, 90),
+        Color32::WHITE,
+        note_stroke,
+        egui::StrokeKind::Inside,
     );
+    match remark_box_text(&self.order_remark) {
+        None => {
+            painter.text(
+                r_note.center(),
+                Align2::CENTER_CENTER,
+                t("备注"),
+                FontId::proportional(16.0),
+                Color32::from_rgb(90, 90, 90),
+            );
+        }
+        Some(remark) => {
+            // 已输入备注：备注框直接显示内容（超长省略），点击可继续修改。
+            let remark_font = FontId::proportional(14.0);
+            let label = ellipsize_single_line(ui, &remark, &remark_font, r_note.width() - 24.0);
+            painter
+                .with_clip_rect(r_note.shrink(2.0))
+                .text(
+                    Pos2::new(r_note.left() + 12.0, r_note.center().y),
+                    Align2::LEFT_CENTER,
+                    label,
+                    remark_font,
+                    Color32::from_rgb(50, 50, 50),
+                );
+        }
+    }
     painter.rect_filled(r_clip, 12.0, ENTRY_BLUE_DARK);
     paint_clipboard(&painter, r_clip.center());
     paint_outline_button(
@@ -465,7 +532,9 @@ pub(crate) fn new_order_page(&mut self, ui: &mut egui::Ui) {
     if self.restore_open {
         // 恢复单号弹窗：回车（含 IME 的 Enter）在弹窗里提交，不落到号码输入框。
         self.restore_dialog(&ctx, ime_enter);
-    } else if Self::order_submit_requested(submitted, enter_pressed, ime_enter) {
+    } else if !self.remark_open
+        && Self::order_submit_requested(submitted, enter_pressed, ime_enter)
+    {
         if !open {
             self.toast = Some(
                 lock_reason
@@ -480,6 +549,7 @@ pub(crate) fn new_order_page(&mut self, ui: &mut egui::Ui) {
     if self.remark_open {
         let mut visible = self.remark_open;
         let mut remark = self.order_remark.clone();
+        let mut remark_submitted = false;
         dialog_window(t("备注"))
             .open(&mut visible)
             .collapsible(false)
@@ -491,16 +561,21 @@ pub(crate) fn new_order_page(&mut self, ui: &mut egui::Ui) {
                 if !ui.memory(|m| m.has_focus(remark_id)) {
                     ui.memory_mut(|m| m.request_focus(remark_id));
                 }
-                soft_text_field_styled(
+                remark_submitted = soft_text_field_styled(
                     ui,
                     remark_id,
                     &mut remark,
                     t("输入本单备注"),
                     false,
                     FieldStyle::new(),
-                );
+                )
+                .submitted;
             });
         self.order_remark = remark;
+        // 回车即确认备注并收起弹窗，备注内容随即显示在落单页的备注框里。
+        if Self::remark_dialog_confirmed(remark_submitted, ime_enter) {
+            visible = false;
+        }
         self.remark_open = visible;
         if !visible {
             // 关闭备注弹窗：一起放掉它占着的焦点与键盘。

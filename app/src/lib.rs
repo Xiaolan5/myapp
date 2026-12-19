@@ -87,7 +87,7 @@ const BLUETOOTH_PRINTERS: &[&str] = &[
 
 /// 本机 App 版本号：与 `build.gradle.kts` 的 versionCode 保持一致，
 /// 版本检查时与线上清单的 versionCode 比较。
-const APP_VERSION_CODE: u32 = 106;
+const APP_VERSION_CODE: u32 = 107;
 /// 版本名取自 Cargo.toml，随构建自动更新。
 const APP_VERSION_NAME: &str = env!("CARGO_PKG_VERSION");
 /// 用户点过「稍后」的版本号（本机设置；sync_ 前缀避免被 persist 清理）。
@@ -1258,6 +1258,39 @@ fn sync_ime_host(text: &str) {
 #[cfg(not(target_os = "android"))]
 fn sync_ime_host(_text: &str) {}
 
+/// 软键盘当前占用高度（逻辑像素）：Android 读真实 IME 高度，桌面截图
+/// harness 可用 `--keyboard <px>` 模拟，方便核对键盘弹出时的布局。
+fn keyboard_height() -> f32 {
+    #[cfg(target_os = "android")]
+    let real = ime::keyboard_height();
+    #[cfg(not(target_os = "android"))]
+    let real = 0.0_f32;
+    real.max(simulated_keyboard_height())
+}
+
+fn simulated_keyboard_height() -> f32 {
+    static VALUE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| {
+        let args: Vec<String> = std::env::args().collect();
+        args.windows(2)
+            .find(|pair| pair[0] == "--keyboard")
+            .and_then(|pair| pair[1].trim().parse::<f32>().ok())
+            .filter(|height| *height > 4.0)
+            .unwrap_or(0.0)
+    })
+}
+
+/// 落单页键盘弹出时，上方内容随号码增多平滑上移：按真实帧时间指数逼近
+/// 目标偏移，避免一帧跳到位。
+fn animate_shift(current: f32, target: f32, dt: f32) -> f32 {
+    let next = current + (target - current) * (1.0 - (-dt * 10.0).exp());
+    if (target - next).abs() < 0.3 {
+        target
+    } else {
+        next
+    }
+}
+
 /// 剪贴板读取结果的收件箱：Android 由 Java 回调写入，桌面由 arboard 同步写入。
 fn clipboard_inbox() -> &'static std::sync::Mutex<Option<String>> {
     static INBOX: std::sync::OnceLock<std::sync::Mutex<Option<String>>> = std::sync::OnceLock::new();
@@ -2224,6 +2257,9 @@ struct App {
     /// 备注弹窗与备注内容（落单页）。
     order_remark: String,
     remark_open: bool,
+    /// 落单页键盘弹出时上方内容的上移量（逻辑像素），按真实时间平滑逼近
+    /// 目标值，号码增多时内容慢慢往上挪而不是一帧跳过去。
+    new_order_shift: f32,
     /// 「电子单」整页预览：打开后盖住整个界面，顶部有返回与分享。
     draft_slip_open: bool,
     /// 电子单展示的订单内容（点电子单时先落单再定格）。
@@ -3128,8 +3164,9 @@ impl App {
             draft_ticket_no: String::new(),
             full_grid: vec![String::new(); 100],
             full_synced: false,
-            order_remark: String::new(),
+            order_remark: remark_argument().unwrap_or_default(),
             remark_open: false,
+            new_order_shift: 0.0,
             draft_slip_open: std::env::args().any(|arg| arg == "--slip-open"),
             slip_data: None,
             slip_share_pending: std::env::args().any(|arg| arg == "--slip-share"),
@@ -3648,20 +3685,13 @@ impl App {
     /// the navigation bar above it — stay clear of it. The window itself is not
     /// resized (`adjustNothing`), which keeps the surface from flickering.
     fn keyboard_gap(&self, ctx: &egui::Context) {
-        #[cfg(target_os = "android")]
-        {
-            let height = ime::keyboard_height();
-            if height > 4.0 {
-                egui::TopBottomPanel::bottom("keyboard_gap")
-                    .exact_height(height)
-                    .resizable(false)
-                    .frame(Frame::new().fill(BG))
-                    .show(ctx, |_| {});
-            }
-        }
-        #[cfg(not(target_os = "android"))]
-        {
-            let _ = ctx;
+        let height = keyboard_height();
+        if height > 4.0 {
+            egui::TopBottomPanel::bottom("keyboard_gap")
+                .exact_height(height)
+                .resizable(false)
+                .frame(Frame::new().fill(BG))
+                .show(ctx, |_| {});
         }
     }
 
@@ -3697,6 +3727,7 @@ impl App {
         self.toast = None;
         self.drawer_open = false;
         self.remark_open = false;
+        self.new_order_shift = 0.0;
         self.draft_slip_open = false;
         self.slip_data = None;
         self.slip_share_pending = false;
@@ -5993,6 +6024,12 @@ impl App {
     /// Merge them into one boolean so a number can never be added twice.
     fn order_submit_requested(submitted: bool, enter_pressed: bool, ime_enter: bool) -> bool {
         submitted || enter_pressed || ime_enter
+    }
+
+    /// 备注弹窗里的回车：直接确认并收起弹窗。桌面键盘走 egui 的
+    /// `submitted`，Android 输入法另有直接通道，两者任一到达都算确认。
+    fn remark_dialog_confirmed(submitted: bool, ime_enter: bool) -> bool {
+        submitted || ime_enter
     }
 
     /// 「请输入单号」弹窗（参考图二）：白底小卡片，左侧带蓝色下划线的单号
@@ -15159,6 +15196,14 @@ fn lock_time_badge(rules: &Rules) -> Option<String> {
 
 /// `--draft 12*3,33*3,5464*1` seeds the order canvas for screenshot checks.
 /// Desktop-only convenience: Android has no such argument.
+/// Optional `--remark <text>` prefill for screenshot harness runs.
+fn remark_argument() -> Option<String> {
+    let args: Vec<String> = std::env::args().collect();
+    args.windows(2)
+        .find(|pair| pair[0] == "--remark")
+        .map(|pair| pair[1].clone())
+}
+
 fn draft_argument() -> Vec<Ticket> {
     let args: Vec<String> = std::env::args().collect();
     let Some(spec) = args
@@ -15400,6 +15445,39 @@ fn paint_clipboard(painter: &egui::Painter, c: Pos2) {
         1.0,
         Color32::WHITE,
     );
+}
+
+/// 备注框里的单行展示文本：空备注返回 `None`（继续显示占位「备注」），
+/// 非空时把换行压成空格，供落单页与输入全单页的备注框显示。
+fn remark_box_text(remark: &str) -> Option<String> {
+    let collapsed: String = remark
+        .chars()
+        .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch })
+        .collect();
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+/// 单行文本超宽时保留开头并追加省略号，避免备注长文本被硬切。
+fn ellipsize_single_line(ui: &egui::Ui, text: &str, font: &FontId, max_width: f32) -> String {
+    let measure =
+        |s: &str| ui.fonts(|f| f.layout_no_wrap(s.to_owned(), font.clone(), INK).size().x);
+    if measure(text) <= max_width {
+        return text.to_owned();
+    }
+    let mut chars: Vec<char> = text.chars().collect();
+    while !chars.is_empty() {
+        chars.pop();
+        let candidate = format!("{}…", chars.iter().collect::<String>());
+        if measure(&candidate) <= max_width {
+            return candidate;
+        }
+    }
+    "…".to_owned()
 }
 
 fn paint_outline_button(
