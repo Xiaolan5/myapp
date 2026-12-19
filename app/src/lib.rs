@@ -11998,6 +11998,125 @@ fn summary_seller_choice(
     (options, chosen)
 }
 
+/// 汇总页的销售员名册：在后台同步的员工列表基础上，补齐所有还没覆盖到的
+/// 登录账号（管理员落单时 `seller` 记的是登录账号，没有员工档案；无姓名的
+/// 员工也会回退成账号）。这样「所有店铺」与具体门店、「全部销售员」与具体
+/// 销售员的筛选口径一致，管理员自己的订单不会切到门店就消失，底部销售员
+/// 卡片也和下拉选项一一对应。
+pub(crate) fn summary_roster(
+    accounts: &[Account],
+    users: &[ManagedUser],
+    sellers: &[Seller],
+    fallback_rate: f64,
+) -> Vec<Seller> {
+    let mut roster: Vec<Seller> = sellers.to_vec();
+    for account in accounts {
+        let user = users.iter().find(|user| user.account == account.username);
+        let name = user
+            .map(|user| user.name.trim().to_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| account.username.clone());
+        if name.is_empty() || roster.iter().any(|seller| seller.name == name) {
+            continue;
+        }
+        let rate = user
+            .map(|user| parse_commission_rate(&user.commission, fallback_rate))
+            .unwrap_or(fallback_rate);
+        roster.push(Seller {
+            name,
+            store: account.store.trim().to_owned(),
+            commission_rate: rate,
+            active: user.map(|user| user.active).unwrap_or(true),
+        });
+    }
+    roster
+}
+
+/// 某位销售员的佣金比例：名册里有就用他自己的，否则退回全局规则。
+pub(crate) fn seller_rate_for(roster: &[Seller], name: &str, fallback: f64) -> f64 {
+    roster
+        .iter()
+        .find(|seller| seller.name == name)
+        .map(|seller| seller.commission_rate)
+        .unwrap_or(fallback)
+}
+
+/// 店铺与销售员联动：店铺切到具体门店后，不属于该门店的销售员回到
+/// 「全部销售员」；「所有店铺」则保留当前选中的销售员。
+pub(crate) fn normalize_summary_seller(roster: &[Seller], store: &str, seller: &mut String) {
+    if store != "所有店铺" && seller.as_str() != "全部销售员" {
+        let belongs = roster
+            .iter()
+            .any(|entry| entry.name == *seller && entry.store == store);
+        if !belongs {
+            *seller = "全部销售员".to_owned();
+        }
+    }
+}
+
+/// 汇总页顶部各表共用的合计数据。
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct SummaryTotals {
+    pub two_qty: u32,
+    pub two_sales: f64,
+    pub two_commission: f64,
+    pub four_qty: u32,
+    pub four_sales: f64,
+    pub four_commission: f64,
+    pub winnings: f64,
+}
+
+/// 按订单汇总两位数/四位数销量、佣金与中奖金额。佣金按每位销售员自己的
+/// 费率计算，不能拿全局默认比例一刀切；这样「全部销售员 / 所有店铺」的
+/// 合计才能和底部各销售员卡片逐人对上。
+pub(crate) fn summary_totals_for(orders: &[&Order], roster: &[Seller], rules: &Rules) -> SummaryTotals {
+    let mut totals = SummaryTotals::default();
+    for order in orders {
+        let rate = seller_rate_for(roster, &order.seller, rules.seller_commission);
+        for ticket in &order.tickets {
+            let quantity = ticket.quantity as f64;
+            match ticket.kind {
+                TicketKind::TwoDigit => {
+                    totals.two_qty += ticket.quantity;
+                    let amount = quantity * rules.price_two;
+                    totals.two_sales += amount;
+                    totals.two_commission += amount * rate;
+                }
+                TicketKind::FourDigit => {
+                    totals.four_qty += ticket.quantity;
+                    let amount = quantity * rules.price_four;
+                    totals.four_sales += amount;
+                    totals.four_commission += amount * rate;
+                }
+            }
+            totals.winnings += ticket_winnings_for(rules, ticket);
+        }
+    }
+    totals
+}
+
+/// 汇总页订单筛选：排除作废单，按日期、门店（经销售员归属映射）与销售员过滤。
+pub(crate) fn summary_orders_for<'a>(
+    orders: &'a [Order],
+    roster: &[Seller],
+    date: &str,
+    store: &str,
+    seller: &str,
+) -> Vec<&'a Order> {
+    orders
+        .iter()
+        .filter(|order| !order.voided)
+        .filter(|order| order_day(order) == date)
+        .filter(|order| {
+            store == "所有店铺"
+                || roster
+                    .iter()
+                    .any(|entry| entry.name == order.seller && entry.store == store)
+        })
+        .filter(|order| seller == "全部销售员" || order.seller == seller)
+        .collect()
+}
+
 fn settings_number_row(
     ui: &mut egui::Ui,
     label: &str,

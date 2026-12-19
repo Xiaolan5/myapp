@@ -12,33 +12,25 @@ pub(crate) fn summary_page(&mut self, ui: &mut egui::Ui) {
         .cloned()
         .collect::<Vec<_>>();
     let orders: Vec<&Order> = picked.iter().collect();
-    let rate = self.summary_rate();
-
-    let mut two_qty = 0_u32;
-    let mut two_sales = 0.0_f64;
-    let mut four_qty = 0_u32;
-    let mut four_sales = 0.0_f64;
-    let mut winnings = 0.0_f64;
-    for order in &orders {
-        for ticket in &order.tickets {
-            let quantity = ticket.quantity as f64;
-            match ticket.kind {
-                TicketKind::TwoDigit => {
-                    two_qty += ticket.quantity;
-                    two_sales += quantity * self.rules.price_two;
-                }
-                TicketKind::FourDigit => {
-                    four_qty += ticket.quantity;
-                    four_sales += quantity * self.rules.price_four;
-                }
-            }
-            winnings += self.ticket_winnings(ticket);
-        }
-    }
-    let two_commission = two_sales * rate;
-    let four_commission = four_sales * rate;
+    let roster = self.summary_roster();
+    let SummaryTotals {
+        two_qty,
+        two_sales,
+        two_commission,
+        four_qty,
+        four_sales,
+        four_commission,
+        winnings,
+    } = summary_totals_for(&orders, &roster, &self.rules);
     let turnover = two_sales + four_sales;
     let commission = two_commission + four_commission;
+    // 「佣金 X%」：选定具体销售员显示他的费率；「全部销售员」可能是混合费率，
+    // 显示按营业额加权的实际佣金比例。
+    let rate = if self.summary_seller == "全部销售员" && turnover > 0.0 {
+        commission / turnover
+    } else {
+        self.summary_rate()
+    };
     let income = turnover - commission;
     let profit = income - winnings;
     let redeemed: f64 = orders
@@ -341,13 +333,9 @@ pub(crate) fn seller_sales_cards(&self, ui: &mut egui::Ui) {
     if groups.is_empty() {
         return;
     }
+    let roster = self.summary_roster();
     for (name, rows) in groups {
-        let rate = self
-            .sellers
-            .iter()
-            .find(|seller| seller.name == name)
-            .map(|seller| seller.commission_rate)
-            .unwrap_or(self.rules.seller_commission);
+        let rate = seller_rate_for(&roster, &name, self.rules.seller_commission);
         let mut sales = 0.0_f64;
         let mut winnings = 0.0_f64;
         for order in &rows {
@@ -404,17 +392,27 @@ pub(crate) fn summary_filters(&mut self, ui: &mut egui::Ui) {
     let mut date_options: Vec<String> = dates.iter().rev().cloned().collect();
     date_options.retain(|date| !date.is_empty());
 
+    let roster = self.summary_roster();
     let mut stores = vec!["所有店铺".to_owned()];
-    stores.extend(self.stores.iter().map(|store| store.name.clone()));
+    for store in self
+        .stores
+        .iter()
+        .map(|store| store.name.trim())
+        .chain(roster.iter().map(|seller| seller.store.as_str()))
+    {
+        if !store.is_empty() && !stores.iter().any(|existing| existing == store) {
+            stores.push(store.to_owned());
+        }
+    }
+
+    // 店铺与销售员联动：换了店铺后，不属于该店铺的销售员回到「全部销售员」。
+    normalize_summary_seller(&roster, &self.summary_store, &mut self.summary_seller);
 
     // 员工账号的销售员固定为登录账号本人（姓名，无姓名回退账号），
     // 汇总数据也只统计本人名下的订单；管理员照常可选全部销售员。
-    let all_sellers: Vec<String> = self
-        .sellers
+    let all_sellers: Vec<String> = roster
         .iter()
-        .filter(|seller| {
-            self.summary_store == "所有店铺" || seller.store == self.summary_store
-        })
+        .filter(|seller| self.summary_store == "所有店铺" || seller.store == self.summary_store)
         .map(|seller| seller.name.clone())
         .collect();
     let (sellers, chosen_seller) =
@@ -478,20 +476,14 @@ pub(crate) fn available_dates(&self) -> Vec<String> {
 }
 
 pub(crate) fn summary_orders(&self) -> Vec<&Order> {
-    self.orders
-        .iter()
-        .filter(|order| !order.voided)
-        .filter(|order| order_day(order) == self.summary_date)
-        .filter(|order| {
-            self.summary_store == "所有店铺"
-                || self.sellers.iter().any(|seller| {
-                    seller.name == order.seller && seller.store == self.summary_store
-                })
-        })
-        .filter(|order| {
-            self.summary_seller == "全部销售员" || order.seller == self.summary_seller
-        })
-        .collect()
+    let roster = self.summary_roster();
+    summary_orders_for(
+        &self.orders,
+        &roster,
+        &self.summary_date,
+        &self.summary_store,
+        &self.summary_seller,
+    )
 }
 
 /// Commission rate shown everywhere on the summary page: the picked seller's
@@ -500,10 +492,16 @@ pub(crate) fn summary_rate(&self) -> f64 {
     if self.summary_seller == "全部销售员" {
         return self.rules.seller_commission;
     }
-    self.sellers
-        .iter()
-        .find(|seller| seller.name == self.summary_seller)
-        .map(|seller| seller.commission_rate)
-        .unwrap_or(self.rules.seller_commission)
+    seller_rate_for(&self.summary_roster(), &self.summary_seller, self.rules.seller_commission)
+}
+
+/// 当前账号表 + 员工档案 + 已联动销售员合成的汇总页名册。
+pub(crate) fn summary_roster(&self) -> Vec<Seller> {
+    summary_roster(
+        &self.accounts,
+        &self.users,
+        &self.sellers,
+        self.rules.seller_commission,
+    )
 }
 }

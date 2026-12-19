@@ -157,3 +157,217 @@ fn employee_summary_seller_is_the_logged_in_account() {
         vec!["全部销售员".to_owned(), "红姐".to_owned(), "阿强".to_owned()]
     );
 }
+
+fn summary_test_order(
+    id: &str,
+    date: &str,
+    seller: &str,
+    kind: TicketKind,
+    quantity: u32,
+    voided: bool,
+) -> Order {
+    Order {
+        id: id.to_owned(),
+        date: date.to_owned(),
+        seller: seller.to_owned(),
+        customer: String::new(),
+        tickets: vec![Ticket {
+            kind,
+            number: "12".to_owned(),
+            quantity,
+        }],
+        total: 0.0,
+        commission: 0.0,
+        redeemed: false,
+        qr_token: String::new(),
+        ticket_no: id.to_owned(),
+        voided,
+        voided_at: String::new(),
+        redeemed_at: String::new(),
+    }
+}
+
+fn summary_test_user(account: &str, name: &str, commission: &str) -> ManagedUser {
+    ManagedUser {
+        name: name.to_owned(),
+        account: account.to_owned(),
+        commission: commission.to_owned(),
+        license_start: String::new(),
+        license_end: String::new(),
+        active: true,
+        limits: Vec::new(),
+    }
+}
+
+#[test]
+fn summary_roster_covers_admins_and_nameless_employees() {
+    let accounts = vec![
+        Account {
+            username: "admin".to_owned(),
+            password: String::new(),
+            store: "中心店".to_owned(),
+            role: AccountRole::Admin,
+        },
+        Account {
+            username: "c003".to_owned(),
+            password: String::new(),
+            store: "中心店".to_owned(),
+            role: AccountRole::Employee,
+        },
+        Account {
+            username: "c009".to_owned(),
+            password: String::new(),
+            store: "中心店".to_owned(),
+            role: AccountRole::Employee,
+        },
+        Account {
+            username: "c005".to_owned(),
+            password: String::new(),
+            store: "老街店".to_owned(),
+            role: AccountRole::Employee,
+        },
+    ];
+    let users = vec![
+        summary_test_user("c003", "红姐", "0.2"),
+        summary_test_user("c009", "  ", "0.1"),
+        summary_test_user("c005", "测试员工", "0.15"),
+    ];
+    let sellers = vec![Seller {
+        name: "红姐".to_owned(),
+        store: "中心店".to_owned(),
+        commission_rate: 0.2,
+        active: true,
+    }];
+    let roster = summary_roster(&accounts, &users, &sellers, 0.05);
+    let names: Vec<&str> = roster.iter().map(|seller| seller.name.as_str()).collect();
+    assert_eq!(names, vec!["红姐", "admin", "c009", "测试员工"]);
+    assert_eq!(
+        roster.iter().filter(|seller| seller.name == "红姐").count(),
+        1,
+        "已在员工列表里的销售员不重复"
+    );
+    assert_eq!(roster[1].store, "中心店");
+    assert!((roster[1].commission_rate - 0.05).abs() < 1e-9, "管理员用全局默认佣金");
+    assert_eq!(roster[2].name, "c009", "员工没有姓名时回退登录账号");
+    assert!((roster[2].commission_rate - 0.1).abs() < 1e-9);
+    assert_eq!(roster[3].store, "老街店");
+    assert!((roster[3].commission_rate - 0.15).abs() < 1e-9);
+}
+
+#[test]
+fn summary_store_filter_keeps_admin_orders_and_matches_seller_dropdown() {
+    let roster = vec![
+        Seller {
+            name: "红姐".to_owned(),
+            store: "中心店".to_owned(),
+            commission_rate: 0.2,
+            active: true,
+        },
+        Seller {
+            name: "admin".to_owned(),
+            store: "中心店".to_owned(),
+            commission_rate: 0.05,
+            active: true,
+        },
+        Seller {
+            name: "测试员工".to_owned(),
+            store: "老街店".to_owned(),
+            commission_rate: 0.15,
+            active: true,
+        },
+    ];
+    let orders = vec![
+        summary_test_order("a1", "2026-12-19 10:00", "admin", TicketKind::TwoDigit, 1, false),
+        summary_test_order("a2", "2026-12-19 11:00", "红姐", TicketKind::TwoDigit, 1, false),
+        summary_test_order("a3", "2026-12-19 12:00", "测试员工", TicketKind::FourDigit, 1, false),
+        summary_test_order("a4", "2026-12-19 13:00", "红姐", TicketKind::TwoDigit, 1, true),
+    ];
+    let ids = |list: Vec<&Order>| list.into_iter().map(|order| order.id.clone()).collect::<Vec<_>>();
+    assert_eq!(
+        ids(summary_orders_for(&orders, &roster, "2026-12-19", "所有店铺", "全部销售员")),
+        vec!["a1", "a2", "a3"],
+        "作废单不计入"
+    );
+    assert_eq!(
+        ids(summary_orders_for(&orders, &roster, "2026-12-19", "中心店", "全部销售员")),
+        vec!["a1", "a2"],
+        "切到具体门店后管理员自己的单不能消失"
+    );
+    assert_eq!(
+        ids(summary_orders_for(&orders, &roster, "2026-12-19", "老街店", "全部销售员")),
+        vec!["a3"]
+    );
+    assert_eq!(
+        ids(summary_orders_for(&orders, &roster, "2026-12-19", "中心店", "admin")),
+        vec!["a1"]
+    );
+    assert_eq!(
+        ids(summary_orders_for(&orders, &roster, "2026-12-19", "所有店铺", "红姐")),
+        vec!["a2"]
+    );
+}
+
+#[test]
+fn summary_store_change_resets_seller_from_other_store() {
+    let roster = vec![
+        Seller {
+            name: "红姐".to_owned(),
+            store: "中心店".to_owned(),
+            commission_rate: 0.2,
+            active: true,
+        },
+        Seller {
+            name: "测试员工".to_owned(),
+            store: "老街店".to_owned(),
+            commission_rate: 0.15,
+            active: true,
+        },
+    ];
+    let mut seller = "红姐".to_owned();
+    normalize_summary_seller(&roster, "所有店铺", &mut seller);
+    assert_eq!(seller, "红姐", "所有店铺时保留选中的销售员");
+    normalize_summary_seller(&roster, "中心店", &mut seller);
+    assert_eq!(seller, "红姐", "销售员属于当前门店时保留");
+    normalize_summary_seller(&roster, "老街店", &mut seller);
+    assert_eq!(seller, "全部销售员", "换了门店后不属于该店的销售员回到全部销售员");
+    seller = "测试员工".to_owned();
+    normalize_summary_seller(&roster, "老街店", &mut seller);
+    assert_eq!(seller, "测试员工");
+}
+
+#[test]
+fn summary_commissions_follow_each_sellers_rate() {
+    let roster = vec![
+        Seller {
+            name: "红姐".to_owned(),
+            store: "中心店".to_owned(),
+            commission_rate: 0.2,
+            active: true,
+        },
+        Seller {
+            name: "admin".to_owned(),
+            store: "中心店".to_owned(),
+            commission_rate: 0.05,
+            active: true,
+        },
+    ];
+    let mut rules = Rules::default();
+    rules.price_two = 10.0;
+    rules.price_four = 100.0;
+    rules.seller_commission = 0.5;
+    let orders = vec![
+        summary_test_order("a1", "2026-12-19 10:00", "admin", TicketKind::TwoDigit, 2, false),
+        summary_test_order("a2", "2026-12-19 11:00", "红姐", TicketKind::FourDigit, 1, false),
+        summary_test_order("a3", "2026-12-19 12:00", "未知销售员", TicketKind::TwoDigit, 1, false),
+    ];
+    let refs: Vec<&Order> = orders.iter().collect();
+    let totals = summary_totals_for(&refs, &roster, &rules);
+    assert_eq!(totals.two_qty, 3);
+    assert!((totals.two_sales - 30.0).abs() < 1e-9);
+    assert!(
+        (totals.two_commission - 6.0).abs() < 1e-9,
+        "admin 2*10*5% = 1，未知销售员回退全局 1*10*50% = 5"
+    );
+    assert!((totals.four_sales - 100.0).abs() < 1e-9);
+    assert!((totals.four_commission - 20.0).abs() < 1e-9, "红姐 100*20% = 20");
+}

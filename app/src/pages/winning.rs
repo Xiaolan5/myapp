@@ -281,7 +281,7 @@ pub(crate) fn winning_date_options(&self) -> Vec<String> {
 
 /// 「所有店铺」筛选：店铺名通过销售员归属映射到订单。
 pub(crate) fn winning_store_matches(&self, order: &Order, store: &str) -> bool {
-    store_matches_order(&self.sellers, order, store)
+    store_matches_order(&self.summary_roster(), order, store)
 }
 
 /// 中奖单子详情弹窗：点未兑奖/已兑奖列表的任意一行打开，按参考图显示

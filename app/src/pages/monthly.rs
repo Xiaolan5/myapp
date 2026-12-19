@@ -208,8 +208,16 @@ pub(crate) fn monthly_year_options(&self) -> Vec<String> {
 
 pub(crate) fn monthly_scope_options(&self) -> Vec<String> {
     let mut options = vec!["团体汇总".to_owned()];
-    options.extend(self.stores.iter().map(|store| store.name.clone()));
-    options.extend(self.sellers.iter().map(|seller| seller.name.clone()));
+    for store in &self.stores {
+        if !options.iter().any(|existing| existing == &store.name) {
+            options.push(store.name.clone());
+        }
+    }
+    for seller in self.summary_roster() {
+        if !options.iter().any(|existing| existing == &seller.name) {
+            options.push(seller.name);
+        }
+    }
     options
 }
 
@@ -217,9 +225,11 @@ pub(crate) fn monthly_scope_matches(&self, order: &Order, scope: &str) -> bool {
     if scope == "团体汇总" {
         return true;
     }
-    if self.stores.iter().any(|store| store.name == scope) {
-        return self
-            .sellers
+    let roster = self.summary_roster();
+    if self.stores.iter().any(|store| store.name == scope)
+        || roster.iter().any(|seller| seller.store == scope)
+    {
+        return roster
             .iter()
             .any(|seller| seller.name == order.seller && seller.store == scope);
     }
