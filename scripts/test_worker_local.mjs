@@ -100,6 +100,56 @@ async function testLoginAndPassword() {
   check('新旧密码相同被拒 400', res.status === 400, JSON.stringify(res.data));
 }
 
+async function testPushNormalizesPassword() {
+  const PLAIN = `plain_${RUN}`;
+  // 模拟旧版 App（≤0.11.29）改密后把明文密码随 push 推上来
+  let res = await call('POST', '/v1/push', {
+    device_id: 'old-app',
+    changes: {
+      accounts: [
+        { username: PLAIN, password: 'oldapp77', store: '总店', role: 'employee', position: 2, updated_at: NOW + 2000, deleted: 0, device_id: 'old-app' },
+      ],
+    },
+  });
+  check('旧版 App 推明文密码成功', res.status === 200 && res.data?.ok === true && res.data?.written === 1, JSON.stringify(res.data));
+
+  res = await call('GET', `/v1/pull?since=${NOW + 1999}&limit=200`, undefined, true);
+  const pulled = (res.data?.changes?.accounts ?? []).find((r) => r.username === PLAIN);
+  check('push 后 D1 存的是哈希而非明文', typeof pulled?.password === 'string' && /^p2\$10000\$[0-9a-f]{32}\$[0-9a-f]{64}$/.test(pulled.password), JSON.stringify(pulled));
+
+  res = await call('POST', '/v1/auth/login', { username: PLAIN, password: 'oldapp77' }, false);
+  check('规范化后原密码仍可登录', res.status === 200 && res.data?.ok === true, JSON.stringify(res.data));
+  res = await call('POST', '/v1/auth/login', { username: PLAIN, password: 'wrong' }, false);
+  check('规范化后错误密码被拒 401', res.status === 401, JSON.stringify(res.data));
+
+  // 已经带哈希的 push 不应被二次哈希
+  const already = hashPassword('hashme88');
+  res = await call('POST', '/v1/push', {
+    device_id: 'new-app',
+    changes: {
+      accounts: [
+        { username: PLAIN, password: already, store: '总店', role: 'employee', position: 2, updated_at: NOW + 3000, deleted: 0, device_id: 'new-app' },
+      ],
+    },
+  });
+  res = await call('GET', `/v1/pull?since=${NOW + 2999}&limit=200`, undefined, true);
+  const pulled2 = (res.data?.changes?.accounts ?? []).find((r) => r.username === PLAIN);
+  check('已哈希密码 push 保持原样', pulled2?.password === already, JSON.stringify(pulled2?.password));
+  res = await call('POST', '/v1/auth/login', { username: PLAIN, password: 'hashme88' }, false);
+  check('更新后的哈希密码可登录', res.status === 200 && res.data?.ok === true, JSON.stringify(res.data));
+
+  // 墓碑行（已删除账号）密码为空也不应报错
+  res = await call('POST', '/v1/push', {
+    device_id: 'new-app',
+    changes: {
+      accounts: [
+        { username: PLAIN, password: '', store: '总店', role: 'employee', position: 2, updated_at: NOW + 4000, deleted: 1, device_id: 'new-app' },
+      ],
+    },
+  });
+  check('删除账号的墓碑行可正常 push', res.status === 200 && res.data?.ok === true, JSON.stringify(res.data));
+}
+
 async function testCursorPagination() {
   // 同一毫秒写入 10 条订单：只靠 updated_at > since 会丢行，必须靠复合游标
   const rows = [];
@@ -162,6 +212,7 @@ async function main() {
   check('Worker 健康检查', health.status === 200, JSON.stringify(health.data));
   await pushAccounts();
   await testLoginAndPassword();
+  await testPushNormalizesPassword();
   await testCursorPagination();
   console.log(`\n${passed} passed, ${failed} failed`);
   process.exit(failed === 0 ? 0 : 1);

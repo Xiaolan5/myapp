@@ -369,6 +369,14 @@ async function push(req: Request, env: Env): Promise<Response> {
       const raw = rows[index];
       try {
         const row = normalizeRow(table, meta, raw, deviceId, now);
+        // 旧版 App（≤0.11.29）改密后会把明文密码随 push 推上来；这里统一规范成哈希，
+        // 避免 D1 里已经升级的 p2$ 哈希被旧设备覆盖回明文。
+        if (table === 'accounts' && !row.deleted) {
+          const pwd = String(row.password ?? '');
+          if (pwd && !isHashedPassword(pwd)) {
+            row.password = await hashPassword(pwd);
+          }
+        }
         const values = [...meta.cols, ...SYNC_COLS].map((c) => row[c]);
         statements.push({ stmt: env.DB.prepare(sql).bind(...values), table, index });
         count += 1;
