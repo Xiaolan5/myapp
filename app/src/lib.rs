@@ -11966,6 +11966,12 @@ fn store_center_title(ui: &mut egui::Ui, title: &str, strong: bool) {
     });
 }
 
+/// 规则设置页是否可编辑：只有管理员能改价格、限购、赔率与云同步配置，
+/// 员工账号进入该页仅可查看（只读）。
+fn settings_editable(role: AccountRole) -> bool {
+    role.is_admin()
+}
+
 fn settings_number_row(
     ui: &mut egui::Ui,
     label: &str,

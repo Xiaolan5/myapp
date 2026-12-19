@@ -3,6 +3,24 @@ use crate::*;
 
 impl App {
 pub(crate) fn settings_page(&mut self, ui: &mut egui::Ui) {
+    // 员工账号没有规则设置权限：页面仍可进入查看，但价格、限购、赔率、
+    // 云同步配置与备份恢复全部只读禁用；导出备份与检查更新不受影响。
+    let can_edit = settings_editable(self.current_role());
+    if !can_edit {
+        Frame::new()
+            .fill(Color32::from_rgb(255, 244, 224))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(230, 170, 80)))
+            .corner_radius(8.0)
+            .inner_margin(Margin::symmetric(12, 9))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(t("员工账号仅可查看规则设置，不能修改"))
+                        .size(12.0)
+                        .color(Color32::from_rgb(120, 72, 12)),
+                );
+            });
+        ui.add_space(10.0);
+    }
     let event_name = self.rules.event_name.clone();
     let mut price_two = self.rules.price_two;
     let mut price_four = self.rules.price_four;
@@ -25,6 +43,9 @@ pub(crate) fn settings_page(&mut self, ui: &mut egui::Ui) {
     two_panels(
         ui,
         |ui| {
+            if !can_edit {
+                ui.disable();
+            }
             Frame::new()
                 .fill(SURFACE)
                 .stroke(Stroke::new(1.0_f32, BORDER))
@@ -47,6 +68,9 @@ pub(crate) fn settings_page(&mut self, ui: &mut egui::Ui) {
                 });
         },
         |ui| {
+            if !can_edit {
+                ui.disable();
+            }
             Frame::new()
                 .fill(SURFACE)
                 .stroke(Stroke::new(1.0_f32, BORDER))
@@ -116,24 +140,27 @@ pub(crate) fn settings_page(&mut self, ui: &mut egui::Ui) {
                 });
         },
     );
-    self.rules.price_two = price_two;
-    self.rules.price_four = price_four;
-    self.rules.limit_two = limit_two;
-    self.rules.limit_four = limit_four;
-    self.rules.seller_commission = seller_commission;
-    self.rules.chance_first = chance_first;
-    self.rules.chance_second = chance_second;
-    self.rules.chance_third = chance_third;
-    self.rules.four_first_full = four_first_full;
-    self.rules.four_first_three = four_first_three;
-    self.rules.four_first_two = four_first_two;
-    self.rules.four_first_last = four_first_last;
-    self.rules.four_second_full = four_second_full;
-    self.rules.four_second_three = four_second_three;
-    self.rules.four_second_two = four_second_two;
-    self.rules.four_third_full = four_third_full;
-    self.rules.four_third_three = four_third_three;
-    self.rules.four_third_two = four_third_two;
+    // 只有管理员才能把规则改动写回内存状态（员工端控件已禁用，这里再兜一道）。
+    if can_edit {
+        self.rules.price_two = price_two;
+        self.rules.price_four = price_four;
+        self.rules.limit_two = limit_two;
+        self.rules.limit_four = limit_four;
+        self.rules.seller_commission = seller_commission;
+        self.rules.chance_first = chance_first;
+        self.rules.chance_second = chance_second;
+        self.rules.chance_third = chance_third;
+        self.rules.four_first_full = four_first_full;
+        self.rules.four_first_three = four_first_three;
+        self.rules.four_first_two = four_first_two;
+        self.rules.four_first_last = four_first_last;
+        self.rules.four_second_full = four_second_full;
+        self.rules.four_second_three = four_second_three;
+        self.rules.four_second_two = four_second_two;
+        self.rules.four_third_full = four_third_full;
+        self.rules.four_third_three = four_third_three;
+        self.rules.four_third_two = four_third_two;
+    }
 
     ui.add_space(16.0);
     {
@@ -150,6 +177,9 @@ pub(crate) fn settings_page(&mut self, ui: &mut egui::Ui) {
             .corner_radius(8.0)
             .inner_margin(Margin::same(16))
             .show(ui, |ui| {
+                if !can_edit {
+                    ui.disable();
+                }
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.label(RichText::new(t("云同步")).size(14.0).strong().color(INK));
@@ -264,43 +294,45 @@ pub(crate) fn settings_page(&mut self, ui: &mut egui::Ui) {
                 }
             });
 
-        let changed = url != self.sync_url
-            || token != self.sync_token
-            || enabled != self.sync_enabled;
-        self.sync_url = url;
-        self.sync_token = token;
-        self.sync_enabled = enabled;
-        if changed {
-            if let Some(connection) = self.db.as_ref() {
-                save_setting(connection, "sync_url", &self.sync_url);
-                save_setting(connection, "sync_token", &self.sync_token);
-                save_setting(
-                    connection,
-                    "sync_enabled",
-                    if self.sync_enabled { "1" } else { "0" },
-                );
+        if can_edit {
+            let changed = url != self.sync_url
+                || token != self.sync_token
+                || enabled != self.sync_enabled;
+            self.sync_url = url;
+            self.sync_token = token;
+            self.sync_enabled = enabled;
+            if changed {
+                if let Some(connection) = self.db.as_ref() {
+                    save_setting(connection, "sync_url", &self.sync_url);
+                    save_setting(connection, "sync_token", &self.sync_token);
+                    save_setting(
+                        connection,
+                        "sync_enabled",
+                        if self.sync_enabled { "1" } else { "0" },
+                    );
+                }
+                self.toast = Some(if self.sync_token.trim().is_empty() {
+                    t("云同步已保存，但还缺令牌").to_owned()
+                } else if self.sync_enabled {
+                    t("云同步已开启，正在后台推送").to_owned()
+                } else {
+                    t("云同步已关闭").to_owned()
+                });
+                self.sync.wake();
             }
-            self.toast = Some(if self.sync_token.trim().is_empty() {
-                t("云同步已保存，但还缺令牌").to_owned()
-            } else if self.sync_enabled {
-                t("云同步已开启，正在后台推送").to_owned()
-            } else {
-                t("云同步已关闭").to_owned()
-            });
-            self.sync.wake();
-        }
-        if push_now {
-            self.sync.sync_now();
-            self.toast = Some(t("正在推送并拉取…").to_owned());
-        }
-        if retry_dead {
-            let moved = sync::retry_dead_letters(&database_path());
-            self.sync.wake();
-            self.toast = Some(crate::tf!("已把 {moved} 行死信放回队列", moved));
-        }
-        if show_dead {
-            self.dead_letters = sync::dead_letters(&database_path());
-            self.dead_letter_window = true;
+            if push_now {
+                self.sync.sync_now();
+                self.toast = Some(t("正在推送并拉取…").to_owned());
+            }
+            if retry_dead {
+                let moved = sync::retry_dead_letters(&database_path());
+                self.sync.wake();
+                self.toast = Some(crate::tf!("已把 {moved} 行死信放回队列", moved));
+            }
+            if show_dead {
+                self.dead_letters = sync::dead_letters(&database_path());
+                self.dead_letter_window = true;
+            }
         }
     }
 
@@ -325,20 +357,25 @@ pub(crate) fn settings_page(&mut self, ui: &mut egui::Ui) {
                 );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(t("从备份恢复")).size(12.0).color(TEAL),
+                    ui.scope(|ui| {
+                        if !can_edit {
+                            ui.disable();
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(t("从备份恢复")).size(12.0).color(TEAL),
+                                )
+                                .fill(SURFACE)
+                                .stroke(Stroke::new(1.0_f32, TEAL))
+                                .corner_radius(7.0)
+                                .min_size(Vec2::new(104.0, 34.0)),
                             )
-                            .fill(SURFACE)
-                            .stroke(Stroke::new(1.0_f32, TEAL))
-                            .corner_radius(7.0)
-                            .min_size(Vec2::new(104.0, 34.0)),
-                        )
-                        .clicked()
-                    {
-                        open_restore = true;
-                    }
+                            .clicked()
+                        {
+                            open_restore = true;
+                        }
+                    });
                     if ui
                         .add(
                             egui::Button::new(

@@ -589,6 +589,10 @@ fn table(zh: &str) -> Option<(&'static str, &'static str)> {
         "已删除该条死信" => Some(("Failed row deleted", "Fila fallida eliminada")),
         "已清空死信（{} 条）" => Some(("Cleared {} failed rows", "Se borraron {} filas fallidas")),
         "从备份恢复" => Some(("Restore from Backup", "Restaurar copia")),
+        "员工账号仅可查看规则设置，不能修改" => Some((
+            "Staff accounts can only view settings and cannot make changes",
+            "Las cuentas de empleado solo pueden ver la configuración y no pueden modificarla",
+        )),
         "导出订单、开奖记录、规则与账号到 JSON 文件，或从备份恢复" => Some((
             "Export orders, draws, rules and accounts to a JSON file, or restore from a backup",
             "Exportar pedidos, sorteos, reglas y cuentas a un archivo JSON o restaurar una copia",
@@ -1186,4 +1190,5 @@ const ALL_KEYS: &[&str] = &[
     "读取备份失败：{err}",
     "恢复备份失败：{err}",
     "已恢复备份：{}",
+    "员工账号仅可查看规则设置，不能修改",
 ];

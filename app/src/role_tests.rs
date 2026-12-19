@@ -118,3 +118,9 @@ fn account_hierarchy_round_trips_and_cascades() {
         .unwrap();
     assert_eq!(orphan_limits, 4, "only the two surviving profiles keep quotas");
 }
+
+#[test]
+fn rule_settings_are_read_only_for_employees() {
+    assert!(settings_editable(AccountRole::Admin), "管理员可以修改规则设置");
+    assert!(!settings_editable(AccountRole::Employee), "员工账号只能查看规则设置");
+}
