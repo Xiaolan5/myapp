@@ -5202,7 +5202,13 @@ impl App {
     /// would otherwise reach the page underneath.
     fn drawer_overlay(&mut self, ctx: &egui::Context) {
         let screen = ctx.screen_rect();
-        let anim = ctx.animate_bool_with_time(egui::Id::new("drawer_slide"), self.drawer_open, 0.15);
+        // 与页头菜单图标的变形共用同一进度：滑入/滑出 0.26s，缓出更跟手。
+        let anim = ctx.animate_bool_with_time_and_easing(
+            egui::Id::new("drawer_slide"),
+            self.drawer_open,
+            0.26,
+            egui::emath::easing::cubic_out,
+        );
         if anim <= 0.002 {
             return;
         }
@@ -5241,6 +5247,8 @@ impl App {
             .order(egui::Order::Tooltip)
             .fixed_pos(Pos2::new(screen.min.x + offset, screen.min.y))
             .show(ctx, |ui| {
+                // 滑入时轻微淡入，面板不会硬切进来。
+                ui.multiply_opacity(0.25 + 0.75 * anim);
                 self.drawer_body(ui, width, screen.height(), false, true);
             });
     }
@@ -5280,11 +5288,27 @@ impl App {
         );
         paint_money_tree(&painter, avatar);
         let text_x = avatar.right() + if rail { 12.0 } else { 16.0 };
-        painter.text(
-            Pos2::new(text_x, avatar.top() + if rail { 10.0 } else { 14.0 }),
-            Align2::LEFT_CENTER,
-            self.nav_name(),
-            FontId::proportional(if rail { 16.0 } else { 18.5 }),
+        // 面板右边缘留出同样的内边距，名字与有效期都限制在这条线内，
+        // 避免「有效期 起 → 止」较长时溢出导航栏边缘。
+        let text_max = (whole.right() - pad - text_x).max(0.0);
+        let clipped = painter.with_clip_rect(Rect::from_min_max(
+            Pos2::new(whole.left(), whole.top()),
+            Pos2::new(whole.right(), whole.bottom()),
+        ));
+        let name_size = if rail { 16.0 } else { 18.5 };
+        let name = self.nav_name();
+        let mut name_galley =
+            painter.layout_no_wrap(name.clone(), FontId::proportional(name_size), INK);
+        if name_galley.size().x > text_max && text_max > 0.0 {
+            let scaled = (name_size * text_max / name_galley.size().x).max(10.0);
+            name_galley = painter.layout_no_wrap(name, FontId::proportional(scaled), INK);
+        }
+        clipped.galley(
+            Pos2::new(
+                text_x,
+                avatar.top() + if rail { 10.0 } else { 14.0 } - name_galley.size().y * 0.5,
+            ),
+            name_galley,
             INK,
         );
         let role_y = avatar.top() + if rail { 27.0 } else { 36.0 };
@@ -5297,13 +5321,30 @@ impl App {
         );
         // 用户名下方显示账户有效期，数值来自后台下发的 licenses（没有行退回
         // manage_users），与登录闸门同源；手机抽屉显示完整起止，宽屏侧栏空间
-        // 有限只显示截止日。
+        // 有限只显示截止日。放不下完整起止时自动退回截止日，仍放不下就缩字号。
         let validity_y = role_y + if rail { 15.0 } else { 20.0 };
-        painter.text(
-            Pos2::new(text_x, validity_y),
-            Align2::LEFT_CENTER,
-            self.nav_validity(!rail),
-            FontId::proportional(if rail { 10.5 } else { 11.0 }),
+        let validity_size = if rail { 10.5 } else { 11.0 };
+        let mut validity = self.nav_validity(!rail);
+        let mut validity_galley = painter.layout_no_wrap(
+            validity.clone(),
+            FontId::proportional(validity_size),
+            MUTED,
+        );
+        if validity_galley.size().x > text_max && !rail {
+            validity = self.nav_validity(false);
+            validity_galley = painter.layout_no_wrap(
+                validity.clone(),
+                FontId::proportional(validity_size),
+                MUTED,
+            );
+        }
+        if validity_galley.size().x > text_max && text_max > 0.0 {
+            let scaled = (validity_size * text_max / validity_galley.size().x).max(8.0);
+            validity_galley = painter.layout_no_wrap(validity, FontId::proportional(scaled), MUTED);
+        }
+        clipped.galley(
+            Pos2::new(text_x, validity_y - validity_galley.size().y * 0.5),
+            validity_galley,
             MUTED,
         );
         let rule_y = validity_y + if rail { 15.0 } else { 14.0 };
@@ -5326,10 +5367,11 @@ impl App {
         y += 6.0;
 
         let cell_h = 38.0;
-        // 手机抽屉：按可用高度压缩菜单行高（13 行 = 12 个页面 + 语言），保证
-        // 底部 2×2 功能网格完整落在「退出登录」上方，不被遮挡。
+        // 菜单行高按可用高度自适应：手机抽屉 13 行（12 个页面 + 语言），
+        // 宽屏侧栏窗口较矮时同样压缩，保证底部 2×2 功能网格完整落在
+        // 「退出登录」上方，不被遮挡。
         let item_h = if rail {
-            42.0
+            ((height - y - 80.0 - 2.0 * cell_h) / 13.0).clamp(30.0, 42.0)
         } else {
             ((height - y - 80.0 - 2.0 * cell_h) / 13.0).clamp(34.0, 46.0)
         };
@@ -5571,52 +5613,71 @@ impl App {
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         let mobile = ui.available_width() < 620.0;
         let full = ui.available_rect_before_wrap();
+        // 统一各页面页头高度：内容固定 60px 并垂直居中。落单记录 / 中奖单子
+        // 是整页无外边距（full-bleed），这里补上与普通页面一致的顶部留白与
+        // 左右内边距，切换页面时页头的高度和左右位置不再跳动。
+        const BAR_HEIGHT: f32 = 60.0;
+        let bleed = matches!(self.page, Page::Orders | Page::WinningTickets);
+        let (pad_side, pad_top) = if bleed {
+            if mobile { (26, 16) } else { (34, 20) }
+        } else {
+            (12, 0)
+        };
         Frame::new()
             .fill(SURFACE)
             .inner_margin(Margin {
-                left: 12,
-                right: 12,
-                // 页头整体下移一点，避免标题/按钮贴着屏幕顶部（手机上尤其明显）。
-                top: if mobile { 20 } else { 14 },
-                bottom: 10,
+                left: pad_side,
+                right: pad_side,
+                top: pad_top,
+                bottom: 0,
             })
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if mobile {
-                        if menu_button(ui).clicked() {
-                            self.drawer_open = true;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), BAR_HEIGHT),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        if mobile {
+                            let open = ui.ctx().animate_bool_with_time_and_easing(
+                                egui::Id::new("drawer_slide"),
+                                self.drawer_open,
+                                0.26,
+                                egui::emath::easing::cubic_out,
+                            );
+                            if menu_button(ui, open).clicked() {
+                                self.drawer_open = true;
+                            }
+                            ui.add_space(12.0);
                         }
-                        ui.add_space(12.0);
-                    }
-                    ui.label(
-                        RichText::new(self.page.title())
-                            .size(if mobile { 19.0 } else { 22.0 })
-                            .strong()
-                            .color(INK),
-                    );
-                    if !mobile {
-                        ui.add_space(12.0);
                         ui.label(
-                            RichText::new(self.page.subtitle()).size(11.5).color(MUTED),
+                            RichText::new(self.page.title())
+                                .size(if mobile { 19.0 } else { 22.0 })
+                                .strong()
+                                .color(INK),
                         );
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        // 参考图：退出登录是纯红字，没有胶囊底色。
-                        let logout = egui::Button::new(
-                            RichText::new(t("退出登录"))
-                                .size(if mobile { 13.5 } else { 12.5 })
-                                .color(CORAL),
-                        )
-                        .frame(false);
-                        if ui.add(logout).clicked() {
-                            self.logout_confirm = true;
+                        if !mobile {
+                            ui.add_space(12.0);
+                            ui.label(
+                                RichText::new(self.page.subtitle()).size(11.5).color(MUTED),
+                            );
                         }
-                        ui.add_space(8.0);
-                        if bluetooth_icon_button(ui).clicked() {
-                            self.set_page(Page::Bluetooth);
-                        }
-                    });
-                });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            // 参考图：退出登录是纯红字，没有胶囊底色。
+                            let logout = egui::Button::new(
+                                RichText::new(t("退出登录"))
+                                    .size(if mobile { 13.5 } else { 12.5 })
+                                    .color(CORAL),
+                            )
+                            .frame(false);
+                            if ui.add(logout).clicked() {
+                                self.logout_confirm = true;
+                            }
+                            ui.add_space(8.0);
+                            if bluetooth_icon_button(ui).clicked() {
+                                self.set_page(Page::Bluetooth);
+                            }
+                        });
+                    },
+                );
             });
         // 顶栏与内容之间的一条极淡分隔线，给页面一个清晰的视觉起点。
         // 落单记录参考图是整页纯白、没有这条线。
@@ -11674,18 +11735,36 @@ fn round_query_button(ui: &mut egui::Ui) -> egui::Response {
     response
 }
 
-/// Three-bar menu glyph that opens the drawer.
-fn menu_button(ui: &mut egui::Ui) -> egui::Response {
+/// Three-bar menu glyph that opens the drawer. `open` (0..=1) animates the
+/// glyph into a close cross while the drawer slides in.
+fn menu_button(ui: &mut egui::Ui, open: f32) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
     let painter = ui.painter().clone();
     let center = rect.center();
-    for offset in [-6.0_f32, 0.0, 6.0] {
+    let t = open.clamp(0.0, 1.0);
+    let angle = std::f32::consts::FRAC_PI_4 * t;
+    let half = 9.0_f32;
+    let gap = 6.0_f32 * (1.0 - t);
+    let rotate = |dx: f32, dy: f32, a: f32| -> Vec2 {
+        Vec2::new(dx * a.cos() - dy * a.sin(), dx * a.sin() + dy * a.cos())
+    };
+    let stroke = Stroke::new(1.8_f32, INK);
+    // 上下两条：打开时绕中心旋转成 X 的两笔。
+    let top = rotate(-half, -gap, angle);
+    let top_end = rotate(half, -gap, angle);
+    painter.line_segment([center + top, center + top_end], stroke);
+    let bottom = rotate(-half, gap, -angle);
+    let bottom_end = rotate(half, gap, -angle);
+    painter.line_segment([center + bottom, center + bottom_end], stroke);
+    // 中间一条：随打开进度缩短并淡出。
+    if t < 0.999 {
+        let shrink = half * (1.0 - t);
         painter.line_segment(
             [
-                Pos2::new(center.x - 9.0, center.y + offset),
-                Pos2::new(center.x + 9.0, center.y + offset),
+                Pos2::new(center.x - shrink, center.y),
+                Pos2::new(center.x + shrink, center.y),
             ],
-            Stroke::new(1.8_f32, INK),
+            Stroke::new(1.8_f32, INK.gamma_multiply(1.0 - t)),
         );
     }
     response
