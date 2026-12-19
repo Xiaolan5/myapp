@@ -300,7 +300,8 @@ async function authLogin(req: Request, env: Env): Promise<Response> {
 
   const row = await env.DB.prepare(
     `SELECT username, password, store, role, position FROM accounts
-     WHERE username = ?1 AND deleted = 0 LIMIT 1`,
+     WHERE lower(username) = lower(?1) AND deleted = 0
+     ORDER BY CASE WHEN username = ?1 THEN 0 ELSE 1 END LIMIT 1`,
   )
     .bind(username)
     .first();
@@ -388,13 +389,16 @@ async function changePassword(req: Request, env: Env): Promise<Response> {
   }
 
   const row = await env.DB.prepare(
-    `SELECT password FROM accounts WHERE username = ?1 AND deleted = 0 LIMIT 1`,
+    `SELECT username, password FROM accounts
+     WHERE lower(username) = lower(?1) AND deleted = 0
+     ORDER BY CASE WHEN username = ?1 THEN 0 ELSE 1 END LIMIT 1`,
   )
     .bind(username)
     .first();
   if (!row) {
     return json({ ok: false, error: '账号不存在或已停用' }, 404);
   }
+  const canonicalUsername = String(row.username ?? username);
   if (!(await verifyPassword(oldPassword, String(row.password ?? '')))) {
     return json({ ok: false, error: '旧密码不正确' }, 401);
   }
@@ -408,7 +412,7 @@ async function changePassword(req: Request, env: Env): Promise<Response> {
     `UPDATE accounts SET password = ?1, updated_at = ?2
      WHERE username = ?3 AND deleted = 0`,
   )
-    .bind(newHash, now, username)
+    .bind(newHash, now, canonicalUsername)
     .run();
 
   // 把新哈希带回给 App：本地 accounts 行直接存同一份哈希，

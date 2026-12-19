@@ -72,6 +72,13 @@ async function testLoginAndPassword() {
   res = await call('POST', '/v1/auth/login', { username: HASHED, password: 'secret88' }, false);
   check('哈希账号登录成功', res.status === 200 && res.data?.ok === true, JSON.stringify(res.data));
 
+  res = await call('POST', '/v1/auth/login', { username: HASHED.toUpperCase(), password: 'secret88' }, false);
+  check(
+    '账号大小写不敏感登录并返回规范账号',
+    res.status === 200 && res.data?.ok === true && res.data?.account?.username === HASHED,
+    JSON.stringify(res.data),
+  );
+
   res = await call('POST', '/v1/auth/login', { username: HASHED, password: 'wrong' }, false);
   check('哈希账号错误密码被拒 401', res.status === 401 && res.data?.ok === false, JSON.stringify(res.data));
 
@@ -98,6 +105,15 @@ async function testLoginAndPassword() {
     new_password: 'newpass99',
   });
   check('新旧密码相同被拒 400', res.status === 400, JSON.stringify(res.data));
+
+  res = await call('POST', '/v1/auth/change-password', {
+    username: LEGACY.toUpperCase(),
+    old_password: 'newpass99',
+    new_password: 'newpass88',
+  });
+  check('改密账号大小写不敏感', res.status === 200 && res.data?.ok === true, JSON.stringify(res.data));
+  res = await call('POST', '/v1/auth/login', { username: LEGACY, password: 'newpass88' }, false);
+  check('改密后新密码可登录', res.status === 200 && res.data?.ok === true, JSON.stringify(res.data));
 }
 
 async function testPushNormalizesPassword() {

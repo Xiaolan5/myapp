@@ -86,7 +86,7 @@ const BLUETOOTH_PRINTERS: &[&str] = &[
 
 /// 本机 App 版本号：与 `build.gradle.kts` 的 versionCode 保持一致，
 /// 版本检查时与线上清单的 versionCode 比较。
-const APP_VERSION_CODE: u32 = 103;
+const APP_VERSION_CODE: u32 = 104;
 /// 版本名取自 Cargo.toml，随构建自动更新。
 const APP_VERSION_NAME: &str = env!("CARGO_PKG_VERSION");
 /// 用户点过「稍后」的版本号（本机设置；sync_ 前缀避免被 persist 清理）。
@@ -2211,6 +2211,8 @@ struct App {
     auth_error: Option<String>,
     /// 正在等服务器返回登录校验结果；期间禁用按钮，避免重复提交。
     auth_pending: bool,
+    /// 下一帧把焦点移到密码框：用户名回车、登录失败或退出登录回填账号时。
+    focus_password: bool,
     /// 后台登录校验线程的结果接收端（ureq 阻塞，不能在 UI 线程调用）。
     login_rx: Option<Receiver<sync::LoginOutcome>>,
     /// 截图 harness 用 --login 预填并自动校验，成功后跳回 --page 指定页。
@@ -2931,6 +2933,12 @@ impl App {
             users: users.clone(),
         });
 
+        let last_login_user = load_last_login_user(db.as_ref());
+        let auth_prefill = harness_login
+            .as_ref()
+            .map(|(u, _)| u.clone())
+            .unwrap_or_else(|| last_login_user.clone());
+        let focus_password = harness_login.is_none() && !auth_prefill.is_empty();
         // 上次扫码/查询后停留在兑奖页的订单：切页、重载或重启后仍展示，
         // 直到重新扫码/查询或退出登录。
         let redeem_order = load_redeem_order(db.as_ref())
@@ -3018,10 +3026,11 @@ impl App {
                 .and_then(|pair| pair[1].parse::<f32>().ok())
                 .map(|value| value.clamp(0.0, 1.0)),
             // --login 只预填表单；校验仍走服务器，和真人点登录完全同一条路。
-            auth_username: harness_login.as_ref().map(|(u, _)| u.clone()).unwrap_or_default(),
+            auth_username: auth_prefill,
             auth_password: harness_login.as_ref().map(|(_, p)| p.clone()).unwrap_or_default(),
             auth_error: None,
             auth_pending: false,
+            focus_password,
             login_rx: None,
             harness_page: harness_login.as_ref().map(|_| initial_page),
             readonly_reason: None,
@@ -3108,6 +3117,14 @@ impl App {
         // 握手已在后台完成，点登录时走同一个 Agent 的连接池直接复用。
         // /v1/health 无需令牌；即使失败也不影响正常登录（大不了重新握手）。
         sync::warmup_async(&sync_url);
+        // 本机记住的登录会话：退出 App 后再打开直接回到上次账号，不用重新
+        // 输密码；停用/到期仍由本地许可闸门拦截，退出登录会清除会话。
+        // 截图 harness 默认不自动恢复，避免影响登录页截图；可用 --auto-login 验证。
+        let auto_restore = app.screenshot_path.is_none()
+            || std::env::args().any(|arg| arg == "--auto-login");
+        if harness_login.is_none() && auto_restore {
+            app.restore_remembered_session();
+        }
         // 截图 harness：--login 预填了账号密码，启动时就走一次服务器校验，
         // 和真人点登录完全同一条路径（拿不到服务器结果就停在登录页）。
         if let Some((user, pass)) = harness_login {
@@ -3585,6 +3602,10 @@ impl App {
     fn auth_screen(&mut self, ui: &mut egui::Ui) {
         let user_id = egui::Id::new("auth-username");
         let pass_id = egui::Id::new("auth-password");
+        if self.focus_password {
+            ui.memory_mut(|m| m.request_focus(pass_id));
+            self.focus_password = false;
+        }
 
         ui.vertical_centered(|ui| {
             ui.add_space(48.0);
@@ -3683,8 +3704,15 @@ impl App {
                         let pressed = ui
                             .add_sized([ui.available_width(), 46.0], button)
                             .clicked();
-                        if pressed || user_field.submitted || pass_field.submitted {
+                        if pressed || pass_field.submitted {
                             self.submit_auth();
+                        } else if user_field.submitted {
+                            if self.auth_password.is_empty() {
+                                // 用户名框回车且密码还没填：跳到密码框，不直接提交。
+                                self.focus_password = true;
+                            } else {
+                                self.submit_auth();
+                            }
                         }
                     });
                 });
@@ -3762,6 +3790,13 @@ impl App {
                     self.auth_error = Some(reason);
                     return;
                 }
+                // 记住登录：写入本机会话（下次启动自动恢复）与上次登录账号
+                // （退出登录后回填登录页用户名）。账号用服务器返回的规范写法。
+                if let Some(db) = self.db.as_ref() {
+                    save_last_login_user(Some(db), &username);
+                    save_remembered_session(Some(db), &username, &store, role);
+                }
+                self.focus_password = false;
                 self.readonly_reason = readonly;
                 self.current_user = Some(username);
                 self.current_store = store;
@@ -3794,6 +3829,8 @@ impl App {
             sync::LoginOutcome::BadCredentials(reason) => {
                 self.auth_password.clear();
                 self.auth_error = Some(reason);
+                // 密码已清空：把焦点移回密码框，直接重输。
+                self.focus_password = true;
             }
             sync::LoginOutcome::Error(reason) => {
                 self.auth_error = Some(reason);
@@ -4365,10 +4402,14 @@ impl App {
     }
 
     fn logout(&mut self) {
+        // 退出登录只清除「记住的会话」，保留上次登录账号用于回填登录页。
+        clear_remembered_session(self.db.as_ref());
         self.current_user = None;
         self.current_store.clear();
-        self.clear_auth_fields();
+        self.auth_username = load_last_login_user(self.db.as_ref());
+        self.auth_password.clear();
         self.auth_error = None;
+        self.focus_password = !self.auth_username.is_empty();
         self.readonly_reason = None;
         self.logout_confirm = false;
         self.print_connect_confirm = false;
@@ -4376,6 +4417,33 @@ impl App {
         self.draw_save_confirm = None;
         self.remember_redeem_order(None);
         self.page = Page::Summary;
+    }
+
+    /// 启动时恢复上次登录会话（本机记住登录）。账号、门店、角色和许可闸门
+    /// 都按本地数据复核；停用或到期会清掉会话并回到登录页说明原因。
+    fn restore_remembered_session(&mut self) {
+        let Some((user, store, role)) = load_remembered_session(self.db.as_ref()) else {
+            return;
+        };
+        let (blocked, readonly) = license_gate(self.db.as_ref(), &user, role);
+        if let Some(reason) = blocked {
+            clear_remembered_session(self.db.as_ref());
+            self.auth_username = user;
+            self.auth_password.clear();
+            self.auth_error = Some(reason);
+            self.focus_password = true;
+            return;
+        }
+        self.adopt_remote_account(user.clone(), store.clone(), role, 0);
+        self.current_user = Some(user.clone());
+        self.current_store = store;
+        self.readonly_reason = readonly;
+        self.auth_username = user;
+        self.auth_password.clear();
+        self.auth_error = None;
+        if !self.page.allowed(role) {
+            self.page = Page::Summary;
+        }
     }
 
     /// 同步死信明细弹窗：列出被云端反复拒收的行（表、主键、原因、时间），
@@ -8429,6 +8497,24 @@ impl App {
         self.draws = draws;
         self.accounts = accounts;
         self.users = users;
+        // 当前登录账号可能是登录响应补的占位（例如管理员不在员工名册），
+        // 重载后若仍不在 accounts 里就按本机会话补回去，避免角色退回员工。
+        if let Some(user) = self.current_user.clone() {
+            if !self.accounts.iter().any(|a| a.username == user) {
+                if let Some((session_user, store, role)) =
+                    load_remembered_session(self.db.as_ref())
+                {
+                    if session_user == user {
+                        self.accounts.push(Account {
+                            username: session_user,
+                            password: String::new(),
+                            store,
+                            role,
+                        });
+                    }
+                }
+            }
+        }
         self.persisted = Some(PersistedState {
             rules: self.rules.clone(),
             orders: self.orders.clone(),
@@ -8482,6 +8568,66 @@ fn save_redeem_order(db: Option<&Connection>, order_id: Option<&str>) {
     if let Some(connection) = db {
         let value = order_id.map(str::trim).unwrap_or("");
         let _ = save_setting(connection, REDEEM_ORDER_SETTING, value);
+    }
+}
+
+/// 登录会话的本机持久化键（sync_ 前缀：persist 不会清理，也不随云端同步覆盖）。
+/// 退出登录会清掉会话三项，只保留上次登录账号用于回填登录页。
+const LAST_LOGIN_USER_KEY: &str = "sync_last_login_user";
+const SESSION_USER_KEY: &str = "sync_session_user";
+const SESSION_STORE_KEY: &str = "sync_session_store";
+const SESSION_ROLE_KEY: &str = "sync_session_role";
+
+fn load_last_login_user(db: Option<&Connection>) -> String {
+    db.and_then(|connection| setting_value(connection, LAST_LOGIN_USER_KEY))
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_default()
+}
+
+fn save_last_login_user(db: Option<&Connection>, username: &str) {
+    if let Some(connection) = db {
+        let username = username.trim();
+        if !username.is_empty() {
+            save_setting(connection, LAST_LOGIN_USER_KEY, username);
+        }
+    }
+}
+
+/// 读取本机记住的登录会话：`(账号, 门店, 角色)`；没有记录返回 None。
+fn load_remembered_session(db: Option<&Connection>) -> Option<(String, String, AccountRole)> {
+    let connection = db?;
+    let username = setting_value(connection, SESSION_USER_KEY)?
+        .trim()
+        .to_owned();
+    if username.is_empty() {
+        return None;
+    }
+    let store = setting_value(connection, SESSION_STORE_KEY).unwrap_or_default();
+    let role =
+        AccountRole::from_str(&setting_value(connection, SESSION_ROLE_KEY).unwrap_or_default());
+    Some((username, store, role))
+}
+
+fn save_remembered_session(
+    db: Option<&Connection>,
+    username: &str,
+    store: &str,
+    role: AccountRole,
+) {
+    if let Some(connection) = db {
+        save_setting(connection, SESSION_USER_KEY, username.trim());
+        save_setting(connection, SESSION_STORE_KEY, store);
+        save_setting(connection, SESSION_ROLE_KEY, role.as_str());
+    }
+}
+
+fn clear_remembered_session(db: Option<&Connection>) {
+    if let Some(connection) = db {
+        let _ = connection.execute(
+            "DELETE FROM settings WHERE key IN (?1, ?2, ?3)",
+            params![SESSION_USER_KEY, SESSION_STORE_KEY, SESSION_ROLE_KEY],
+        );
     }
 }
 
@@ -15062,3 +15208,6 @@ mod cjk_font_tests;
 
 #[cfg(test)]
 mod drawer_anim_tests;
+
+#[cfg(test)]
+mod login_session_tests;

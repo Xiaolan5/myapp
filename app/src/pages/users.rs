@@ -302,7 +302,11 @@ pub(crate) fn user_edit_window(&mut self, ctx: &egui::Context) {
         if account_name.is_empty() || name.is_empty() {
             self.toast = Some(t("请填写用户名和账号").to_owned());
         } else if edit.is_new {
-            if self.accounts.iter().any(|a| a.username == account_name) {
+            if self
+                .accounts
+                .iter()
+                .any(|a| a.username.eq_ignore_ascii_case(&account_name))
+            {
                 self.toast = Some(t("账号已存在").to_owned());
             } else {
                 let default_password = edit.password.is_empty();
@@ -348,41 +352,49 @@ pub(crate) fn user_edit_window(&mut self, ctx: &egui::Context) {
                 .get(edit.index)
                 .map(|u| u.account.clone())
                 .unwrap_or_default();
-            if let Some(user) = self.users.get_mut(edit.index) {
-                user.name = name;
-                user.account = account_name.clone();
-                user.commission = edit.commission.clone();
-                user.set_limit(2, parse_user_u32(&edit.limit_two));
-                user.set_limit(4, parse_user_u32(&edit.limit_four));
-            }
-            // The parent login row owns the key: renaming it here keeps
-            // manage_users / user_limits aligned (both use `account`).
-            if let Some(account) = self.accounts.iter_mut().find(|a| a.username == old_account) {
-                account.username = account_name.clone();
-                account.role = AccountRole::Employee;
-                if !edit.password.is_empty() {
-                    account.password = password::hash_new_password(&edit.password);
-                }
+            // 登录账号大小写不敏感匹配，改名时不能改成与别人仅大小写不同的账号。
+            let clash = self.accounts.iter().any(|a| {
+                a.username != old_account && a.username.eq_ignore_ascii_case(&account_name)
+            });
+            if clash {
+                self.toast = Some(t("账号已存在").to_owned());
             } else {
-                let plain = if edit.password.is_empty() {
-                    "123456".to_owned()
+                if let Some(user) = self.users.get_mut(edit.index) {
+                    user.name = name;
+                    user.account = account_name.clone();
+                    user.commission = edit.commission.clone();
+                    user.set_limit(2, parse_user_u32(&edit.limit_two));
+                    user.set_limit(4, parse_user_u32(&edit.limit_four));
+                }
+                // The parent login row owns the key: renaming it here keeps
+                // manage_users / user_limits aligned (both use `account`).
+                if let Some(account) = self.accounts.iter_mut().find(|a| a.username == old_account) {
+                    account.username = account_name.clone();
+                    account.role = AccountRole::Employee;
+                    if !edit.password.is_empty() {
+                        account.password = password::hash_new_password(&edit.password);
+                    }
                 } else {
-                    edit.password.clone()
-                };
-                self.accounts.push(Account {
-                    username: account_name.clone(),
-                    password: password::hash_new_password(&plain),
-                    store: if self.current_store.is_empty() {
-                        "中心店".to_owned()
+                    let plain = if edit.password.is_empty() {
+                        "123456".to_owned()
                     } else {
-                        self.current_store.clone()
-                    },
-                    role: AccountRole::Employee,
-                });
+                        edit.password.clone()
+                    };
+                    self.accounts.push(Account {
+                        username: account_name.clone(),
+                        password: password::hash_new_password(&plain),
+                        store: if self.current_store.is_empty() {
+                            "中心店".to_owned()
+                        } else {
+                            self.current_store.clone()
+                        },
+                        role: AccountRole::Employee,
+                    });
+                }
+                self.save_account_hierarchy();
+                self.toast = Some(t("用户资料已更新").to_owned());
+                close = true;
             }
-            self.save_account_hierarchy();
-            self.toast = Some(t("用户资料已更新").to_owned());
-            close = true;
         }
     }
     if added {

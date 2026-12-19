@@ -1344,9 +1344,10 @@ fn login_once(url: &str, _token: &str, username: &str, password: &str) -> LoginO
     let body = json!({ "username": username, "password": password }).to_string();
     let (status, text) = match http_post_login(url, _token, &body) {
         Ok(response) => response,
-        Err(err) => {
-            // 断网 / 服务器不可达一律拦住，绝不使用本地缓存放行。
-            return LoginOutcome::Error(format!("无法连接服务器校验账号：{err}"));
+        Err(_err) => {
+            // 断网 / 服务器不可达：用和「服务器返回错误」不同的文案，方便区分。
+            // 断网一律拦住，绝不使用本地缓存放行。
+            return LoginOutcome::Error("网络连接失败，请检查网络后重试".to_owned());
         }
     };
     parse_login_response_with_status(status, &text)
@@ -1378,10 +1379,13 @@ fn parse_login_response_with_status(status: u16, text: &str) -> LoginOutcome {
     }
     if !(200..300).contains(&status) {
         let reason = response_error_reason(text);
-        return LoginOutcome::Error(if reason.is_empty() {
-            format!("服务器校验失败（HTTP {status}）")
+        if !reason.is_empty() {
+            return LoginOutcome::Error(reason);
+        }
+        return LoginOutcome::Error(if status >= 500 {
+            format!("服务器暂时不可用（HTTP {status}），请稍后重试")
         } else {
-            reason
+            format!("服务器返回错误（HTTP {status}），请稍后重试")
         });
     }
     parse_login_response(text)
@@ -2115,6 +2119,27 @@ mod tests {
             parse_login_response_with_status(500, "not json"),
             LoginOutcome::Error(_)
         ));
+    }
+
+    #[test]
+    fn login_429_keeps_lockout_reason() {
+        let text = r#"{"ok":false,"error":"失败次数过多，请 60 秒后再试","retry_after":60}"#;
+        match parse_login_response_with_status(429, text) {
+            LoginOutcome::Error(reason) => assert!(reason.contains("失败次数过多")),
+            other => panic!("期望限流错误，实得 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn login_5xx_without_body_uses_server_unavailable_wording() {
+        match parse_login_response_with_status(502, "") {
+            LoginOutcome::Error(reason) => assert!(reason.contains("服务器暂时不可用")),
+            other => panic!("期望服务器不可用，实得 {other:?}"),
+        }
+        match parse_login_response_with_status(404, "not json") {
+            LoginOutcome::Error(reason) => assert!(reason.contains("服务器返回错误")),
+            other => panic!("期望服务器返回错误，实得 {other:?}"),
+        }
     }
 
     #[test]

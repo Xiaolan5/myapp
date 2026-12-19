@@ -214,6 +214,12 @@ function liveMemberByAccount(account) {
   return db.prepare('SELECT * FROM members WHERE account = ? AND deleted = 0').get(account);
 }
 
+// 账号唯一性不区分大小写：登录时 App/Worker 按大小写不敏感匹配，若同时存在
+// Admin 与 admin 会造成命中歧义。
+function liveMemberByAccountCI(account) {
+  return db.prepare("SELECT * FROM members WHERE account = ? COLLATE NOCASE AND deleted = 0").get(account);
+}
+
 function liveAdminCount(excludeId = -1) {
   return Number(
     db.prepare("SELECT COUNT(*) AS n FROM members WHERE role = 'admin' AND deleted = 0 AND id <> ?")
@@ -385,7 +391,9 @@ async function apiLogin(req, res) {
   const password = String(body.password || '');
   if (!username || !password) return fail(res, 400, '请输入账号和密码');
 
-  const admin = db.prepare('SELECT * FROM admins WHERE username = ?').get(username);
+  const admin = db.prepare(
+    `SELECT * FROM admins WHERE lower(username) = lower(?) ORDER BY CASE WHEN username = ? THEN 0 ELSE 1 END LIMIT 1`,
+  ).get(username, username);
   if (!admin || !verifyPassword(password, admin.password_hash)) {
     noteLoginFail(ip);
     return fail(res, 401, '账号或密码不正确');
@@ -468,7 +476,7 @@ async function apiCreateMember(req, res, session) {
     return fail(res, 400, err.message);
   }
   if (!m.password) return fail(res, 400, '请为会员设置登录密码');
-  if (liveMemberByAccount(m.account)) return fail(res, 409, `账号 ${m.account} 已存在`);
+  if (liveMemberByAccountCI(m.account)) return fail(res, 409, `账号 ${m.account} 已存在`);
 
   const t = now();
   db.prepare(
@@ -500,7 +508,7 @@ async function apiUpdateMember(req, res, session, id) {
   if (existing.role === 'admin' && m.role !== 'admin' && liveAdminCount(existing.id) === 0) {
     return fail(res, 400, '至少保留一名管理员，无法把最后一名管理员改成员工');
   }
-  const clash = liveMemberByAccount(m.account);
+  const clash = liveMemberByAccountCI(m.account);
   if (clash && clash.id !== existing.id) return fail(res, 409, `账号 ${m.account} 已被占用`);
 
   let password = existing.password;
