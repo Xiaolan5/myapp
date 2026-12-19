@@ -43,6 +43,9 @@ public class ScannerActivity extends Activity implements SurfaceHolder.Callback,
     private Camera camera;
     private MultiFormatReader reader;
     private final AtomicBoolean found = new AtomicBoolean(false);
+    private PreviewSurfaceView previewView;
+    private int previewWidth;
+    private int previewHeight;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -57,11 +60,24 @@ public class ScannerActivity extends Activity implements SurfaceHolder.Callback,
         final boolean restoreMode = "restore".equals(mode);
         final String hint = hintText(lang);
 
-        SurfaceView surface = new SurfaceView(this);
-        surface.getHolder().addCallback(this);
+        // 先打开相机并确定预览分辨率，再按预览宽高比创建 SurfaceView：
+        // 预览画面以「等比铺满 + 居中裁剪」的方式填满屏幕，不再被强行拉伸变形。
+        try {
+            openCamera();
+        } catch (Throwable t) {
+            Log.e(TAG, "camera open failed", t);
+            releaseCamera();
+            Toast.makeText(this, "无法打开摄像头", Toast.LENGTH_SHORT).show();
+            finish();
+            return;
+        }
+
+        previewView = new PreviewSurfaceView(this, previewWidth, previewHeight);
+        previewView.getHolder().addCallback(this);
         FrameLayout root = new FrameLayout(this);
-        root.addView(surface, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        root.addView(previewView, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER));
 
         // 中央取景框的自定义叠加层，盖在相机预览之上：兑奖页是蓝色直角四角，
         // 落单页恢复订单是参考图的橙红圆角四角。
@@ -191,29 +207,150 @@ public class ScannerActivity extends Activity implements SurfaceHolder.Callback,
         }
     }
 
-    @Override
-    public void surfaceCreated(SurfaceHolder holder) {
-        try {
-            camera = Camera.open();
-            Camera.Parameters params = camera.getParameters();
-            params.setPreviewFormat(android.graphics.ImageFormat.NV21);
-            Camera.Size best = null;
-            for (Camera.Size size : params.getSupportedPreviewSizes()) {
+    /**
+     * 预览用的 SurfaceView：按相机预览宽高比（竖屏下宽高互换）等比缩放，
+     * 让预览以居中裁剪的方式铺满屏幕。旧实现把 SurfaceView 直接撑满全屏，
+     * 相机把 4:3 / 16:9 的预览帧非等比拉伸到 20:9 的屏幕上，画面就被拉扁了。
+     */
+    private static class PreviewSurfaceView extends SurfaceView {
+        private int previewWidth;
+        private int previewHeight;
+
+        PreviewSurfaceView(Context context, int previewWidth, int previewHeight) {
+            super(context);
+            this.previewWidth = previewWidth;
+            this.previewHeight = previewHeight;
+        }
+
+        void setPreviewSize(int width, int height) {
+            if (width <= 0 || height <= 0) return;
+            if (width == previewWidth && height == previewHeight) return;
+            previewWidth = width;
+            previewHeight = height;
+            requestLayout();
+        }
+
+        @Override
+        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            int availW = MeasureSpec.getSize(widthMeasureSpec);
+            int availH = MeasureSpec.getSize(heightMeasureSpec);
+            if (previewWidth <= 0 || previewHeight <= 0 || availW <= 0 || availH <= 0) {
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+                return;
+            }
+            // 预览帧是横屏采集的，旋转到竖屏显示后宽高互换。
+            float displayAspect = (float) previewHeight / previewWidth;
+            float screenAspect = (float) availW / availH;
+            int w;
+            int h;
+            if (screenAspect > displayAspect) {
+                // 屏幕比预览更宽：宽度对齐，高度溢出后上下裁掉。
+                w = availW;
+                h = Math.round(availW / displayAspect);
+            } else {
+                // 屏幕比预览更高：高度对齐，宽度溢出后左右裁掉。
+                h = availH;
+                w = Math.round(availH * displayAspect);
+            }
+            setMeasuredDimension(w, h);
+        }
+    }
+
+    /** 打开后置相机并应用预览分辨率与显示方向（不会重复打开）。 */
+    private void openCamera() {
+        if (camera != null) return;
+        Camera opened = Camera.open();
+        camera = opened;
+        Camera.Parameters params = opened.getParameters();
+        params.setPreviewFormat(android.graphics.ImageFormat.NV21);
+        Camera.Size best = choosePreviewSize(params.getSupportedPreviewSizes());
+        if (best != null) {
+            previewWidth = best.width;
+            previewHeight = best.height;
+            params.setPreviewSize(best.width, best.height);
+        }
+        opened.setParameters(params);
+        opened.setDisplayOrientation(previewDisplayOrientation());
+    }
+
+    /** 选最接近屏幕宽高比的预览尺寸，避免全面屏上被大幅拉伸或裁切。 */
+    private Camera.Size choosePreviewSize(java.util.List<Camera.Size> sizes) {
+        if (sizes == null || sizes.isEmpty()) return null;
+        android.graphics.Point real = new android.graphics.Point();
+        getWindowManager().getDefaultDisplay().getRealSize(real);
+        double screenAspect = (double) Math.max(real.x, real.y) / Math.max(1, Math.min(real.x, real.y));
+        Camera.Size best = null;
+        double bestDiff = Double.MAX_VALUE;
+        long bestArea = 0;
+        for (Camera.Size size : sizes) {
+            int longSide = Math.max(size.width, size.height);
+            int shortSide = Math.min(size.width, size.height);
+            // 1080p 左右已足够扫码，更大的尺寸只会拖慢预览与 ZXing 解码。
+            if (longSide > 1920 || shortSide > 1080) continue;
+            if (longSide < 640) continue;
+            double diff = Math.abs((double) longSide / shortSide - screenAspect);
+            long area = (long) size.width * size.height;
+            if (best == null || diff < bestDiff - 0.02
+                    || (Math.abs(diff - bestDiff) <= 0.02 && area > bestArea)) {
+                best = size;
+                bestDiff = diff;
+                bestArea = area;
+            }
+        }
+        if (best == null) {
+            // 极端机型：没有满足分辨率限制的尺寸时退回面积最大的可用尺寸。
+            for (Camera.Size size : sizes) {
                 if (size.width > 2000 || size.height > 2000) continue;
-                if (best == null || size.width * size.height > best.width * best.height) {
+                if (best == null || (long) size.width * size.height > (long) best.width * best.height) {
                     best = size;
                 }
             }
-            if (best != null) {
-                params.setPreviewSize(best.width, best.height);
+        }
+        return best != null ? best : sizes.get(0);
+    }
+
+    /** 相机预览相对屏幕的旋转角；竖屏锁定下后置相机通常为 90°。 */
+    private int previewDisplayOrientation() {
+        Camera.CameraInfo info = new Camera.CameraInfo();
+        try {
+            Camera.getCameraInfo(0, info);
+        } catch (Throwable t) {
+            return 90;
+        }
+        int rotation = 0;
+        switch (getWindowManager().getDefaultDisplay().getRotation()) {
+            case android.view.Surface.ROTATION_90:
+                rotation = 90;
+                break;
+            case android.view.Surface.ROTATION_180:
+                rotation = 180;
+                break;
+            case android.view.Surface.ROTATION_270:
+                rotation = 270;
+                break;
+            default:
+                rotation = 0;
+                break;
+        }
+        if (info.facing == Camera.CameraInfo.CAMERA_FACING_FRONT) {
+            return (360 - ((info.orientation + rotation) % 360)) % 360;
+        }
+        return (info.orientation - rotation + 360) % 360;
+    }
+
+    @Override
+    public void surfaceCreated(SurfaceHolder holder) {
+        try {
+            openCamera();
+            if (previewView != null) {
+                previewView.setPreviewSize(previewWidth, previewHeight);
             }
-            camera.setParameters(params);
-            camera.setDisplayOrientation(90);
             camera.setPreviewDisplay(holder);
             camera.setPreviewCallback(this);
             camera.startPreview();
         } catch (Throwable t) {
             Log.e(TAG, "camera open failed", t);
+            releaseCamera();
             Toast.makeText(this, "无法打开摄像头", Toast.LENGTH_SHORT).show();
             finish();
         }
