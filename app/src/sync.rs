@@ -579,15 +579,26 @@ fn index_of(item: &Value) -> Option<i64> {
 }
 
 /// 拉取到本地为止的全部增量，返回应用了多少行。
+///
+/// 除了时间戳 `pull_since`，还按表保存复合游标 `pull_cursors`（上一页最后
+/// 一行的 `updated_at` 与主键）。一次 push 的批量行共用一个时间戳，只靠
+/// `updated_at > since` 会漏掉同一毫秒里排在后面的行；带上游标后服务端用
+/// `(updated_at, pk...) > (?, ?...)` 精确续读。
 fn pull_all(db_path: &PathBuf, cfg: &Config) -> Result<usize, String> {
     let connection = Connection::open(db_path).map_err(|e| format!("打开本地库失败：{e}"))?;
     let _ = connection.busy_timeout(Duration::from_millis(3_000));
     let mut since = read_state_i64(&connection, "pull_since");
+    let mut cursors = read_state_json(&connection, "pull_cursors");
     let mut total = 0_usize;
 
     for _ in 0..MAX_PULL_PAGES {
+        let cursor_param = if cursors.as_object().map(|m| m.is_empty()).unwrap_or(true) {
+            String::new()
+        } else {
+            format!("&cursor={}", url_encode(&cursors.to_string()))
+        };
         let url = format!(
-            "{}/v1/pull?since={since}&limit={PULL_PAGE}",
+            "{}/v1/pull?since={since}&limit={PULL_PAGE}{cursor_param}",
             cfg.base_url.trim_end_matches('/')
         );
         let text = http_get(&url, &cfg.token)?;
@@ -605,6 +616,17 @@ fn pull_all(db_path: &PathBuf, cfg: &Config) -> Result<usize, String> {
             .get("next_since")
             .and_then(Value::as_i64)
             .unwrap_or(since);
+        // 服务端按表返回的新游标：有返回的表更新，没有返回的表保留旧游标。
+        if let (Some(map), Some(store)) = (
+            parsed.get("cursors").and_then(Value::as_object),
+            cursors.as_object_mut(),
+        ) {
+            for (table, cursor) in map {
+                if cursor.is_object() {
+                    store.insert(table.clone(), cursor.clone());
+                }
+            }
+        }
         let applied = match parsed.get("changes").and_then(Value::as_object) {
             Some(changes) if !changes.is_empty() => apply_changes(&connection, changes)?,
             _ => 0,
@@ -612,6 +634,7 @@ fn pull_all(db_path: &PathBuf, cfg: &Config) -> Result<usize, String> {
         total += applied;
         // 先落游标再下一页：中途崩了最多重放一页，合并是幂等的。
         write_state_i64(&connection, "pull_since", next_since);
+        write_state_json(&connection, "pull_cursors", &cursors);
         since = next_since;
         if !parsed.get("has_more").and_then(Value::as_bool).unwrap_or(false) {
             break;
@@ -622,6 +645,42 @@ fn pull_all(db_path: &PathBuf, cfg: &Config) -> Result<usize, String> {
         bump_revision(&connection);
     }
     Ok(total)
+}
+
+/// URL 查询参数百分号编码（游标 JSON 里含 `{`、`"`、`,` 等字符）。
+fn url_encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 2);
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// 读取 JSON 形式的设置值；不存在或解析失败时返回空对象。
+fn read_state_json(connection: &Connection, key: &str) -> Value {
+    connection
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![key],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| Value::Object(Map::new()))
+}
+
+fn write_state_json(connection: &Connection, key: &str, value: &Value) {
+    let _ = connection.execute(
+        "INSERT INTO settings(key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value.to_string()],
+    );
 }
 
 /// 把一批远端行合并进本地库：本地还有未推送的改动时一律以本地为准。
@@ -1119,6 +1178,7 @@ pub fn seed_accounts_once(connection: &Connection) {
     }
 }
 
+#[allow(deprecated)]
 fn install_crypto() {
     // ureq 用的是 rustls-no-provider，必须显式装一次 ring 后端。
     // OnceLock 保证进程内只装一次：重复 install_default 会返回 Err，
@@ -1385,8 +1445,11 @@ fn parse_login_response(text: &str) -> LoginOutcome {
 /// 改密结果（后台线程 → UI）。与登录一样，密码由服务器 D1 裁决。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChangePasswordOutcome {
-    /// 改密成功，带回服务器时间用于校准。
-    Ok { server_time: i64 },
+    /// 改密成功，带回服务器时间用于校准与服务器生成的新密码哈希。
+    Ok {
+        server_time: i64,
+        password_hash: String,
+    },
     /// 旧密码不符 / 账号不存在 / 新密码不合规（服务器明确拒绝）。
     Rejected(String),
     /// 断网 / 令牌错误 / 服务器异常。
@@ -1475,6 +1538,13 @@ fn parse_change_password_response(status: u16, text: &str) -> ChangePasswordOutc
     match value.get("ok").and_then(|v| v.as_bool()) {
         Some(true) => ChangePasswordOutcome::Ok {
             server_time: value.get("server_time").and_then(|v| v.as_i64()).unwrap_or(0),
+            // 新版本 Worker 返回新密码的 p2$ 哈希；老版本没有该字段时为空串，
+            // 由调用方用同一算法在本地生成（见 poll_password_change）。
+            password_hash: value
+                .get("password_hash")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned(),
         },
         _ => ChangePasswordOutcome::Rejected(if reason.is_empty() {
             "改密失败，请重试".to_owned()
@@ -1630,6 +1700,102 @@ fn check_update_once(url: &str, current_code: u32) -> UpdateCheckOutcome {
     }
 }
 
+/* ------------------------------------------------------------ 更新包下载校验 */
+
+/// 应用内下载更新包并校验 SHA-256 的结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateDownloadOutcome {
+    /// 下载完成且摘要一致，文件已落在该路径。
+    Ready(String),
+    /// 摘要不一致：安装包被篡改或下载损坏，拒绝安装。
+    HashMismatch { expected: String, actual: String },
+    /// 网络或写文件失败。
+    Error(String),
+}
+
+/// 校验下载内容是否与清单里的 SHA-256 一致；空摘要视为清单无效。
+pub fn verify_update_digest(bytes: &[u8], expected: &str) -> Result<(), (String, String)> {
+    let expected_norm = expected.trim().to_ascii_lowercase();
+    let actual = crate::password::sha256_hex(bytes);
+    if expected_norm.is_empty() || actual != expected_norm {
+        return Err((expected_norm, actual));
+    }
+    Ok(())
+}
+
+/// 后台线程下载更新包：读入内存（上限 100MB）→ 校验 SHA-256 → 写临时文件 →
+/// 原子改名到目标路径。校验不通过绝不落盘为正式文件，避免装到坏包。
+pub fn download_update_async(
+    url: &str,
+    expected_sha256: &str,
+    dest: PathBuf,
+) -> Receiver<UpdateDownloadOutcome> {
+    let (tx, rx) = channel();
+    let url = url.to_owned();
+    let expected = expected_sha256.to_owned();
+    let spawned = std::thread::Builder::new()
+        .name("sanbiao-apk-download".to_owned())
+        .spawn(move || {
+            let outcome = download_update_once(&url, &expected, &dest);
+            let _ = tx.send(outcome);
+        });
+    if spawned.is_err() {
+        let (tx2, rx2) = channel();
+        let _ = tx2.send(UpdateDownloadOutcome::Error("无法启动下载线程".to_owned()));
+        return rx2;
+    }
+    rx
+}
+
+fn download_update_once(url: &str, expected: &str, dest: &PathBuf) -> UpdateDownloadOutcome {
+    if expected.trim().is_empty() {
+        return UpdateDownloadOutcome::Error("版本清单缺少校验值，无法验证安装包".to_owned());
+    }
+    install_crypto();
+    let tls = ureq::tls::TlsConfig::builder()
+        .root_certs(ureq::tls::RootCerts::WebPki)
+        .build();
+    let config = ureq::Agent::config_builder()
+        .tls_config(tls)
+        .timeout_global(Some(Duration::from_secs(180)))
+        .build();
+    let agent: ureq::Agent = config.into();
+    let mut response = match agent.get(url).call() {
+        Ok(response) => response,
+        Err(err) => return UpdateDownloadOutcome::Error(format!("下载失败：{}", describe(&err))),
+    };
+    let bytes = match response
+        .body_mut()
+        .with_config()
+        .limit(100 * 1024 * 1024)
+        .read_to_vec()
+    {
+        Ok(bytes) => bytes,
+        Err(err) => return UpdateDownloadOutcome::Error(format!("读取安装包失败：{err}")),
+    };
+    if let Err((expected_norm, actual)) = verify_update_digest(&bytes, expected) {
+        return UpdateDownloadOutcome::HashMismatch {
+            expected: expected_norm,
+            actual,
+        };
+    }
+    let Some(parent) = dest.parent() else {
+        return UpdateDownloadOutcome::Error("安装包保存路径无效".to_owned());
+    };
+    if let Err(err) = std::fs::create_dir_all(parent) {
+        return UpdateDownloadOutcome::Error(format!("创建目录失败：{err}"));
+    }
+    let temp = dest.with_extension("apk.part");
+    if let Err(err) = std::fs::write(&temp, &bytes) {
+        return UpdateDownloadOutcome::Error(format!("写入安装包失败：{err}"));
+    }
+    if let Err(err) = std::fs::rename(&temp, dest) {
+        let _ = std::fs::remove_file(&temp);
+        return UpdateDownloadOutcome::Error(format!("保存安装包失败：{err}"));
+    }
+    UpdateDownloadOutcome::Ready(dest.to_string_lossy().into_owned())
+}
+
 /// 同步日志：桌面走 stderr，Android 额外写 logcat（tag `sanbiao`）。
 ///
 /// 手机上没有终端，出问题时只能靠 `adb logcat -s sanbiao` 看失败原因。
@@ -1703,6 +1869,38 @@ pub fn dead_letter_count(db_path: &PathBuf) -> usize {
         })
         .map(|n| n.max(0) as usize)
         .unwrap_or(0)
+}
+
+/// 死信明细：一条被云端连续拒收、已移出队列的记录。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeadLetter {
+    pub tbl: String,
+    pub pk: String,
+    pub error: String,
+    pub created_at: i64,
+}
+
+/// 读取死信明细（最新 50 条），供设置页「查看明细」展示。
+pub fn dead_letters(db_path: &PathBuf) -> Vec<DeadLetter> {
+    let Ok(connection) = Connection::open(db_path) else {
+        return Vec::new();
+    };
+    let Ok(mut stmt) = connection.prepare(
+        "SELECT tbl, pk, error, created_at FROM sync_dead_letter ORDER BY seq DESC LIMIT 50",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        Ok(DeadLetter {
+            tbl: row.get(0)?,
+            pk: row.get(1)?,
+            error: row.get(2)?,
+            created_at: row.get(3)?,
+        })
+    }) else {
+        return Vec::new();
+    };
+    rows.flatten().collect()
 }
 
 /// 把死信搬回 outbox 重试，返回搬了多少行。
@@ -2281,10 +2479,21 @@ mod tests {
 
     #[test]
     fn change_password_response_ok_carries_server_time() {
-        let text = r#"{"ok":true,"server_time":12345}"#;
+        let text = r#"{"ok":true,"server_time":12345,"password_hash":"p2$10000$aa$bb"}"#;
         assert_eq!(
             parse_change_password_response(200, text),
-            ChangePasswordOutcome::Ok { server_time: 12345 }
+            ChangePasswordOutcome::Ok {
+                server_time: 12345,
+                password_hash: "p2$10000$aa$bb".to_owned(),
+            }
+        );
+        // 老版本 Worker 不带 password_hash 时为空串。
+        assert_eq!(
+            parse_change_password_response(200, r#"{"ok":true,"server_time":1}"#),
+            ChangePasswordOutcome::Ok {
+                server_time: 1,
+                password_hash: String::new(),
+            }
         );
     }
 
@@ -2379,4 +2588,24 @@ mod tests {
         assert_eq!(update_prompt(93, 0, &forced), UpdatePrompt::None);
     }
 
+    #[test]
+    fn update_digest_must_match_manifest_sha256() {
+        // sha256("hello")
+        let expected = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+        assert!(verify_update_digest(b"hello", expected).is_ok());
+        assert!(verify_update_digest(b"hello", &expected.to_uppercase()).is_ok());
+        let (exp, actual) = verify_update_digest(b"tampered", expected).unwrap_err();
+        assert_eq!(exp, expected);
+        assert_ne!(actual, expected);
+        // 清单缺少校验值时同样拒绝。
+        assert!(verify_update_digest(b"hello", "").is_err());
+    }
+
+    #[test]
+    fn pull_cursor_is_url_encoded() {
+        assert_eq!(
+            url_encode(r#"{"orders":{"ts":1,"pk":["a b"]}}"#),
+            "%7B%22orders%22%3A%7B%22ts%22%3A1%2C%22pk%22%3A%5B%22a%20b%22%5D%7D%7D"
+        );
+    }
 }

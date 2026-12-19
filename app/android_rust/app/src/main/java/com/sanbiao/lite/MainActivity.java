@@ -651,6 +651,90 @@ public class MainActivity extends NativeActivity {
         });
     }
 
+    /**
+     * 安装应用内下载并通过 SHA-256 校验的更新包。文件位于应用私有 files 目录，
+     * 经 {@link ShareProvider} 以 content:// 授权临时读取（Android 7+ 禁止 file://）。
+     * 没有「安装未知应用」权限时先跳到系统设置页，用户允许后再点一次更新即可。
+     */
+    public static void installApk(String path) {
+        ui(() -> {
+            if (sActivity == null || path == null || path.isEmpty()) {
+                return;
+            }
+            try {
+                java.io.File base = sActivity.getFilesDir();
+                java.io.File file = new java.io.File(path);
+                String basePath = base.getCanonicalPath();
+                String full = file.getCanonicalPath();
+                if (!full.startsWith(basePath + java.io.File.separator) || !file.isFile()) {
+                    Log.e(TAG, "installApk: file outside app files dir: " + path);
+                    return;
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                        && !sActivity.getPackageManager().canRequestPackageInstalls()) {
+                    android.widget.Toast.makeText(
+                            sActivity,
+                            "请在系统设置里允许「三标捞多D」安装未知应用",
+                            android.widget.Toast.LENGTH_LONG).show();
+                    Intent settings = new Intent(
+                            android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            android.net.Uri.parse("package:" + sActivity.getPackageName()));
+                    settings.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    sActivity.startActivity(settings);
+                    return;
+                }
+                String rel = full.substring(basePath.length());
+                android.net.Uri uri = android.net.Uri.parse(
+                        "content://com.sanbiao.lite.share" + rel);
+                Intent install = new Intent(Intent.ACTION_VIEW);
+                install.setDataAndType(uri, "application/vnd.android.package-archive");
+                install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                install.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                sActivity.startActivity(install);
+            } catch (Throwable t) {
+                Log.e(TAG, "installApk failed", t);
+                android.widget.Toast.makeText(
+                        sActivity, "无法打开安装器", android.widget.Toast.LENGTH_SHORT).show();
+            }
+        });
+    }
+
+    /**
+     * 把应用私有 files 目录里的文件（数据备份 JSON 等）经系统分享面板发出去，
+     * 用户可以保存到网盘、发给自己或存到文件管理器。同样走 {@link ShareProvider}。
+     */
+    public static void shareFile(String path) {
+        ui(() -> {
+            if (sActivity == null || path == null || path.isEmpty()) {
+                return;
+            }
+            try {
+                java.io.File base = sActivity.getFilesDir();
+                java.io.File file = new java.io.File(path);
+                String basePath = base.getCanonicalPath();
+                String full = file.getCanonicalPath();
+                if (!full.startsWith(basePath + java.io.File.separator) || !file.isFile()) {
+                    Log.e(TAG, "shareFile: file outside app files dir: " + path);
+                    return;
+                }
+                String rel = full.substring(basePath.length());
+                android.net.Uri uri = android.net.Uri.parse(
+                        "content://com.sanbiao.lite.share" + rel);
+                String type = full.endsWith(".json") ? "application/json" : "application/octet-stream";
+                Intent send = new Intent(Intent.ACTION_SEND);
+                send.setType(type);
+                send.putExtra(Intent.EXTRA_STREAM, uri);
+                send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                Intent chooser = Intent.createChooser(send, null);
+                chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                sActivity.startActivity(chooser);
+            } catch (Throwable t) {
+                Log.e(TAG, "shareFile failed", t);
+            }
+        });
+    }
+
     /** Printer hands bridge events back to Rust. */
     public static void printerEvent(String event) {
         onPrinterEvent(event == null ? "" : event);

@@ -31,18 +31,31 @@
 ```
 app/
 ├── src/
-│   ├── lib.rs                 # 全部界面与业务逻辑（桌面/Android 共用）
-│   └── main.rs                # 桌面入口
+│   ├── lib.rs                 # 入口、状态与公共逻辑（桌面/Android 共用）
+│   ├── main.rs                # 桌面入口（bin 名 sanbiao-desktop）
+│   ├── pages/                 # 页面模块：summary / monthly / users / new_order /
+│   │                          #   paste / full_entry / winning / orders / winners /
+│   │                          #   settings / order_detail / bluetooth / receipt
+│   ├── *_tests.rs             # 23 个单测模块（自 lib.rs 拆出，crate 根下声明）
+│   ├── password.rs            # PBKDF2-HMAC-SHA256 密码哈希与旧明文升级
+│   ├── backup.rs              # 本地数据 JSON 备份导出
+│   ├── sync.rs                # 云同步客户端（push/pull 游标、更新包下载校验、死信）
+│   └── i18n.rs                # 汉语 / English / Español 三语词典
 ├── Cargo.toml
 ├── build.rs
 ├── android_rust/              # Android 工程（Gradle）
 │   └── app/src/main/
 │       ├── AndroidManifest.xml
-│       └── java/com/sanbiao/lite/MainActivity.java   # NativeActivity 子类 + 输入法桥
+│       └── java/com/sanbiao/lite/  # NativeActivity、IME/扫码/打印桥、ShareProvider
 ├── assets/                    # 界面用图
 └── MECHANICS.md               # 原版 Dart 快照逆向出的业务规则
 build-rust-apk.ps1             # 交叉编译 + 打包 APK 的一键脚本
 build-android.ps1
+scripts/
+├── regression.mjs             # 一键回归：Rust 单测 + 后台联调 + Worker 本地联调
+├── test_admin_local.mjs       # 后台会员密码哈希 / 迁移联调（临时副本，不碰生产数据）
+├── test_worker_local.mjs      # Worker 密码哈希 / 复合游标分页联调（wrangler dev 本地 D1）
+└── split_*.py                 # 一次性拆分 lib.rs 的脚本（留档）
 ```
 
 ## 构建
@@ -51,10 +64,17 @@ build-android.ps1
 
 ```bash
 cd app
-cargo run --bin sanbiao-lite
+cargo run --bin sanbiao-desktop
 ```
 
 支持调试参数：`--page orders|summary|redeem|...`、`--size 400x856`、`--screenshot out.png`、`--autologin`。
+
+### 回归测试
+
+```bash
+node scripts/regression.mjs              # Rust 单测 + 后台联调 + Worker 本地联调
+node scripts/regression.mjs --skip-worker  # 没装 wrangler 时只跑前两项
+```
 
 ### Android
 
@@ -83,6 +103,7 @@ powershell -ExecutionPolicy Bypass -File .\build-rust-apk.ps1 -Release
 | 0.11.26 | 91 | 侧栏「断开打印机」落地（替换原「功能开发中」占位）：已连接/连接中时清空本机 `printer_device`、复位连接与待打印状态并通知系统侧断开蓝牙 socket，提示「已断开打印设备」；未连接时提示「尚未连接打印设备」；蓝牙打印页「断开连接」复用同一逻辑；手机抽屉菜单行高按屏幕高度自适应（34–46px），修复 800 高度屏下 2×2 功能网格被「退出登录」遮挡的问题；新增 1 项单测，165 项全过；真机 1942bc09 验收通过（0.11.26 安装成功、登录页「门」正常、抽屉完整、点击「断开打印机」提示未连接、日志无 FATAL/ANR） |
 | 0.11.27 | 92 | 删除中奖信息录入页锁单设置里的「立即锁单」按钮，锁单设置只保留「保存锁单时间」「解除锁单」；同步移除 `LockAction::LockNow` 分支、立即锁单确认/提示文案及 3 条 i18n 词条，确认框按钮统一青色；164 项测试全过；桌面与真机截图确认按钮已消失 |
 | 0.11.28 | 93 | 版本检查与后台发布页（方案 B）：后台新增「版本发布」页，上传 APK（带进度）自动写入 `public/download/`、生成 `version.json`（versionCode / apkUrl / sha256 / notes / minVersionCode）与 `app_releases` 发布记录；App 冷启动后台请求 `https://admin.sanbiaolaoduo.com/download/version.json`，有新版本弹「软件更新」窗（更新说明、稍后/立即更新；低于 minVersionCode 强制更新且不可关闭；同一版本点过稍后不再提示），点立即更新经 `MainActivity.openUrl` 跳系统浏览器下载 APK 覆盖安装；新增 3 项单测，167 项全过；真机实测弹窗、浏览器下载 APK（10,756,604 字节）与稍后跳过均正常 |
+| 0.11.30 | 95 | P1/P2/P3 集中收尾：密码三端统一 PBKDF2-HMAC-SHA256（`p2$10000$盐$哈希`，旧明文登录/启动时就地升级，改密返回新哈希并写回本地基线）；默认密码 123456 首次登录强制改密（不可关闭弹窗 + 页面拦截）；更新包下载后校验 `version.json` 的 SHA-256，Android 应用内下载并拉起系统安装器；本地 JSON 备份导出（设置页「数据备份」）；同步死信明细弹窗；落单记录超过 60 单启用虚拟滚动；Worker 拉取支持复合游标 `(updated_at, pk...)` 分页不重不漏；`lib.rs` 由 2.28 万行拆分为 1.44 万行 + `pages/` 13 个页面模块 + 23 个单测文件；编译警告清零；新增后台/Worker 本地联调脚本与 `scripts/regression.mjs` 一键回归；单测 179 项全过 |
 | 0.11.29 | 94 | 规则设置底部新增「查看当前版本号」卡片（显示当前版本 v0.11.29（版本号 94））与「检查更新」按钮：点击弹「当前版本号」窗并后台请求线上清单，展示检查中 / 已是最新 / 发现新版本（更新内容、立即更新）/ 检查失败，支持重新检查；手动检查用独立 `version_rx`，不影响启动自动提示与「稍后」记录；新增 1 项单测，168 项全过；线上已发布 0.11.29（versionCode 94），真机实测检查更新、发现新版本、跳转浏览器下载均正常 |
 | 0.11.20 | 85 | App 图标按参考图改版：金色底 + 金色雕花圆牌（暗红圆心、金色立体「發」字）+ 两侧红金服饰招财童子（男童发髻 / 女童双丸子头），替换 0.11.19 的红金书法版；重新生成全套 Android 图标（mipmap 五档圆角方形/圆形、自适应图标前景 300px 居中 + 背景模糊铺满），`capture/icons/ref1/icon_ref_style.png` 为 2048px 母版，旧版留存在 `capture/icons/v4`；测试 156 项全过 |
 | 0.11.19 | 84 | 全新 App 图标：以「發」字为核心的品牌图标（朱红径向渐变底 + 细金环 + 放射光芒，金色书法「發」字居中）；生成全套 Android 启动图标（mipmap 五档 48–192px 圆角方形与圆形、自适应图标 `mipmap-anydpi-v26` + 432px 前景/背景分层，前景内容位于 66dp 安全区内），Manifest 挂上 `android:icon`/`android:roundIcon`；设计稿与备选方案留存在 `capture/icons/`（v4 红金书法定稿、v1 花边版、v2 扁平版、v3 黑金版）；测试 156 项全过 |

@@ -75,6 +75,23 @@ function verifyPassword(plain, stored) {
   return candidate.length === expected.length && crypto.timingSafeEqual(candidate, expected);
 }
 
+/**
+ * 会员（App 登录账号）密码哈希：PBKDF2-HMAC-SHA256，格式
+ * `p2$<iterations>$<salt_hex>$<hash_hex>`，与 App（password.rs）和
+ * Cloudflare Worker 完全一致。旧版明文密码在启动迁移或下次保存时升级。
+ */
+const MEMBER_PASSWORD_ITERATIONS = 10000;
+
+function hashMemberPassword(plain) {
+  const salt = crypto.randomBytes(16);
+  const hash = crypto.pbkdf2Sync(String(plain), salt, MEMBER_PASSWORD_ITERATIONS, 32, 'sha256');
+  return `p2$${MEMBER_PASSWORD_ITERATIONS}$${salt.toString('hex')}$${hash.toString('hex')}`;
+}
+
+function isHashedMemberPassword(stored) {
+  return String(stored || '').startsWith('p2$');
+}
+
 function signSession(payload) {
   const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
   const mac = crypto.createHmac('sha256', SECRET).update(body).digest('base64url');
@@ -211,7 +228,8 @@ function memberRow(row) {
     name: row.name,
     role: row.role,
     store: row.store,
-    password: row.password,
+    // 密码只保存哈希，不再把存储值回传给前端；界面只显示「已设置」。
+    has_password: Boolean(row.password),
     commission: row.commission,
     license_start: row.license_start,
     license_end: row.license_end,
@@ -254,11 +272,12 @@ if (!db.prepare('SELECT COUNT(*) AS n FROM admins').get().n) {
 
 if (!db.prepare('SELECT COUNT(*) AS n FROM members').get().n) {
   const t = now();
+  const seedPw = hashMemberPassword('123456');
   const seeds = [
-    ['admin', '管理员', 'admin', '中心店', '123456', '0', '2026-02-06', '2027-02-06', 1, 0, 0],
-    ['c002', 'YAJAYRA', 'employee', '中心店', '123456', '0.12', '2026-02-06', '2027-02-06', 0, 200, 10],
-    ['c003', '红姐', 'employee', '中心店', '123456', '0.2', '2026-02-06', '2027-02-06', 1, 200, 10],
-    ['c004', 'Yesica', 'employee', '中心店', '123456', '0.13', '2026-02-06', '2027-02-06', 1, 200, 10],
+    ['admin', '管理员', 'admin', '中心店', seedPw, '0', '2026-02-06', '2027-02-06', 1, 0, 0],
+    ['c002', 'YAJAYRA', 'employee', '中心店', seedPw, '0.12', '2026-02-06', '2027-02-06', 0, 200, 10],
+    ['c003', '红姐', 'employee', '中心店', seedPw, '0.2', '2026-02-06', '2027-02-06', 1, 200, 10],
+    ['c004', 'Yesica', 'employee', '中心店', seedPw, '0.13', '2026-02-06', '2027-02-06', 1, 200, 10],
   ];
   const insert = db.prepare(
     `INSERT INTO members(account, name, role, store, password, commission,
@@ -267,6 +286,25 @@ if (!db.prepare('SELECT COUNT(*) AS n FROM members').get().n) {
   );
   for (const s of seeds) insert.run(...s, t, t);
   console.log(`[init] 已写入 ${seeds.length} 个初始会员`);
+}
+
+// 旧数据迁移：members.password 里的明文密码升级成 p2$ 哈希，并排队推给云端，
+// 之后 D1 的 accounts.password 也只剩哈希（Worker 登录同样兼容旧明文并就地升级）。
+{
+  const plainRows = db
+    .prepare("SELECT id, password, updated_at FROM members WHERE password <> '' AND password NOT LIKE 'p2$%'")
+    .all();
+  for (const row of plainRows) {
+    const stamp = Math.max(now(), Number(row.updated_at || 0) + 1);
+    db.prepare('UPDATE members SET password = ?, updated_at = ? WHERE id = ?')
+      .run(hashMemberPassword(row.password), stamp, row.id);
+    const saved = db.prepare('SELECT * FROM members WHERE id = ?').get(row.id);
+    sync.enqueue(saved);
+  }
+  if (plainRows.length) {
+    console.log(`[migrate] 已把 ${plainRows.length} 个会员的明文密码升级为哈希`);
+    sync.schedulePush(0);
+  }
 }
 
 /* ------------------------------------------------------------------- 路由 */
@@ -438,7 +476,7 @@ async function apiCreateMember(req, res, session) {
        license_start, license_end, active, note, limit_two, limit_four, created_at, updated_at)
      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
   ).run(
-    m.account, m.name, m.role, m.store, m.password, m.commission,
+    m.account, m.name, m.role, m.store, hashMemberPassword(m.password), m.commission,
     m.licenseStart, m.licenseEnd, m.active, m.note, m.limitTwo, m.limitFour, t, t,
   );
   audit(session.u, 'create_member', m.account, `${m.role} ${m.licenseStart}~${m.licenseEnd}`);
@@ -465,7 +503,12 @@ async function apiUpdateMember(req, res, session, id) {
   const clash = liveMemberByAccount(m.account);
   if (clash && clash.id !== existing.id) return fail(res, 409, `账号 ${m.account} 已被占用`);
 
-  const password = m.password || existing.password;
+  let password = existing.password;
+  if (m.password) {
+    password = hashMemberPassword(m.password);
+  } else if (password && !isHashedMemberPassword(password)) {
+    password = hashMemberPassword(password);
+  }
   // 保证这一行的时间戳严格递增，否则同一毫秒内的两次修改会被 LWW 吞掉。
   const stamp = Math.max(now(), Number(existing.updated_at) + 1);
   db.prepare(

@@ -1,11 +1,16 @@
 [package]
 name = "sanbiao-lite"
-version = "0.11.29"
+version = "0.11.30"
 edition = "2021"
 
 [lib]
 name = "sanbiao_lite"
 crate-type = ["rlib", "cdylib"]
+
+# 桌面端可执行文件改名，避免和 cdylib 同名产物争用 sanbiao_lite.pdb。
+[[bin]]
+name = "sanbiao-desktop"
+path = "src/main.rs"
 
 [dependencies]
 eframe = { version = "0.31.1", default-features = false, features = [

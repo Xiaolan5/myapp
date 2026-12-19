@@ -419,14 +419,30 @@ export function createSync(db, dataDir, log = () => {}) {
 
   async function pull() {
     let since = Number(stateGet('pull_cursor') || 0);
+    let cursors = {};
+    try {
+      const parsed = JSON.parse(stateGet('pull_cursors') || '{}');
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) cursors = parsed;
+    } catch {
+      cursors = {};
+    }
     let applied = 0;
     for (let guard = 0; guard < 60; guard += 1) {
-      const res = await request('GET', `/v1/pull?since=${since}&limit=${PULL_LIMIT}`);
+      const cursorQuery = Object.keys(cursors).length
+        ? `&cursor=${encodeURIComponent(JSON.stringify(cursors))}`
+        : '';
+      const res = await request('GET', `/v1/pull?since=${since}&limit=${PULL_LIMIT}${cursorQuery}`);
       applied += applyChanges(res.changes);
+      if (res.cursors && typeof res.cursors === 'object') {
+        for (const [table, cursor] of Object.entries(res.cursors)) {
+          if (cursor && typeof cursor === 'object') cursors[table] = cursor;
+        }
+      }
       since = Number(res.next_since ?? since);
       if (!res.has_more) break;
     }
     stateSet('pull_cursor', since);
+    stateSet('pull_cursors', JSON.stringify(cursors));
     stateSet('initialized', 1);
     stateSet('last_pull_at', Date.now());
     bumpState('pull_total', applied);

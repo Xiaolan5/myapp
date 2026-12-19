@@ -297,7 +297,9 @@ function openMemberModal(member = null) {
   $('#member-modal-title').textContent = member ? '编辑会员' : '新增会员';
   $('#member-save').textContent = member ? '保存修改' : '创建账号';
   $('#member-error').hidden = true;
-  $('#password-hint').textContent = member ? '已填入当前密码，可修改；留空则保持不变' : '至少 4 位，创建后告诉对方';
+  $('#password-hint').textContent = member
+    ? (member.has_password ? '密码已加密保存，留空保持不变；填写则设置新密码' : '还没有密码，请填写至少 4 位')
+    : '至少 4 位，创建后告诉对方';
 
   const role = member?.role || 'employee';
   $$('#role-pick button').forEach((b) => b.classList.toggle('on', b.dataset.role === role));
@@ -307,7 +309,7 @@ function openMemberModal(member = null) {
 
   $('#f-name').value = member?.name || '';
   $('#f-account').value = member?.account || '';
-  $('#f-password').value = member?.password || '';
+  $('#f-password').value = '';
   $('#f-store').value = member?.store || '中心店';
   $('#f-commission').value = member?.commission || '0.12';
   $('#f-limit-two').value = member?.limit_two ?? 200;

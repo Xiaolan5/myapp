@@ -76,6 +76,78 @@ function sameToken(a: string, b: string): boolean {
   return diff === 0;
 }
 
+/* ───────────────────────── 密码哈希（PBKDF2-HMAC-SHA256） ─────────────────────────
+ * 与 App（app/src/password.rs）和后台（admin/server.mjs）同一套格式：
+ *   p2$<iterations>$<salt_hex>$<hash_hex>
+ * 旧数据里的明文密码仍可校验，登录成功后就地升级为哈希。
+ */
+const PASSWORD_ITERATIONS = 10000;
+const passwordEncoder = new TextEncoder();
+
+function bytesToHex(bytes: Uint8Array): string {
+  let out = '';
+  for (const byte of bytes) out += byte.toString(16).padStart(2, '0');
+  return out;
+}
+
+function hexToBytes(hex: string): Uint8Array | null {
+  if (hex.length % 2 !== 0) return null;
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i += 1) {
+    const part = hex.slice(i * 2, i * 2 + 2);
+    if (!/^[0-9a-fA-F]{2}$/.test(part)) return null;
+    out[i] = parseInt(part, 16);
+  }
+  return out;
+}
+
+async function pbkdf2Hex(
+  password: string,
+  salt: Uint8Array,
+  iterations: number,
+  length: number,
+): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    passwordEncoder.encode(password),
+    'PBKDF2',
+    false,
+    ['deriveBits'],
+  );
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt, iterations, hash: 'SHA-256' },
+    key,
+    length * 8,
+  );
+  return bytesToHex(new Uint8Array(bits));
+}
+
+function isHashedPassword(stored: string): boolean {
+  return stored.startsWith('p2$');
+}
+
+async function hashPassword(password: string): Promise<string> {
+  const salt = new Uint8Array(16);
+  crypto.getRandomValues(salt);
+  const hash = await pbkdf2Hex(password, salt, PASSWORD_ITERATIONS, 32);
+  return `p2$${PASSWORD_ITERATIONS}$${bytesToHex(salt)}$${hash}`;
+}
+
+async function verifyPassword(password: string, stored: string): Promise<boolean> {
+  if (isHashedPassword(stored)) {
+    const parts = stored.slice(3).split('$');
+    if (parts.length !== 3) return false;
+    const iterations = Number(parts[0]);
+    if (!Number.isInteger(iterations) || iterations <= 0 || iterations > 2_000_000) return false;
+    const salt = hexToBytes(parts[1]);
+    const expected = parts[2].toLowerCase();
+    if (!salt || !expected || expected.length % 2 !== 0) return false;
+    const actual = await pbkdf2Hex(password, salt, iterations, expected.length / 2);
+    return sameToken(actual, expected);
+  }
+  return stored.length > 0 && stored === password;
+}
+
 function authorized(req: Request, env: Env): boolean {
   const expected = env.SYNC_TOKEN;
   if (!expected) return false; // 未配置 secret 时全部拒绝，避免裸奔
@@ -146,13 +218,28 @@ async function authLogin(req: Request, env: Env): Promise<Response> {
   }
 
   const row = await env.DB.prepare(
-    `SELECT username, store, role, position FROM accounts
-     WHERE username = ?1 AND password = ?2 AND deleted = 0 LIMIT 1`,
+    `SELECT username, password, store, role, position FROM accounts
+     WHERE username = ?1 AND deleted = 0 LIMIT 1`,
   )
-    .bind(username, password)
+    .bind(username)
     .first();
-  if (!row) {
+  const storedPassword = String(row?.password ?? '');
+  if (!row || !(await verifyPassword(password, storedPassword))) {
     return json({ ok: false, error: '账号或密码不正确，或账号不存在' }, 401);
+  }
+  // 旧版明文密码：登录成功后就地升级为带盐哈希，之后 D1 不再保存明文。
+  if (!isHashedPassword(storedPassword)) {
+    try {
+      const upgraded = await hashPassword(password);
+      await env.DB.prepare(
+        `UPDATE accounts SET password = ?1, updated_at = ?2
+         WHERE username = ?3 AND deleted = 0 AND password = ?4`,
+      )
+        .bind(upgraded, Date.now(), username, storedPassword)
+        .run();
+    } catch {
+      /* 升级失败不影响本次登录，下次登录再试 */
+    }
   }
 
   // 许可行：管理员没有 manage_users 档案，只靠 licenses；员工两边都有。
@@ -225,7 +312,7 @@ async function changePassword(req: Request, env: Env): Promise<Response> {
   if (!row) {
     return json({ ok: false, error: '账号不存在或已停用' }, 404);
   }
-  if (String(row.password ?? '') !== oldPassword) {
+  if (!(await verifyPassword(oldPassword, String(row.password ?? '')))) {
     return json({ ok: false, error: '旧密码不正确' }, 401);
   }
   if (newPassword === oldPassword) {
@@ -233,14 +320,17 @@ async function changePassword(req: Request, env: Env): Promise<Response> {
   }
 
   const now = Date.now();
+  const newHash = await hashPassword(newPassword);
   await env.DB.prepare(
     `UPDATE accounts SET password = ?1, updated_at = ?2
      WHERE username = ?3 AND deleted = 0`,
   )
-    .bind(newPassword, now, username)
+    .bind(newHash, now, username)
     .run();
 
-  return json({ ok: true, server_time: now });
+  // 把新哈希带回给 App：本地 accounts 行直接存同一份哈希，
+  // 不会因为本地还留着旧密码而被同步 diff 推回云端覆盖。
+  return json({ ok: true, server_time: now, password_hash: newHash });
 }
 
 async function push(req: Request, env: Env): Promise<Response> {
@@ -363,33 +453,61 @@ async function pull(url: URL, env: Env): Promise<Response> {
   const since = Math.max(0, Number(url.searchParams.get('since') || '0') || 0);
   const requested = Number(url.searchParams.get('limit') || PULL_LIMIT) || PULL_LIMIT;
   const limit = Math.min(Math.max(Math.floor(requested), 1), PULL_LIMIT);
+  // 复合游标：同一毫秒 updated_at 的行可能超过一页（一次 push 批量写入
+  // 的所有行共用一个 now），只靠 updated_at > since 会跳过同时间戳的剩余行。
+  // 客户端把每张表上一页最后一行的 (updated_at, pk...) 传回来，服务端用
+  // 行值比较 (updated_at, pk...) > (?, ?...) 精确续读，不重不漏。
+  let clientCursors: Record<string, { ts?: number; pk?: any[] }> = {};
+  const cursorParam = url.searchParams.get('cursor');
+  if (cursorParam) {
+    try {
+      const parsed = JSON.parse(cursorParam);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) clientCursors = parsed;
+    } catch {
+      /* 游标损坏就按 since 重来，合并是幂等的 */
+    }
+  }
   const changes: Record<string, any[]> = {};
   const counts: Record<string, number> = {};
-  // 有任何一张表被 limit 截断就得让客户端再来一次；next_since 取各表最大
-  // 已发时间的**最小值**，保证不会越过还没发出去的历史。
+  const cursors: Record<string, { ts: number; pk: any[] }> = {};
   let hasMore = false;
   let maxAll = since;
   let minOfMax = Number.MAX_SAFE_INTEGER;
 
   for (const [table, meta] of Object.entries(TABLES)) {
-    const { results } = await env.DB.prepare(
-      `SELECT * FROM ${table} WHERE updated_at > ?1 ORDER BY updated_at ASC, ${meta.pk
-        .map((p) => `${p} ASC`)
-        .join(', ')} LIMIT ?2`,
-    )
-      .bind(since, limit)
-      .all();
-    const rows = results || [];
+    const orderBy = `updated_at ASC, ${meta.pk.map((p) => `${p} ASC`).join(', ')}`;
+    const cursor = clientCursors[table];
+    const cursorTs = Number(cursor?.ts);
+    const cursorPk = Array.isArray(cursor?.pk) && cursor!.pk.length === meta.pk.length
+      ? cursor!.pk
+      : null;
+    let results: any[];
+    if (cursorPk && Number.isFinite(cursorTs) && cursorTs >= since && cursorTs > 0) {
+      const tuple = `(${['updated_at', ...meta.pk].join(', ')}) > (${['?1', ...meta.pk.map((_, i) => `?${i + 2}`)].join(', ')})`;
+      const stmt = env.DB.prepare(
+        `SELECT * FROM ${table} WHERE ${tuple} ORDER BY ${orderBy} LIMIT ?${meta.pk.length + 2}`,
+      ).bind(cursorTs, ...cursorPk, limit);
+      results = (await stmt.all()).results || [];
+    } else {
+      results = (
+        await env.DB.prepare(
+          `SELECT * FROM ${table} WHERE updated_at > ?1 ORDER BY ${orderBy} LIMIT ?2`,
+        )
+          .bind(since, limit)
+          .all()
+      ).results || [];
+    }
+    const rows = results;
     changes[table] = rows.map((r: any) => ({ ...r, deleted: r.deleted ? 1 : 0 }));
     counts[table] = rows.length;
     if (rows.length === 0) continue;
     if (rows.length >= limit) hasMore = true;
-    let tableMax = since;
-    for (const r of rows) {
-      if (r.updated_at > tableMax) tableMax = r.updated_at;
-    }
-    if (tableMax > maxAll) maxAll = tableMax;
-    if (tableMax < minOfMax) minOfMax = tableMax;
+    const last = rows[rows.length - 1];
+    const lastTs = Number(last.updated_at);
+    const lastPk = meta.pk.map((p) => last[p]);
+    cursors[table] = { ts: lastTs, pk: lastPk };
+    if (lastTs > maxAll) maxAll = lastTs;
+    if (lastTs < minOfMax) minOfMax = lastTs;
   }
   const nextSince = hasMore && minOfMax !== Number.MAX_SAFE_INTEGER ? minOfMax : maxAll;
 
@@ -401,6 +519,7 @@ async function pull(url: URL, env: Env): Promise<Response> {
     has_more: hasMore,
     counts,
     changes,
+    cursors,
   });
 }
 
