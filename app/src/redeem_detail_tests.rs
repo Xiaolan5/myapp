@@ -52,3 +52,34 @@ fn demo_redeem_ref_order_matches_reference() {
     // 20 / 16 / 81 都不在开奖尾号 24 / 77 / 35 之列：未中奖。
     assert_eq!(order_winnings_for(&rules, order), 0.0);
 }
+
+#[test]
+fn redeem_order_setting_round_trips_across_page_switches() {
+    let connection = Connection::open_in_memory().expect("memory db");
+    connection
+        .execute(
+            "CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+            [],
+        )
+        .expect("settings table");
+    // 还没扫过码时没有记录。
+    assert_eq!(load_redeem_order(Some(&connection)), None);
+    // 扫码后写入：切页、数据重载或重启都能读回同一笔订单。
+    save_redeem_order(Some(&connection), Some(" 127-0196 "));
+    assert_eq!(
+        load_redeem_order(Some(&connection)).as_deref(),
+        Some("127-0196")
+    );
+    // 重新扫码会覆盖成新订单。
+    save_redeem_order(Some(&connection), Some("127-0195"));
+    assert_eq!(
+        load_redeem_order(Some(&connection)).as_deref(),
+        Some("127-0195")
+    );
+    // 退出登录 / 查不到订单时清空，重新进入兑奖页不再展示旧详情。
+    save_redeem_order(Some(&connection), None);
+    assert_eq!(load_redeem_order(Some(&connection)), None);
+    // 没有本地数据库时读写都不应 panic。
+    assert_eq!(load_redeem_order(None), None);
+    save_redeem_order(None, Some("127-0196"));
+}

@@ -2931,6 +2931,10 @@ impl App {
             users: users.clone(),
         });
 
+        // 上次扫码/查询后停留在兑奖页的订单：切页、重载或重启后仍展示，
+        // 直到重新扫码/查询或退出登录。
+        let redeem_order = load_redeem_order(db.as_ref())
+            .filter(|id| orders.iter().any(|order| &order.id == id && !order.voided));
         let mut app = Self {
             page,
             rules,
@@ -2985,7 +2989,7 @@ impl App {
             winning_redeemed: std::env::args().any(|arg| arg == "--winning-redeemed"),
             winning_detail: None,
             redeem_search: String::new(),
-            redeem_order: None,
+            redeem_order,
             selected_order: order_detail_argument(),
             print_order: None,
             print_connect_confirm: false,
@@ -4370,6 +4374,7 @@ impl App {
         self.print_connect_confirm = false;
         self.lock_confirm = None;
         self.draw_save_confirm = None;
+        self.remember_redeem_order(None);
         self.page = Page::Summary;
     }
 
@@ -6570,6 +6575,19 @@ impl App {
         }
     }
 
+    /// 更新兑奖页当前展示的订单并写入本地设置：切换导航页面、数据重载或
+    /// 重启 App 后回到兑奖页仍保留这笔单的详情，直到重新扫码/查询。
+    fn remember_redeem_order(&mut self, order_id: Option<String>) {
+        if self.redeem_order == order_id {
+            return;
+        }
+        // 只读模式不写盘：内存里照常展示，但不落本地设置。
+        if self.readonly_reason.is_none() {
+            save_redeem_order(self.db.as_ref(), order_id.as_deref());
+        }
+        self.redeem_order = order_id;
+    }
+
     fn redeem_page(&mut self, ui: &mut egui::Ui) {
         // 参考图：顶部一条下划线的「请输入单号」输入栏，右边一个扫码角标和
         // 蓝色「确定」按钮。下方不再列待兑奖 / 已兑奖表格；只有扫码（或输入
@@ -6657,9 +6675,9 @@ impl App {
             if raw.is_empty() {
                 self.toast = Some(t("请输入单号").to_owned());
             } else if let Some(order) = find_restorable_order(&self.orders, &raw) {
-                self.redeem_order = Some(order.id.clone());
+                self.remember_redeem_order(Some(order.id.clone()));
             } else {
-                self.redeem_order = None;
+                self.remember_redeem_order(None);
                 self.toast = Some(t("未找到该单号").to_owned());
             }
         }
@@ -6668,15 +6686,15 @@ impl App {
         let Some(id) = self.redeem_order.clone() else {
             return;
         };
-        let Some(order) = self
-            .orders
-            .iter()
-            .find(|order| order.id == id && !order.voided)
-            .cloned()
-        else {
-            self.redeem_order = None;
+        let Some(order) = self.orders.iter().find(|order| order.id == id).cloned() else {
+            // 数据重载瞬间可能暂时查不到这笔单：保留已扫码的单号，等下一帧
+            // 或同步回来继续展示，不要把它当成清空处理。
             return;
         };
+        if order.voided {
+            self.remember_redeem_order(None);
+            return;
+        }
         let width = ui.available_width();
         let s = width / REDEEM_DETAIL_WIDTH;
         let content_h = redeem_detail_layout(order.tickets.len()).content_h * s;
@@ -7256,6 +7274,13 @@ impl App {
         save_setting(connection, "locked_numbers", &self.rules.locked_numbers.join(","));
         // 打印设备只存本机，不进 rules JSON、不入同步队列。
         save_setting(connection, "printer_device", &self.printer_device);
+        // 兑奖页当前订单同样是本机界面状态：整库重写会先删掉非 sync 设置，
+        // 这里补写回去，避免切页 / 重载后详情被清空。
+        save_setting(
+            connection,
+            REDEEM_ORDER_SETTING,
+            self.redeem_order.as_deref().unwrap_or(""),
+        );
         save_setting(
             connection,
             "qr_enabled",
@@ -8443,6 +8468,23 @@ fn setting_value(connection: &Connection, key: &str) -> Option<String> {
         .ok()
 }
 
+/// 兑奖页当前订单的本地设置键：扫码/查到的单号存这里，切页、重载或重启后
+/// 回到兑奖页仍能看到同一笔单的详情，直到重新扫码/查询或退出登录。
+const REDEEM_ORDER_SETTING: &str = "redeem_order";
+
+fn load_redeem_order(db: Option<&Connection>) -> Option<String> {
+    db.and_then(|connection| setting_value(connection, REDEEM_ORDER_SETTING))
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+fn save_redeem_order(db: Option<&Connection>, order_id: Option<&str>) {
+    if let Some(connection) = db {
+        let value = order_id.map(str::trim).unwrap_or("");
+        let _ = save_setting(connection, REDEEM_ORDER_SETTING, value);
+    }
+}
+
 fn load_rules(connection: &Connection, rules: &mut Rules) {
     let get_f64 = |key: &str| setting_value(connection, key).and_then(|value| value.parse().ok());
     if let Some(value) = setting_value(connection, "store_name") {
@@ -9043,12 +9085,12 @@ impl eframe::App for App {
                     // 详情表；查不到就清空表格并提示。
                     if let Some(order) = find_restorable_order(&self.orders, &id).cloned() {
                         let no = order_no(&order);
-                        self.redeem_order = Some(order.id);
+                        self.remember_redeem_order(Some(order.id));
                         // 参考图扫码后输入栏回到占位提示，详情表在下方展开。
                         self.redeem_search.clear();
                         self.toast = Some(crate::tf!("已识别订单 {no}", no));
                     } else {
-                        self.redeem_order = None;
+                        self.remember_redeem_order(None);
                         self.toast = Some(t("未找到该单号").to_owned());
                     }
                 } else {
