@@ -52,10 +52,13 @@ app/
 build-rust-apk.ps1             # 交叉编译 + 打包 APK 的一键脚本
 build-android.ps1
 scripts/
+├── release.mjs                # 一键发布：改版本号 + 单测 + 打包 + 上传 + 清单/发布记录 + 提交
 ├── regression.mjs             # 一键回归：Rust 单测 + 后台联调 + Worker 本地联调
 ├── test_admin_local.mjs       # 后台会员密码哈希 / 迁移联调（临时副本，不碰生产数据）
 ├── test_worker_local.mjs      # Worker 密码哈希 / 复合游标分页联调（wrangler dev 本地 D1）
 └── split_*.py                 # 一次性拆分 lib.rs 的脚本（留档）
+releases/                      # 历史发布 APK（不入库）
+archive/                       # 逆向工作区杂物、旧日志与源码备份（不入库）
 ```
 
 ## 构建
@@ -90,6 +93,17 @@ powershell -ExecutionPolicy Bypass -File .\build-rust-apk.ps1 -Release
 - JDK 17、Gradle（走 wrapper）
 - `CARGO_TARGET_DIR` 指向纯 ASCII 路径：仓库路径含中文时 `ld.lld` 无法打开对象文件
 - 依赖离线构建所需的 `vendor/` 目录不在版本库内，首次构建前执行 `cargo vendor > .cargo/config.toml`
+
+### 一键发布
+
+```bash
+node scripts/release.mjs --bump patch --notes "1. 修复……\n2. 优化……"
+node scripts/release.mjs --dry-run --bump minor --notes "预览计划"   # 只看计划不改文件
+```
+
+脚本按顺序完成：改 3 处版本号（`app/Cargo.toml`、`app/android_rust/app/build.gradle.kts`、`app/src/lib.rs` 的 `APP_VERSION_CODE`）→ `cargo test --release` → `build-rust-apk.ps1 -Release` → 复制到 `releases/sanbiao-lite-<版本>-arm64.apk` → 上传服务器 `/opt/sanbiao-lite/admin/public/download/` 并校验 sha256 → 写 `version.json`（旧清单备份到 `backup-<日期>/`）与 `app_releases` → 更新本 README 版本表与 `.workbuddy/memory/<日期>.md` → `git commit/push`。
+
+常用参数：`--skip-tests`、`--skip-build`、`--no-deploy`（只本地构建）、`--no-git`、`--version x.y.z --code N`、`--notes-file notes.txt`。服务器 root 密码优先读环境变量 `SANBIAO_SSH_PASSWORD`，否则调用本机 `rainyun-cli rcs instance password --id 436555 --json`，通过临时 `SSH_ASKPASS` 脚本使用，用后即删。
 
 ## 版本进度
 
