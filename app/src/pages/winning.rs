@@ -10,37 +10,42 @@ pub(crate) fn winning_tickets_page(&mut self, ui: &mut egui::Ui) {
     if !date_options.contains(&self.winning_date) {
         self.winning_date = date_options[0].clone();
     }
+    let roster = self.summary_roster();
+    // 「所有店铺」合并门店表与名册里的门店，保证店铺与右侧人员同一口径。
     let mut store_options = vec!["所有店铺".to_owned()];
-    for store in &self.stores {
-        if !store.name.is_empty() && !store_options.contains(&store.name) {
-            store_options.push(store.name.clone());
+    for store in self
+        .stores
+        .iter()
+        .map(|store| store.name.trim())
+        .chain(roster.iter().map(|seller| seller.store.as_str()))
+    {
+        if !store.is_empty() && !store_options.iter().any(|existing| existing == store) {
+            store_options.push(store.to_owned());
         }
     }
     if !store_options.contains(&self.winning_store) {
         self.winning_store = "所有店铺".to_owned();
     }
-    let scope_options = self.monthly_scope_options();
-    if !scope_options.contains(&self.winning_scope) {
-        self.winning_scope = "团体汇总".to_owned();
-    }
+    // 人员下拉只列当前店铺范围内的人；当前选中的人不属于该店铺时回到「团体汇总」。
+    let (_, chosen_scope) =
+        winning_scope_choice(&roster, &self.winning_store, &self.winning_scope);
+    self.winning_scope = chosen_scope;
 
     let date = self.winning_date.clone();
     let store = self.winning_store.clone();
     let scope = self.winning_scope.clone();
     let redeemed_tab = self.winning_redeemed;
-    let mut indices: Vec<usize> = self
-        .orders
-        .iter()
-        .enumerate()
-        .filter(|(_, order)| self.order_visible_to_self(order))
-        .filter(|(_, order)| !order.voided)
-        .filter(|(_, order)| order.redeemed == redeemed_tab)
-        .filter(|(_, order)| order.date.starts_with(&date))
-        .filter(|(_, order)| self.winning_store_matches(order, &store))
-        .filter(|(_, order)| self.monthly_scope_matches(order, &scope))
-        .filter(|(_, order)| self.order_winnings(order) > 0.0)
-        .map(|(index, _)| index)
-        .collect();
+    let visible = self.visible_seller();
+    let mut indices = winning_ticket_indices(
+        &self.orders,
+        &roster,
+        &self.rules,
+        &date,
+        &store,
+        &scope,
+        redeemed_tab,
+        visible.as_deref(),
+    );
     // 与参考图一致：新单在上（按单号里的数字部分降序，与字母大小写无关）。
     indices.sort_by(|&a, &b| {
         winning_sort_key(&self.orders[b]).cmp(&winning_sort_key(&self.orders[a]))
@@ -100,6 +105,8 @@ pub(crate) fn winning_tickets_page(&mut self, ui: &mut egui::Ui) {
         self.toast = Some(t("数据已刷新").to_owned());
     }
 
+    // 店铺下拉：切换门店后，不属于该店的人员自动回到「团体汇总」。
+    let store_before = self.winning_store.clone();
     winning_select(
         ui,
         "store",
@@ -108,6 +115,16 @@ pub(crate) fn winning_tickets_page(&mut self, ui: &mut egui::Ui) {
         &store_options,
         s,
     );
+    if self.winning_store != store_before {
+        let (_, chosen) =
+            winning_scope_choice(&roster, &self.winning_store, &self.winning_scope);
+        self.winning_scope = chosen;
+    }
+    // 人员下拉：只列当前店铺的销售员；选中具体人员时左侧店铺跟随到其门店。
+    let (scope_options, chosen_scope) =
+        winning_scope_choice(&roster, &self.winning_store, &self.winning_scope);
+    self.winning_scope = chosen_scope;
+    let scope_before = self.winning_scope.clone();
     winning_select(
         ui,
         "scope",
@@ -116,6 +133,10 @@ pub(crate) fn winning_tickets_page(&mut self, ui: &mut egui::Ui) {
         &scope_options,
         s,
     );
+    if self.winning_scope != scope_before {
+        self.winning_store =
+            winning_store_for_scope(&roster, &self.winning_scope, &self.winning_store);
+    }
 
     // ---- 未兑奖 / 已兑奖 切换按钮（蓝底白字，显示当前页签） ---------
     let tab_label = if redeemed_tab { t("已兑奖") } else { t("未兑奖") };
@@ -277,11 +298,6 @@ pub(crate) fn winning_date_options(&self) -> Vec<String> {
             .filter(|order| self.order_visible_to_self(order)),
         &self.rules,
     )
-}
-
-/// 「所有店铺」筛选：店铺名通过销售员归属映射到订单。
-pub(crate) fn winning_store_matches(&self, order: &Order, store: &str) -> bool {
-    store_matches_order(&self.summary_roster(), order, store)
 }
 
 /// 中奖单子详情弹窗：点未兑奖/已兑奖列表的任意一行打开，按参考图显示

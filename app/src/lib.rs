@@ -12324,6 +12324,79 @@ fn store_matches_order(sellers: &[Seller], order: &Order, store: &str) -> bool {
         .any(|seller| seller.name == order.seller && seller.store == store)
 }
 
+/// 中奖单子页右侧「人员」下拉的选项与选中值：只列当前店铺范围内的销售员
+/// （所有店铺时列全部名册），当前选中的人不属于该店铺时回到「团体汇总」。
+pub(crate) fn winning_scope_choice(
+    roster: &[Seller],
+    store: &str,
+    current: &str,
+) -> (Vec<String>, String) {
+    let mut options = vec!["团体汇总".to_owned()];
+    for seller in roster {
+        if (store == "所有店铺" || seller.store == store)
+            && !options.iter().any(|existing| existing == &seller.name)
+        {
+            options.push(seller.name.clone());
+        }
+    }
+    let chosen = if options.iter().any(|name| name == current) {
+        current.to_owned()
+    } else {
+        "团体汇总".to_owned()
+    };
+    (options, chosen)
+}
+
+/// 中奖单子页选中具体人员时，左侧「所有店铺」自动跟随到该人员所属门店
+/// （没有门店归属的人员回到「所有店铺」）；「团体汇总」保持当前店铺。
+pub(crate) fn winning_store_for_scope(roster: &[Seller], scope: &str, current: &str) -> String {
+    if scope == "团体汇总" {
+        return current.to_owned();
+    }
+    let Some(seller) = roster.iter().find(|seller| seller.name == scope) else {
+        return current.to_owned();
+    };
+    let store = seller.store.trim();
+    if store.is_empty() {
+        "所有店铺".to_owned()
+    } else if store != current {
+        store.to_owned()
+    } else {
+        current.to_owned()
+    }
+}
+
+/// 中奖单子页人员筛选：团体汇总 = 当前店铺的全部销售员，具体姓名 = 该人。
+pub(crate) fn winning_scope_matches(order: &Order, scope: &str) -> bool {
+    scope == "团体汇总" || order.seller == scope
+}
+
+/// 中奖单子列表的筛选：排除作废单，按可见范围（员工只看本人）、兑奖页签、
+/// 日期、店铺（经销售员归属映射）与人员过滤，只保留有中奖的订单。
+pub(crate) fn winning_ticket_indices(
+    orders: &[Order],
+    roster: &[Seller],
+    rules: &Rules,
+    date: &str,
+    store: &str,
+    scope: &str,
+    redeemed: bool,
+    visible_seller: Option<&str>,
+) -> Vec<usize> {
+    orders
+        .iter()
+        .enumerate()
+        .filter(|(_, order)| visible_seller.map_or(true, |seller| order.seller == seller))
+        .filter(|(_, order)| !order.voided)
+        .filter(|(_, order)| order.redeemed == redeemed)
+        .filter(|(_, order)| order.date.starts_with(date))
+        .filter(|(_, order)| store_matches_order(roster, order, store))
+        .filter(|(_, order)| winning_scope_matches(order, scope))
+        .filter(|(_, order)| order_winnings_for(rules, order) > 0.0)
+        .map(|(index, _)| index)
+        .collect()
+}
+
 /// 中奖单子列表的排序键：单号去掉首字母，只比较后面的数字部分。
 fn winning_sort_key(order: &Order) -> String {
     order_no(order)

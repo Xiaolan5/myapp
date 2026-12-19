@@ -221,3 +221,132 @@ fn detail_number_keeps_one_decimal_like_reference() {
     assert_eq!(detail_number(37.5), "37.5");
     assert_eq!(detail_number(0.0), "0.0");
 }
+
+fn test_roster() -> Vec<Seller> {
+    vec![
+        Seller {
+            name: "红姐".to_owned(),
+            store: "中心店".to_owned(),
+            commission_rate: 0.1,
+            active: true,
+        },
+        Seller {
+            name: "测试员工".to_owned(),
+            store: "老街店".to_owned(),
+            commission_rate: 0.15,
+            active: true,
+        },
+        Seller {
+            name: "admin".to_owned(),
+            store: "中心店".to_owned(),
+            commission_rate: 0.1,
+            active: true,
+        },
+    ]
+}
+
+#[test]
+fn winning_scope_choice_follows_store_and_resets_outsider() {
+    let roster = test_roster();
+    let (all, chosen) = winning_scope_choice(&roster, "所有店铺", "红姐");
+    assert_eq!(all, vec!["团体汇总", "红姐", "测试员工", "admin"]);
+    assert_eq!(chosen, "红姐");
+    // 切到中心店后只列本店人员，不属于该店的人员回到「团体汇总」。
+    let (center, chosen) = winning_scope_choice(&roster, "中心店", "测试员工");
+    assert_eq!(center, vec!["团体汇总", "红姐", "admin"]);
+    assert_eq!(chosen, "团体汇总");
+    let (center, chosen) = winning_scope_choice(&roster, "中心店", "红姐");
+    assert_eq!(center, vec!["团体汇总", "红姐", "admin"]);
+    assert_eq!(chosen, "红姐");
+}
+
+#[test]
+fn winning_store_follows_selected_person() {
+    let mut roster = test_roster();
+    roster.push(Seller {
+        name: "无店".to_owned(),
+        store: String::new(),
+        commission_rate: 0.1,
+        active: true,
+    });
+    assert_eq!(winning_store_for_scope(&roster, "红姐", "所有店铺"), "中心店");
+    assert_eq!(winning_store_for_scope(&roster, "测试员工", "中心店"), "老街店");
+    // 团体汇总保持当前店铺；没有门店归属的人回到「所有店铺」。
+    assert_eq!(winning_store_for_scope(&roster, "团体汇总", "中心店"), "中心店");
+    assert_eq!(winning_store_for_scope(&roster, "无店", "中心店"), "所有店铺");
+}
+
+#[test]
+fn winning_list_follows_store_and_seller_filters() {
+    let rules = Rules::default();
+    let roster = test_roster();
+    let winning = |ticket_no: &str, seller: &str| {
+        win_order(
+            ticket_no,
+            "2026-12-19 10:00",
+            seller,
+            vec![Ticket {
+                kind: TicketKind::FourDigit,
+                number: "1024".to_owned(),
+                quantity: 1,
+            }],
+            false,
+        )
+    };
+    let orders = vec![
+        winning("K000000000001", "admin"),
+        winning("K000000000002", "红姐"),
+        win_order(
+            "K000000000003",
+            "2026-12-19 12:00",
+            "测试员工",
+            vec![Ticket {
+                kind: TicketKind::FourDigit,
+                number: "7777".to_owned(),
+                quantity: 1,
+            }],
+            false,
+        ),
+    ];
+    let ids = |indices: Vec<usize>| -> Vec<String> {
+        indices.into_iter().map(|index| orders[index].id.clone()).collect()
+    };
+    // 所有店铺 + 团体汇总：全部中奖单（测试员工那张不中奖不出现）。
+    assert_eq!(
+        ids(winning_ticket_indices(
+            &orders, &roster, &rules, "2026-12-19", "所有店铺", "团体汇总", false, None
+        )),
+        vec!["test-K000000000001".to_owned(), "test-K000000000002".to_owned()]
+    );
+    // 中心店 + 团体汇总：只含中心店的红姐与 admin。
+    assert_eq!(
+        ids(winning_ticket_indices(
+            &orders, &roster, &rules, "2026-12-19", "中心店", "团体汇总", false, None
+        )),
+        vec!["test-K000000000001".to_owned(), "test-K000000000002".to_owned()]
+    );
+    // 老街店 + 团体汇总：测试员工没有中奖单。
+    assert!(winning_ticket_indices(
+        &orders, &roster, &rules, "2026-12-19", "老街店", "团体汇总", false, None
+    )
+    .is_empty());
+    // 中心店 + 红姐：只显示红姐的中奖单。
+    assert_eq!(
+        ids(winning_ticket_indices(
+            &orders, &roster, &rules, "2026-12-19", "中心店", "红姐", false, None
+        )),
+        vec!["test-K000000000002".to_owned()]
+    );
+    // 员工只能看到自己名下的订单。
+    assert!(winning_ticket_indices(
+        &orders,
+        &roster,
+        &rules,
+        "2026-12-19",
+        "所有店铺",
+        "团体汇总",
+        false,
+        Some("测试员工")
+    )
+    .is_empty());
+}
