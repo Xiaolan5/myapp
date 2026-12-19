@@ -1,0 +1,9 @@
+[Unit]
+Description=Sanbiao Lite Admin DB Backup
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/sanbiao-lite/scripts/backup-admin-db.sh
+Nice=10
+IOSchedulingClass=idle

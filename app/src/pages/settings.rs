@@ -304,47 +304,62 @@ pub(crate) fn settings_page(&mut self, ui: &mut egui::Ui) {
         }
     }
 
-    // 数据备份：把订单、开奖记录、规则与账号哈希导出成 JSON 文件。
+    // 数据备份：把订单、开奖记录、规则与账号哈希导出成 JSON 文件，也可从备份恢复。
     ui.add_space(12.0);
     {
         let mut export_backup = false;
+        let mut open_restore = false;
         Frame::new()
             .fill(SURFACE)
             .stroke(Stroke::new(1.0_f32, BORDER))
             .corner_radius(8.0)
             .inner_margin(Margin::same(16))
             .show(ui, |ui| {
+                ui.label(
+                    RichText::new(t("数据备份")).size(14.0).strong().color(INK),
+                );
+                ui.label(
+                    RichText::new(t("导出订单、开奖记录、规则与账号到 JSON 文件，或从备份恢复"))
+                        .size(11.0)
+                        .color(MUTED),
+                );
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(t("数据备份")).size(14.0).strong().color(INK),
-                        );
-                        ui.label(
-                            RichText::new(t("导出订单、开奖记录、规则与账号到 JSON 文件"))
-                                .size(11.0)
-                                .color(MUTED),
-                        );
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(t("导出备份")).size(12.0).color(TEAL),
-                                )
-                                .fill(SURFACE)
-                                .stroke(Stroke::new(1.0_f32, TEAL))
-                                .corner_radius(7.0)
-                                .min_size(Vec2::new(96.0, 34.0)),
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(t("从备份恢复")).size(12.0).color(TEAL),
                             )
-                            .clicked()
-                        {
-                            export_backup = true;
-                        }
-                    });
+                            .fill(SURFACE)
+                            .stroke(Stroke::new(1.0_f32, TEAL))
+                            .corner_radius(7.0)
+                            .min_size(Vec2::new(104.0, 34.0)),
+                        )
+                        .clicked()
+                    {
+                        open_restore = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(t("导出备份")).size(12.0).color(TEAL),
+                            )
+                            .fill(SURFACE)
+                            .stroke(Stroke::new(1.0_f32, TEAL))
+                            .corner_radius(7.0)
+                            .min_size(Vec2::new(104.0, 34.0)),
+                        )
+                        .clicked()
+                    {
+                        export_backup = true;
+                    }
                 });
             });
         if export_backup {
             self.export_backup();
+        }
+        if open_restore {
+            self.open_restore_window();
         }
     }
 

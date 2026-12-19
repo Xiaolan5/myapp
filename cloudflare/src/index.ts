@@ -12,7 +12,8 @@
  * 接口：
  *   GET  /                      概览页（各表行数）
  *   GET  /v1/health             健康检查
- *   POST /v1/auth/login         登录校验（账号/密码必须与后台同步的 accounts 一致）
+ *   POST /v1/auth/login         登录校验（账号/密码必须与后台同步的 accounts 一致；
+ *                               同一 IP+账号连续失败 10 次锁定 15 分钟）
  *   POST /v1/auth/change-password  修改当前账号密码（需 Bearer，旧密码相符才改）
  *   POST /v1/push               推送变更
  *   GET  /v1/pull?since=<ms>    拉取增量
@@ -54,6 +55,11 @@ const TABLES: Record<string, TableMeta> = {
 const SYNC_COLS = ['updated_at', 'deleted', 'device_id'];
 const PULL_LIMIT = 2000;
 const CHUNK = 40;
+
+// 登录失败限流：同一 IP + 账号连续失败 10 次锁定 15 分钟，成功登录后清零。
+const LOGIN_MAX_FAILS = 10;
+const LOGIN_LOCK_MS = 15 * 60 * 1000;
+const LOGIN_GUARD_KEEP_MS = 7 * 24 * 60 * 60 * 1000;
 
 const cors = {
   'Access-Control-Allow-Origin': '*',
@@ -204,6 +210,66 @@ function normalizeRow(table: string, meta: TableMeta, raw: any, deviceId: string
  * 这样「停用/到期」也以后台为准；密码绝不下发。
  * 失败原因统一成一句，避免泄露「账号存在但密码错」这类信息。
  */
+function clientIp(req: Request): string {
+  const cf = req.headers.get('CF-Connecting-IP');
+  if (cf && cf.trim()) return cf.trim().slice(0, 64);
+  const xff = req.headers.get('X-Forwarded-For');
+  if (xff && xff.trim()) return xff.split(',')[0].trim().slice(0, 64);
+  return 'unknown';
+}
+
+async function loginGuardGet(
+  env: Env,
+  key: string,
+): Promise<{ fails: number; locked_until: number } | null> {
+  try {
+    const row = await env.DB.prepare(
+      'SELECT fails, locked_until FROM login_guard WHERE guard_key = ?1',
+    )
+      .bind(key)
+      .first();
+    return row
+      ? { fails: Number(row.fails || 0), locked_until: Number(row.locked_until || 0) }
+      : null;
+  } catch {
+    // 旧库还没建 login_guard 表时不要让登录接口 500，退化为不限流。
+    return null;
+  }
+}
+
+async function noteLoginFail(env: Env, key: string, now: number): Promise<void> {
+  try {
+    const cur = await loginGuardGet(env, key);
+    const active = cur && cur.locked_until <= now;
+    const fails = (active ? cur.fails : 0) + 1;
+    const lockedUntil = fails >= LOGIN_MAX_FAILS ? now + LOGIN_LOCK_MS : 0;
+    await env.DB.prepare(
+      `INSERT INTO login_guard (guard_key, fails, locked_until, updated_at)
+       VALUES (?1, ?2, ?3, ?4)
+       ON CONFLICT(guard_key) DO UPDATE SET
+         fails = excluded.fails,
+         locked_until = excluded.locked_until,
+         updated_at = excluded.updated_at`,
+    )
+      .bind(key, lockedUntil ? 0 : fails, lockedUntil, now)
+      .run();
+    // 顺手清理长期不活跃的计数行，表不会无限增长。
+    await env.DB.prepare('DELETE FROM login_guard WHERE updated_at < ?1')
+      .bind(now - LOGIN_GUARD_KEEP_MS)
+      .run();
+  } catch {
+    /* 限流记录失败不阻断登录校验 */
+  }
+}
+
+async function clearLoginFails(env: Env, key: string): Promise<void> {
+  try {
+    await env.DB.prepare('DELETE FROM login_guard WHERE guard_key = ?1').bind(key).run();
+  } catch {
+    /* ignore */
+  }
+}
+
 async function authLogin(req: Request, env: Env): Promise<Response> {
   let body: any;
   try {
@@ -217,6 +283,21 @@ async function authLogin(req: Request, env: Env): Promise<Response> {
     return json({ ok: false, error: '请输入账号和密码' }, 400);
   }
 
+  const now = Date.now();
+  const guardKey = `${clientIp(req)}|${username.toLowerCase()}`;
+  const guard = await loginGuardGet(env, guardKey);
+  if (guard && guard.locked_until > now) {
+    const retryAfter = Math.ceil((guard.locked_until - now) / 1000);
+    return json(
+      {
+        ok: false,
+        error: `失败次数过多，请 ${retryAfter} 秒后再试`,
+        retry_after: retryAfter,
+      },
+      429,
+    );
+  }
+
   const row = await env.DB.prepare(
     `SELECT username, password, store, role, position FROM accounts
      WHERE username = ?1 AND deleted = 0 LIMIT 1`,
@@ -225,8 +306,10 @@ async function authLogin(req: Request, env: Env): Promise<Response> {
     .first();
   const storedPassword = String(row?.password ?? '');
   if (!row || !(await verifyPassword(password, storedPassword))) {
+    await noteLoginFail(env, guardKey, now);
     return json({ ok: false, error: '账号或密码不正确，或账号不存在' }, 401);
   }
+  await clearLoginFails(env, guardKey);
   // 旧版明文密码：登录成功后就地升级为带盐哈希，之后 D1 不再保存明文。
   if (!isHashedPassword(storedPassword)) {
     try {

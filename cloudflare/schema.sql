@@ -134,6 +134,14 @@ CREATE TABLE IF NOT EXISTS devices (
     created_at INTEGER NOT NULL
 );
 
+-- 登录失败限流：按 IP+账号 计数，连续失败 10 次锁 15 分钟，成功登录即清除。
+CREATE TABLE IF NOT EXISTS login_guard (
+    guard_key    TEXT PRIMARY KEY,
+    fails        INTEGER NOT NULL DEFAULT 0,
+    locked_until INTEGER NOT NULL DEFAULT 0,
+    updated_at   INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_orders_updated      ON orders(updated_at);
 CREATE INDEX IF NOT EXISTS idx_tickets_updated     ON tickets(updated_at);
 CREATE INDEX IF NOT EXISTS idx_accounts_updated    ON accounts(updated_at);

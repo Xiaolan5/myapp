@@ -1874,6 +1874,7 @@ pub fn dead_letter_count(db_path: &PathBuf) -> usize {
 /// 死信明细：一条被云端连续拒收、已移出队列的记录。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeadLetter {
+    pub seq: i64,
     pub tbl: String,
     pub pk: String,
     pub error: String,
@@ -1886,21 +1887,43 @@ pub fn dead_letters(db_path: &PathBuf) -> Vec<DeadLetter> {
         return Vec::new();
     };
     let Ok(mut stmt) = connection.prepare(
-        "SELECT tbl, pk, error, created_at FROM sync_dead_letter ORDER BY seq DESC LIMIT 50",
+        "SELECT seq, tbl, pk, error, created_at FROM sync_dead_letter ORDER BY seq DESC LIMIT 50",
     ) else {
         return Vec::new();
     };
     let Ok(rows) = stmt.query_map([], |row| {
         Ok(DeadLetter {
-            tbl: row.get(0)?,
-            pk: row.get(1)?,
-            error: row.get(2)?,
-            created_at: row.get(3)?,
+            seq: row.get(0)?,
+            tbl: row.get(1)?,
+            pk: row.get(2)?,
+            error: row.get(3)?,
+            created_at: row.get(4)?,
         })
     }) else {
         return Vec::new();
     };
     rows.flatten().collect()
+}
+
+/// 按 seq 删除一条死信，返回是否真的删掉了。
+pub fn delete_dead_letter(db_path: &PathBuf, seq: i64) -> bool {
+    let Ok(connection) = Connection::open(db_path) else {
+        return false;
+    };
+    connection
+        .execute("DELETE FROM sync_dead_letter WHERE seq = ?1", [seq])
+        .map(|n| n > 0)
+        .unwrap_or(false)
+}
+
+/// 清空全部死信，返回删除的行数。
+pub fn clear_dead_letters(db_path: &PathBuf) -> usize {
+    let Ok(connection) = Connection::open(db_path) else {
+        return 0;
+    };
+    connection
+        .execute("DELETE FROM sync_dead_letter", [])
+        .unwrap_or(0)
 }
 
 /// 把死信搬回 outbox 重试，返回搬了多少行。
@@ -2607,5 +2630,30 @@ mod tests {
             url_encode(r#"{"orders":{"ts":1,"pk":["a b"]}}"#),
             "%7B%22orders%22%3A%7B%22ts%22%3A1%2C%22pk%22%3A%5B%22a%20b%22%5D%7D%7D"
         );
+    }
+
+    #[test]
+    fn dead_letters_can_be_deleted_and_cleared() {
+        let path = std::env::temp_dir().join(format!("sanbiao-dead-letter-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).expect("open");
+            conn.execute_batch(
+                "CREATE TABLE sync_dead_letter(seq INTEGER PRIMARY KEY AUTOINCREMENT, tbl TEXT NOT NULL,
+                    pk TEXT NOT NULL, payload TEXT NOT NULL, error TEXT NOT NULL, created_at INTEGER NOT NULL);
+                 INSERT INTO sync_dead_letter(tbl, pk, payload, error, created_at) VALUES
+                    ('orders','a','{}','bad',1), ('orders','b','{}','bad',2), ('tickets','c','{}','bad',3);",
+            )
+            .expect("schema");
+        }
+        let items = dead_letters(&path);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].pk, "c", "最新一条排最前");
+        assert!(delete_dead_letter(&path, items[0].seq));
+        assert!(!delete_dead_letter(&path, 99_999), "不存在的 seq 返回 false");
+        assert_eq!(dead_letters(&path).len(), 2);
+        assert_eq!(clear_dead_letters(&path), 2);
+        assert!(dead_letters(&path).is_empty());
+        let _ = std::fs::remove_file(&path);
     }
 }

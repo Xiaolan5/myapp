@@ -38,12 +38,14 @@ app/
 │   │                          #   settings / order_detail / bluetooth / receipt
 │   ├── *_tests.rs             # 23 个单测模块（自 lib.rs 拆出，crate 根下声明）
 │   ├── password.rs            # PBKDF2-HMAC-SHA256 密码哈希与旧明文升级
-│   ├── backup.rs              # 本地数据 JSON 备份导出
+│   ├── backup.rs              # 本地数据 JSON 备份导出与导入恢复
 │   ├── sync.rs                # 云同步客户端（push/pull 游标、更新包下载校验、死信）
 │   └── i18n.rs                # 汉语 / English / Español 三语词典
+├── tests-fixtures/            # 单测用的固定素材（如 picture-3.png）
 ├── Cargo.toml
 ├── build.rs
 ├── android_rust/              # Android 工程（Gradle）
+│   ├── keystore.properties    # 正式签名配置（不入库，见 archive/keystore-backup-20261219/）
 │   └── app/src/main/
 │       ├── AndroidManifest.xml
 │       └── java/com/sanbiao/lite/  # NativeActivity、IME/扫码/打印桥、ShareProvider
@@ -55,9 +57,11 @@ scripts/
 ├── release.mjs                # 一键发布：改版本号 + 单测 + 打包 + 上传 + 清单/发布记录 + 提交
 ├── regression.mjs             # 一键回归：Rust 单测 + 后台联调 + Worker 本地联调
 ├── test_admin_local.mjs       # 后台会员密码哈希 / 迁移联调（临时副本，不碰生产数据）
-├── test_worker_local.mjs      # Worker 密码哈希 / 复合游标分页联调（wrangler dev 本地 D1）
+├── test_worker_local.mjs      # Worker 密码哈希 / 游标分页 / 登录限流联调（wrangler dev 本地 D1）
+├── server/                    # 服务器备份脚本与 systemd 单元（backup-admin-db.sh / sanbiao-backup.*）
 └── split_*.py                 # 一次性拆分 lib.rs 的脚本（留档）
 releases/                      # 历史发布 APK（不入库）
+backups/                       # 发布时从服务器拉回的数据库备份（不入库）
 archive/                       # 逆向工作区杂物、旧日志与源码备份（不入库）
 ```
 
@@ -86,6 +90,8 @@ powershell -ExecutionPolicy Bypass -File .\build-rust-apk.ps1 -Release
 # 产物：app/android_rust/app/build/outputs/apk/release/app-release.apk
 ```
 
+**正式签名**：release 构建读取 `app/android_rust/keystore.properties`（`storeFile` / `storePassword` / `keyAlias` / `keyPassword`），文件不入库；缺失时 Gradle 与脚本都会直接失败，避免误用 debug key 发布。keystore 备份在 `archive/keystore-backup-20261219/`（含恢复说明），请另存一份离线介质。0.11.32 起 APK 使用正式签名（SHA-256 `16:51:45:F6:…:16:91:97`），与 0.11.31 及更早的 debug 签名不兼容——老设备需卸载旧版后安装一次，之后即可正常覆盖升级。
+
 前置条件（路径在脚本里是绝对路径，按本机情况调整）：
 
 - Rust target `aarch64-linux-android`
@@ -99,11 +105,21 @@ powershell -ExecutionPolicy Bypass -File .\build-rust-apk.ps1 -Release
 ```bash
 node scripts/release.mjs --bump patch --notes "1. 修复……\n2. 优化……"
 node scripts/release.mjs --dry-run --bump minor --notes "预览计划"   # 只看计划不改文件
+node scripts/release.mjs --bump patch --notes "……" --min-version 97   # 低于 97 的客户端强制更新
 ```
 
-脚本按顺序完成：改 3 处版本号（`app/Cargo.toml`、`app/android_rust/app/build.gradle.kts`、`app/src/lib.rs` 的 `APP_VERSION_CODE`）→ `cargo test --release` → `build-rust-apk.ps1 -Release` → 复制到 `releases/sanbiao-lite-<版本>-arm64.apk` → 上传服务器 `/opt/sanbiao-lite/admin/public/download/` 并校验 sha256 → 写 `version.json`（旧清单备份到 `backup-<日期>/`）与 `app_releases` → 更新本 README 版本表与 `.workbuddy/memory/<日期>.md` → `git commit/push`。
+脚本按顺序完成：改 3 处版本号（`app/Cargo.toml`、`app/android_rust/app/build.gradle.kts`、`app/src/lib.rs` 的 `APP_VERSION_CODE`）→ `cargo test --release` → `build-rust-apk.ps1 -Release` → 复制到 `releases/sanbiao-lite-<版本>-arm64.apk` → 上传服务器 `/opt/sanbiao-lite/admin/public/download/` 并校验 sha256 → 写 `version.json`（旧清单备份到 `backup-<日期>/`）与 `app_releases` → 下载目录只保留最近 3 个 APK → 拉取服务器最新数据库备份到本地 `backups/` → 更新本 README 版本表与 `.workbuddy/memory/<日期>.md` → `git commit/push`。
 
-常用参数：`--skip-tests`、`--skip-build`、`--no-deploy`（只本地构建）、`--no-git`、`--version x.y.z --code N`、`--notes-file notes.txt`。服务器 root 密码优先读环境变量 `SANBIAO_SSH_PASSWORD`，否则调用本机 `rainyun-cli rcs instance password --id 436555 --json`，通过临时 `SSH_ASKPASS` 脚本使用，用后即删。
+常用参数：`--min-version <N>`（写入 `minVersionCode`，低于它的客户端弹不可关闭的强制更新窗）、`--skip-tests`、`--skip-build`、`--no-deploy`（只本地构建）、`--no-git`、`--version x.y.z --code N`、`--notes-file notes.txt`。服务器 root 密码优先读环境变量 `SANBIAO_SSH_PASSWORD`，否则调用本机 `rainyun-cli rcs instance password --id 436555 --json`，通过临时 `SSH_ASKPASS` 脚本使用，用后即删。
+
+### 服务器数据库备份
+
+服务器（`38.244.14.194`）用 systemd timer `sanbiao-backup.timer` 每天 03:30（±10 分钟随机延迟，`Persistent=true`）执行 `/opt/sanbiao-lite/scripts/backup-admin-db.sh`：用 Python `sqlite3.Connection.backup()` 在线备份（会包含 WAL 里尚未 checkpoint 的数据），对备份做 `PRAGMA integrity_check`，写入 `/opt/sanbiao-lite/backups/admin-<时间戳>.db`（权限 600，目录 700），自动清理 14 天前的旧备份。脚本与单元文件在 `scripts/server/` 留档。
+
+- 查看：`systemctl list-timers sanbiao-backup.timer`、`ls -la /opt/sanbiao-lite/backups/`
+- 立即备份：`systemctl start sanbiao-backup.service`
+- 恢复：`systemctl stop sanbiao-admin` → 把目标备份复制为 `/opt/sanbiao-lite/admin/data/admin.db` 并删除同目录 `admin.db-wal` / `admin.db-shm` → `systemctl start sanbiao-admin`
+- 异地副本：每次 `scripts/release.mjs` 发布会顺带把服务器最新备份拉到本地 `backups/`
 
 ## 版本进度
 

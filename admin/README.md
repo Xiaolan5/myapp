@@ -33,7 +33,7 @@ node --no-warnings admin/server.mjs
 
 `admin/data/admin.db`（SQLite，WAL），首次启动自动建表并写入 4 个种子账号（admin / c002 / c003 / c004，与 App 的种子一致）。`admin/data/` 已在 `.gitignore` 里。
 
-备份：停服务后直接复制 `admin/data/admin.db`（连同 `-wal` / `-shm`）。
+备份：生产服务器由 `sanbiao-backup.timer` 每天 03:30 自动在线备份到 `/opt/sanbiao-lite/backups/`（保留 14 天，见根目录 README「服务器数据库备份」）；本机开发环境可停服务后复制 `admin/data/admin.db`（连同 `-wal` / `-shm`），或使用 `sqlite3 admin/data/admin.db ".backup backup.db"` 在线备份。
 
 ## 与 App 账号体系的关系
 

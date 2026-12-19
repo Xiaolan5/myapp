@@ -610,64 +610,84 @@ pub(crate) fn winners_history_list(&mut self, ui: &mut egui::Ui) {
         });
         return;
     }
-    let card_h = 96.0_f32;
-    let gap = 10.0_f32;
-    let ids: Vec<String> = self.draws.iter().map(|d| d.id.clone()).collect();
+    // 往期开奖长期积累后会到几百条：超过阈值时只绘制视口内的卡片，
+    // 小列表仍走原来的整表布局，观感与截图不变。
+    const VIRTUAL_DRAW_THRESHOLD: usize = 40;
+    const DRAW_ROW_H: f32 = 106.0;
     let mut opened: Option<String> = None;
-    egui::ScrollArea::vertical()
-        .id_salt("winners_history_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            for id in &ids {
-                let draw = self.draws.iter().find(|d| &d.id == id).unwrap();
-                let (rect, _) = ui.allocate_exact_size(
-                    Vec2::new(ui.available_width(), card_h),
-                    Sense::hover(),
-                );
-                let painter = ui.painter();
-                painter.rect_filled(rect, 4.0, SURFACE);
-                painter.rect_stroke(
-                    rect,
-                    4.0,
-                    Stroke::new(1.0_f32, INK),
-                    egui::StrokeKind::Outside,
-                );
-                let left = rect.left() + 14.0;
-                painter.text(
-                    Pos2::new(left, rect.top() + 30.0),
-                    Align2::LEFT_CENTER,
-                    draw.period_label(),
-                    FontId::proportional(19.0),
-                    INK,
-                );
-                painter.text(
-                    Pos2::new(left, rect.top() + 62.0),
-                    Align2::LEFT_CENTER,
-                    crate::tf!("开奖时间：{}", draw.draw_date),
-                    FontId::proportional(14.0),
-                    INK,
-                );
-                let btn = Rect::from_min_size(
-                    Pos2::new(rect.right() - 88.0, rect.center().y - 19.0),
-                    Vec2::new(72.0, 38.0),
-                );
-                let br = ui.interact(btn, ui.id().with(("view", id.clone())), Sense::click());
-                painter.rect_filled(btn, 4.0, BLUE);
-                painter.text(
-                    btn.center(),
-                    Align2::CENTER_CENTER,
-                    t("查看"),
-                    FontId::proportional(15.0),
-                    Color32::WHITE,
-                );
-                if br.clicked() {
-                    opened = Some(id.clone());
+    if self.draws.len() > VIRTUAL_DRAW_THRESHOLD {
+        let max_h = (ui.available_height() - 8.0).max(240.0);
+        egui::ScrollArea::vertical()
+            .id_salt("winners_history_scroll")
+            .max_height(max_h)
+            .auto_shrink([false, false])
+            .show_rows(ui, DRAW_ROW_H, self.draws.len(), |ui, range| {
+                for index in range {
+                    draw_history_card(ui, &self.draws[index], &mut opened);
                 }
-                ui.add_space(gap);
-            }
-        });
+            });
+    } else {
+        egui::ScrollArea::vertical()
+            .id_salt("winners_history_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for draw in &self.draws {
+                    draw_history_card(ui, draw, &mut opened);
+                }
+            });
+    }
     if let Some(id) = opened {
         self.winners_detail = Some(id);
     }
 }
+}
+
+/// 往期开奖记录单张卡片：期号 + 开奖时间 + 「查看」按钮。
+fn draw_history_card(ui: &mut egui::Ui, draw: &DrawRecord, opened: &mut Option<String>) {
+    let card_h = 96.0_f32;
+    let gap = 10.0_f32;
+    let (rect, _) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), card_h),
+        Sense::hover(),
+    );
+    let painter = ui.painter();
+    painter.rect_filled(rect, 4.0, SURFACE);
+    painter.rect_stroke(
+        rect,
+        4.0,
+        Stroke::new(1.0_f32, INK),
+        egui::StrokeKind::Outside,
+    );
+    let left = rect.left() + 14.0;
+    painter.text(
+        Pos2::new(left, rect.top() + 30.0),
+        Align2::LEFT_CENTER,
+        draw.period_label(),
+        FontId::proportional(19.0),
+        INK,
+    );
+    painter.text(
+        Pos2::new(left, rect.top() + 62.0),
+        Align2::LEFT_CENTER,
+        crate::tf!("开奖时间：{}", draw.draw_date),
+        FontId::proportional(14.0),
+        INK,
+    );
+    let btn = Rect::from_min_size(
+        Pos2::new(rect.right() - 88.0, rect.center().y - 19.0),
+        Vec2::new(72.0, 38.0),
+    );
+    let br = ui.interact(btn, ui.id().with(("view", &draw.id)), Sense::click());
+    painter.rect_filled(btn, 4.0, BLUE);
+    painter.text(
+        btn.center(),
+        Align2::CENTER_CENTER,
+        t("查看"),
+        FontId::proportional(15.0),
+        Color32::WHITE,
+    );
+    if br.clicked() {
+        *opened = Some(draw.id.clone());
+    }
+    ui.add_space(gap);
 }

@@ -23,6 +23,13 @@ $gradleHome = Join-Path $cargoDir 'tools\.gradle'
 $androidSdk = 'C:\sdks\android-sdk'
 $jniDir    = Join-Path $androidApp 'app\src\main\jniLibs\arm64-v8a'
 
+if ($Release) {
+    $ksProps = Join-Path $androidApp 'keystore.properties'
+    if (-not (Test-Path $ksProps)) {
+        throw "缺少 $ksProps，无法用正式签名打包 release；备份见 archive/keystore-backup-20261219/README.txt"
+    }
+}
+
 # ---- 1. cross-compile the Rust cdylib for arm64 ---------------------------
 # The project lives under a Chinese path; ld.lld cannot open object files whose
 # paths contain non-ASCII bytes, so all artifacts go to an ASCII target dir.
@@ -71,8 +78,9 @@ try {
 }
 
 # ---- 3. report ------------------------------------------------------------
-$apkName = if ($Release) { 'app-release-unsigned.apk' } else { 'app-debug.apk' }
-$apk = Join-Path $androidApp "app\build\outputs\apk\debug\$apkName"
+$apkName = if ($Release) { 'app-release.apk' } else { 'app-debug.apk' }
+$apkDir = if ($Release) { 'release' } else { 'debug' }
+$apk = Join-Path $androidApp "app\build\outputs\apk\$apkDir\$apkName"
 if (-not (Test-Path $apk)) {
     $apk = (Get-ChildItem (Join-Path $androidApp 'app\build\outputs\apk') -Recurse -Filter '*.apk' |
             Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName

@@ -78,3 +78,11 @@ checks/
 # 历史发布包与归档备份（本地保留，不入库）
 /releases/
 /archive/
+
+# 正式发布签名配置与密钥文件（备份见 archive/keystore-backup-20261219/）
+/app/android_rust/keystore.properties
+*.keystore
+*.jks
+
+# 发布时从服务器拉回的数据库备份（异地副本，不入库）
+/backups/

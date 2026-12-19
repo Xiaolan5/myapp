@@ -40,6 +40,7 @@ if (flag('--help') || flag('-h')) {
   --code <N>            指定 versionCode（默认当前 +1）
   --notes <text>        更新说明（换行用 \\n）
   --notes-file <path>   从文件读取更新说明
+  --min-version <N>     最低可用 versionCode（低于它的客户端必须强制更新，默认 0）
   --skip-tests          跳过 cargo test --release
   --skip-build          跳过 APK 打包（复用 releases/ 下已有 APK）
   --no-deploy           只改版本号 + 打包 + 更新 README/日志，不上传服务器
@@ -122,6 +123,12 @@ const newCode = Number(opt('--code', String(oldCode + 1)));
 if (!Number.isInteger(newCode) || newCode <= oldCode) fail(`versionCode 必须大于 ${oldCode}`);
 if (newVersion === oldVersion) fail('新版本号与当前相同');
 
+const minCodeRaw = opt('--min-version', '');
+const minCode = minCodeRaw === '' ? 0 : Number(minCodeRaw);
+if (!Number.isInteger(minCode) || minCode < 0 || minCode > newCode) {
+  fail(`--min-version 必须是 0~${newCode} 的整数`);
+}
+
 let notes = opt('--notes');
 const notesFile = opt('--notes-file');
 if (notesFile) notes = fs.readFileSync(path.resolve(ROOT, notesFile), 'utf8').trim();
@@ -131,6 +138,7 @@ const notesOneLine = notes.replace(/\s*\n\s*/g, '；').replace(/\|/g, '｜').tri
 const notesShort = notes.split('\n')[0].trim().slice(0, 60);
 
 console.log(`新版本：v${newVersion}（versionCode ${newCode}）`);
+console.log(`最低可用版本：${minCode === 0 ? '不强制（minVersionCode=0）' : `versionCode ${minCode}（低于它的客户端必须更新）`}`);
 console.log(`更新说明：${notesOneLine}`);
 
 if (dryRun) {
@@ -138,7 +146,7 @@ if (dryRun) {
   console.log(`  1. 更新 app/Cargo.toml、app/android_rust/app/build.gradle.kts、app/src/lib.rs 到 ${newVersion} / ${newCode}`);
   console.log(`  2. ${skipTests ? '跳过' : 'cargo test --release'}`);
   console.log(`  3. ${skipBuild ? '跳过' : 'build-rust-apk.ps1 -Release'} -> releases/sanbiao-lite-${newVersion}-arm64.apk`);
-  console.log(`  4. ${noDeploy ? '跳过上传' : `上传 APK 到 ${SSH_HOST}:${DOWNLOAD_DIR}，写 version.json 与 app_releases`}`);
+  console.log(`  4. ${noDeploy ? '跳过上传' : `上传 APK 到 ${SSH_HOST}:${DOWNLOAD_DIR}，写 version.json（minVersionCode=${minCode}）与 app_releases，清理旧 APK 只留最近 3 个，并拉取最新数据库备份到本地 backups/`}`);
   console.log(`  5. 在 README 版本表插入 | ${newVersion} | ${newCode} | ... |，追加工作日志`);
   console.log(`  6. ${noGit ? '跳过 git' : 'git add/commit/push'}`);
   process.exit(0);
@@ -253,6 +261,14 @@ function scp(localPath, remotePath) {
   });
   if (r.status !== 0) fail(`scp 失败：${(r.stderr || r.stdout || '').replace(/^Warning:.*$/gm, '').trim().slice(0, 400)}`);
 }
+function scpDownload(remotePath, localPath) {
+  const r = spawnSync('scp', [...SSH_OPTS, `${SSH_HOST}:${remotePath}`, localPath], {
+    env: sshEnv,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  if (r.status !== 0) fail(`scp 下载失败：${(r.stderr || r.stdout || '').replace(/^Warning:.*$/gm, '').trim().slice(0, 400)}`);
+}
 
 const now = gmt8();
 const apkUrl = `${PUBLIC_BASE}/${apkName}`;
@@ -271,7 +287,7 @@ try {
       apkUrl,
       sha256: apkSha,
       notes,
-      minVersionCode: 0,
+      minVersionCode: minCode,
       publishedAt: now.minute,
     };
     const tmpDir = os.tmpdir();
@@ -288,7 +304,7 @@ if (exists) {
 } else {
   const info = db.prepare(\`INSERT INTO app_releases(version_code, version_name, apk_file, apk_size, sha256, notes, min_version_code, published_at, published_by) VALUES (?,?,?,?,?,?,?,?,?)\`).run(
     ${newCode}, ${JSON.stringify(newVersion)}, ${JSON.stringify(apkName)}, ${apkSize},
-    ${JSON.stringify(apkSha)}, ${JSON.stringify(notes)}, 0, ${JSON.stringify(now.minute)}, 'superadmin');
+    ${JSON.stringify(apkSha)}, ${JSON.stringify(notes)}, ${minCode}, ${JSON.stringify(now.minute)}, 'superadmin');
   console.log('inserted id=' + info.lastInsertRowid);
 }
 `,
@@ -310,6 +326,26 @@ if (exists) {
     );
     if (!out.includes('RELEASE_DONE')) fail(`远程写入未确认完成：${out.slice(0, 200)}`);
     console.log(`已写入 version.json（旧清单备份到 ${backupDir}/version-${oldVersion}.json）与 app_releases`);
+
+    // 下载目录只保留最近 3 个 APK（按修改时间倒序，本次刚上传的排第一）。
+    const pruneOut = ssh(
+      `set -e; cd ${DOWNLOAD_DIR}; ` +
+        `ls -1t sanbiao-lite-*-arm64.apk 2>/dev/null | tail -n +4 | xargs -r rm -f --; ` +
+        `find /opt/sanbiao-lite/admin -maxdepth 1 -type d -name 'backup-*' -mtime +30 -exec rm -rf {} + 2>/dev/null || true; ` +
+        `ls -1t sanbiao-lite-*-arm64.apk`,
+    );
+    console.log(`下载目录保留的 APK：\n${pruneOut.split('\n').map((x) => `  ${x}`).join('\n')}`);
+
+    // 顺带把服务器最新数据库备份拉一份到本地 backups/（异地副本，不入库）。
+    const remoteBackup = ssh(`ls -1t /opt/sanbiao-lite/backups/admin-*.db 2>/dev/null | head -1 || true`);
+    if (remoteBackup) {
+      fs.mkdirSync(path.join(ROOT, 'backups'), { recursive: true });
+      const localBackup = path.join(ROOT, 'backups', path.basename(remoteBackup));
+      scpDownload(remoteBackup, localBackup);
+      console.log(`已拉取服务器数据库备份到本地：backups/${path.basename(remoteBackup)}`);
+    } else {
+      console.warn('[warn] 服务器 /opt/sanbiao-lite/backups 下暂无备份，跳过拉取（检查 sanbiao-backup.timer）');
+    }
   }
 
   /* ---------------------------- 7. 更新 README / 日志 ---------------------------- */

@@ -2290,6 +2290,12 @@ struct App {
     /// 同步死信明细弹窗是否打开与缓存内容。
     dead_letter_window: bool,
     dead_letters: Vec<sync::DeadLetter>,
+    /// 死信弹窗里「清空全部」的二次确认状态。
+    dead_letter_clear_confirm: bool,
+    /// 从备份恢复弹窗：是否打开、备份文件列表（路径、文件名、字节数）、待确认恢复的文件。
+    restore_window: bool,
+    restore_files: Vec<(PathBuf, String, u64)>,
+    restore_pending: Option<PathBuf>,
     /// 应用内下载更新包（Android）：后台线程结果接收端与「正在下载」标记。
     update_download_rx: Option<Receiver<sync::UpdateDownloadOutcome>>,
     update_downloading: bool,
@@ -3042,6 +3048,10 @@ impl App {
             version_rx: None,
             dead_letter_window: false,
             dead_letters: Vec::new(),
+            dead_letter_clear_confirm: false,
+            restore_window: false,
+            restore_files: Vec::new(),
+            restore_pending: None,
             update_download_rx: None,
             update_downloading: false,
             store_draft: StoreDraft::default(),
@@ -3331,6 +3341,16 @@ impl App {
             }
             if has("--export-backup") {
                 app.export_backup();
+            }
+            if has("--restore-backup-window") {
+                app.open_restore_window();
+            }
+            // `--import-backup <path>`：启动即从指定备份文件恢复，便于自动化验证。
+            let args: Vec<String> = std::env::args().collect();
+            if let Some(i) = args.iter().position(|a| a == "--import-backup") {
+                if let Some(path) = args.get(i + 1) {
+                    app.restore_backup_file(&PathBuf::from(path));
+                }
             }
         }
         app
@@ -4118,9 +4138,7 @@ impl App {
         let time = local_time_secs_from_seconds(now);
         let stamp = format!("{}-{}", date.replace('-', ""), time.replace(':', ""));
         let exported_at = format!("{date} {time}");
-        let dir = base_data_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("backup");
+        let dir = self.backup_dir();
         match backup::write_backup_file(
             db,
             &dir,
@@ -4339,12 +4357,16 @@ impl App {
     }
 
     /// 同步死信明细弹窗：列出被云端反复拒收的行（表、主键、原因、时间），
-    /// 便于判断是哪条数据有问题；关闭后可在设置页点「重试死信」重新入队。
+    /// 可逐条删除或清空全部；关闭后可在设置页点「重试死信」重新入队。
     fn dead_letter_window(&mut self, ctx: &egui::Context) {
         if !self.dead_letter_window {
             return;
         }
         let mut open = true;
+        let mut delete_seq: Option<i64> = None;
+        let mut confirm_clear = false;
+        let mut do_clear = false;
+        let confirming = self.dead_letter_clear_confirm;
         dialog_window(t("死信明细"))
             .open(&mut open)
             .show(ctx, |ui| {
@@ -4358,22 +4380,66 @@ impl App {
                             for item in &self.dead_letters {
                                 let when = local_date_from_seconds(item.created_at / 1000);
                                 let clock = local_time_secs_from_seconds(item.created_at / 1000);
-                                ui.label(
-                                    RichText::new(format!("{} · {}", item.tbl, item.pk))
-                                        .size(12.0)
-                                        .strong()
-                                        .color(INK),
-                                );
-                                ui.label(
-                                    RichText::new(format!("{when} {clock} · {}", item.error))
-                                        .size(11.0)
-                                        .color(CORAL),
-                                );
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("{} · {}", item.tbl, item.pk))
+                                                .size(12.0)
+                                                .strong()
+                                                .color(INK),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!("{when} {clock} · {}", item.error))
+                                                .size(11.0)
+                                                .color(CORAL),
+                                        );
+                                    });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(t("删除")).size(11.0).color(CORAL),
+                                                )
+                                                .fill(SURFACE)
+                                                .stroke(Stroke::new(1.0_f32, CORAL))
+                                                .corner_radius(6.0)
+                                                .min_size(Vec2::new(48.0, 28.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            delete_seq = Some(item.seq);
+                                        }
+                                    });
+                                });
                                 ui.add_space(8.0);
                             }
                         });
                 }
                 ui.add_space(12.0);
+                if !self.dead_letters.is_empty() {
+                    let clear_label = if confirming {
+                        t("确认清空全部？")
+                    } else {
+                        t("清空全部")
+                    };
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), 34.0],
+                            egui::Button::new(RichText::new(clear_label).size(12.5).color(CORAL))
+                                .fill(SURFACE)
+                                .stroke(Stroke::new(1.0_f32, CORAL))
+                                .corner_radius(7.0),
+                        )
+                        .clicked()
+                    {
+                        if confirming {
+                            do_clear = true;
+                        } else {
+                            confirm_clear = true;
+                        }
+                    }
+                    ui.add_space(8.0);
+                }
                 if ui
                     .add_sized(
                         [ui.available_width(), 34.0],
@@ -4386,8 +4452,215 @@ impl App {
                     self.dead_letter_window = false;
                 }
             });
+        if let Some(seq) = delete_seq {
+            if sync::delete_dead_letter(&database_path(), seq) {
+                self.dead_letters.retain(|item| item.seq != seq);
+                self.dead_letter_clear_confirm = false;
+                self.toast = Some(t("已删除该条死信").to_owned());
+            }
+        }
+        if confirm_clear {
+            self.dead_letter_clear_confirm = true;
+        }
+        if do_clear {
+            let removed = sync::clear_dead_letters(&database_path());
+            self.dead_letters.clear();
+            self.dead_letter_clear_confirm = false;
+            self.toast = Some(crate::tf!("已清空死信（{} 条）", removed));
+        }
         if !open {
             self.dead_letter_window = false;
+            self.dead_letter_clear_confirm = false;
+        }
+    }
+
+    /// 本地备份目录：数据目录下的 `backup/`。
+    fn backup_dir(&self) -> PathBuf {
+        base_data_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("backup")
+    }
+
+    /// 打开「从备份恢复」弹窗并刷新备份文件列表。
+    fn open_restore_window(&mut self) {
+        self.restore_files = backup::list_backup_files(&self.backup_dir());
+        self.restore_pending = None;
+        self.restore_window = true;
+    }
+
+    /// 从指定备份文件恢复本地数据：事务内清空并导入，成功后刷新内存并触发同步。
+    fn restore_backup_file(&mut self, path: &PathBuf) {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) => {
+                self.toast = Some(crate::tf!("读取备份失败：{err}", err));
+                return;
+            }
+        };
+        let Some(db) = self.db.as_ref() else {
+            self.toast = Some(t("本地数据库不可用，无法恢复").to_owned());
+            return;
+        };
+        match backup::restore_from_json(db, &text) {
+            Ok(summary) => {
+                self.reload_from_db();
+                self.restore_window = false;
+                self.restore_pending = None;
+                self.sync.wake();
+                self.toast = Some(crate::tf!("已恢复备份：{}", summary.describe()));
+            }
+            Err(err) => {
+                self.toast = Some(crate::tf!("恢复备份失败：{err}", err));
+            }
+        }
+    }
+
+    /// 从备份恢复弹窗：列出备份目录里的 JSON 备份，选中后二次确认再恢复。
+    fn restore_window(&mut self, ctx: &egui::Context) {
+        if !self.restore_window {
+            return;
+        }
+        let mut open = true;
+        let mut chosen: Option<PathBuf> = None;
+        let mut confirmed = false;
+        let mut cancelled = false;
+        dialog_window(t("从备份恢复"))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_width(340.0);
+                if let Some(pending) = self.restore_pending.clone() {
+                    let name = pending
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    ui.label(
+                        RichText::new(t("确认恢复该备份？"))
+                            .size(13.0)
+                            .strong()
+                            .color(INK),
+                    );
+                    ui.label(RichText::new(name).size(11.5).color(MUTED));
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(t(
+                            "恢复会覆盖当前本地的订单、开奖记录、规则与账号，并触发一次云同步；此操作不可撤销。",
+                        ))
+                        .size(11.5)
+                        .color(CORAL),
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_sized(
+                                [160.0, 34.0],
+                                egui::Button::new(
+                                    RichText::new(t("确认恢复")).size(12.5).color(Color32::WHITE),
+                                )
+                                .fill(CORAL)
+                                .corner_radius(7.0),
+                            )
+                            .clicked()
+                        {
+                            confirmed = true;
+                        }
+                        if ui
+                            .add_sized(
+                                [160.0, 34.0],
+                                egui::Button::new(RichText::new(t("取消")).size(12.5).color(INK))
+                                    .fill(Color32::from_rgb(242, 242, 237))
+                                    .corner_radius(7.0),
+                            )
+                            .clicked()
+                        {
+                            cancelled = true;
+                        }
+                    });
+                } else if self.restore_files.is_empty() {
+                    ui.label(
+                        RichText::new(t("备份目录里还没有备份文件，请先导出备份"))
+                            .size(12.0)
+                            .color(MUTED),
+                    );
+                    ui.add_space(12.0);
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), 34.0],
+                            egui::Button::new(RichText::new(t("关闭")).size(12.5).color(INK))
+                                .fill(Color32::from_rgb(242, 242, 237))
+                                .corner_radius(7.0),
+                        )
+                        .clicked()
+                    {
+                        self.restore_window = false;
+                    }
+                } else {
+                    ui.label(
+                        RichText::new(t("选择要恢复的备份文件："))
+                            .size(11.5)
+                            .color(MUTED),
+                    );
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            for (path, name, size) in &self.restore_files {
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.label(RichText::new(name).size(11.5).strong().color(INK));
+                                        ui.label(
+                                            RichText::new(format!("{:.1} KB", *size as f64 / 1024.0))
+                                                .size(10.5)
+                                                .color(MUTED),
+                                        );
+                                    });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(t("恢复")).size(12.0).color(TEAL),
+                                                )
+                                                .fill(SURFACE)
+                                                .stroke(Stroke::new(1.0_f32, TEAL))
+                                                .corner_radius(7.0)
+                                                .min_size(Vec2::new(72.0, 30.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            chosen = Some(path.clone());
+                                        }
+                                    });
+                                });
+                                ui.add_space(6.0);
+                            }
+                        });
+                    ui.add_space(10.0);
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), 34.0],
+                            egui::Button::new(RichText::new(t("关闭")).size(12.5).color(INK))
+                                .fill(Color32::from_rgb(242, 242, 237))
+                                .corner_radius(7.0),
+                        )
+                        .clicked()
+                    {
+                        self.restore_window = false;
+                    }
+                }
+            });
+        if let Some(path) = chosen {
+            self.restore_pending = Some(path);
+        }
+        if cancelled {
+            self.restore_pending = None;
+        }
+        if confirmed {
+            if let Some(path) = self.restore_pending.take() {
+                self.restore_backup_file(&path);
+            }
+        }
+        if !open {
+            self.restore_window = false;
+            self.restore_pending = None;
         }
     }
 
@@ -8938,6 +9211,7 @@ impl eframe::App for App {
         self.update_window(ctx);
         self.version_window(ctx);
         self.dead_letter_window(ctx);
+        self.restore_window(ctx);
         self.language_window(ctx);
         self.handle_screenshot(ctx);
 
@@ -11602,13 +11876,13 @@ fn bluetooth_icon_button(ui: &mut egui::Ui) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
     // Draw the classic glyph as a texture. Hand-painting it with line_segment
     // produces a crooked scribble: egui's strokes have butt caps and the
-    // diagonals never merge into the solid rune. reference/picture-3.png is
+    // diagonals never merge into the solid rune. tests-fixtures/picture-3.png is
     // the exact icon the user wants, so use it pixel-for-pixel.
     let texture = BLUETOOTH_TEXTURE.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot.is_none() {
             if let Ok(rgba) =
-                image::load_from_memory(include_bytes!("../../reference/picture-3.png"))
+                image::load_from_memory(include_bytes!("../tests-fixtures/picture-3.png"))
                     .map(|loaded| loaded.to_rgba8())
             {
                 let (w, h) = rgba.dimensions();

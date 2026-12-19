@@ -1,5 +1,16 @@
+import java.io.FileInputStream
+import java.util.Properties
+
 plugins {
     id("com.android.application")
+}
+
+// 正式发布签名配置放在 android_rust/keystore.properties（不入库，见 .gitignore）。
+// 缺失时 release 构建直接失败，避免误用 debug key 发布。
+val keystorePropsFile = rootProject.file("keystore.properties")
+val keystoreProps = Properties()
+if (keystorePropsFile.exists()) {
+    FileInputStream(keystorePropsFile).use { keystoreProps.load(it) }
 }
 
 dependencies {
@@ -22,14 +33,13 @@ android {
         }
     }
 
-    // Sign release builds with the standard debug key so the APK installs
-    // straight onto a phone (and updates the earlier debug install in place).
+    // 正式发布签名（RSA 2048，别名 sanbiao）；debug 构建仍走系统 debug key。
     signingConfigs {
-        create("sharedDebugKey") {
-            storeFile = File(System.getProperty("user.home"), ".android/debug.keystore")
-            storePassword = "android"
-            keyAlias = "androiddebugkey"
-            keyPassword = "android"
+        create("release") {
+            storeFile = File(keystoreProps.getProperty("storeFile", ""))
+            storePassword = keystoreProps.getProperty("storePassword", "")
+            keyAlias = keystoreProps.getProperty("keyAlias", "")
+            keyPassword = keystoreProps.getProperty("keyPassword", "")
         }
     }
 
@@ -46,7 +56,17 @@ android {
         }
         getByName("release") {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("sharedDebugKey")
+            signingConfig = signingConfigs.getByName("release")
+        }
+    }
+
+    // 只要本次构建包含 release 任务，就必须有正式签名配置。
+    gradle.taskGraph.whenReady {
+        if (hasTask(":app:assembleRelease") && !keystorePropsFile.exists()) {
+            throw GradleException(
+                "缺少 app/android_rust/keystore.properties，无法用正式签名打包 release；" +
+                    "备份见 archive/keystore-backup-20261219/README.txt"
+            )
         }
     }
 

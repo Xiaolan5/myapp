@@ -207,6 +207,44 @@ async function testCursorPagination() {
   check('损坏游标被忽略并按 since 重来', res.status === 200 && res.data?.ok === true, JSON.stringify(res.data));
 }
 
+async function testLoginRateLimit() {
+  const USER = `limit_${RUN}`;
+  let res = await call('POST', '/v1/push', {
+    device_id: 'test-device',
+    changes: {
+      accounts: [
+        { username: USER, password: 'rightpass1', store: '总店', role: 'employee', position: 3, updated_at: NOW + 5000, deleted: 0, device_id: 'test-device' },
+      ],
+    },
+  });
+  check('创建限流测试账号', res.status === 200 && res.data?.ok === true, JSON.stringify(res.data));
+
+  for (let i = 0; i < 9; i += 1) {
+    res = await call('POST', '/v1/auth/login', { username: USER, password: 'bad' }, false);
+  }
+  check('连续 9 次错误返回 401', res.status === 401, `status=${res.status}`);
+
+  res = await call('POST', '/v1/auth/login', { username: USER, password: 'rightpass1' }, false);
+  check('9 次失败后正确密码仍可登录（未达阈值）', res.status === 200 && res.data?.ok === true, JSON.stringify(res.data));
+
+  for (let i = 0; i < 9; i += 1) {
+    await call('POST', '/v1/auth/login', { username: USER, password: 'bad' }, false);
+  }
+  res = await call('POST', '/v1/auth/login', { username: USER, password: 'rightpass1' }, false);
+  check('成功登录后失败计数清零', res.status === 200 && res.data?.ok === true, JSON.stringify(res.data));
+
+  for (let i = 0; i < 10; i += 1) {
+    res = await call('POST', '/v1/auth/login', { username: USER, password: 'bad' }, false);
+  }
+  check('第 10 次失败本身仍返回 401', res.status === 401, `status=${res.status}`);
+  res = await call('POST', '/v1/auth/login', { username: USER, password: 'rightpass1' }, false);
+  check('连续 10 次失败后锁定返回 429', res.status === 429 && res.data?.ok === false && Number(res.data?.retry_after) > 0, JSON.stringify(res.data));
+  check('锁定提示含剩余秒数', /秒后再试/.test(String(res.data?.error ?? '')), JSON.stringify(res.data));
+
+  res = await call('POST', '/v1/auth/login', { username: HASHED, password: 'secret88' }, false);
+  check('其他账号登录不受限流影响', res.status === 200 && res.data?.ok === true, JSON.stringify(res.data));
+}
+
 async function main() {
   const health = await call('GET', '/v1/health', undefined, false);
   check('Worker 健康检查', health.status === 200, JSON.stringify(health.data));
@@ -214,6 +252,7 @@ async function main() {
   await testLoginAndPassword();
   await testPushNormalizesPassword();
   await testCursorPagination();
+  await testLoginRateLimit();
   console.log(`\n${passed} passed, ${failed} failed`);
   process.exit(failed === 0 ? 0 : 1);
 }
