@@ -21,6 +21,7 @@ use rusqlite::{params, Connection};
 mod backup;
 mod pages;
 mod i18n;
+mod ime_sync;
 mod password;
 mod sync;
 
@@ -86,7 +87,7 @@ const BLUETOOTH_PRINTERS: &[&str] = &[
 
 /// 本机 App 版本号：与 `build.gradle.kts` 的 versionCode 保持一致，
 /// 版本检查时与线上清单的 versionCode 比较。
-const APP_VERSION_CODE: u32 = 104;
+const APP_VERSION_CODE: u32 = 105;
 /// 版本名取自 Cargo.toml，随构建自动更新。
 const APP_VERSION_NAME: &str = env!("CARGO_PKG_VERSION");
 /// 用户点过「稍后」的版本号（本机设置；sync_ 前缀避免被 persist 清理）。
@@ -214,6 +215,17 @@ mod ime {
             .lock()
             .map(|mut q| std::mem::take(&mut *q))
             .unwrap_or_default();
+        let now = now_ms();
+        let Ok(mut gate) = gate().lock() else {
+            return messages;
+        };
+        // 程序化替换代理文本的请求还没在 UI 线程落地时，队列里的一切文本
+        // 快照都是基于旧代理文本产生的，必须整批丢弃——否则用户下一次按键
+        // 时，输入法会把「已删除的旧文本 + 新字符」重新送回来。
+        if gate.snapshots_blocked(now, SYNC_TIMEOUT_MS) {
+            messages.retain(|msg| matches!(msg, Msg::Enter));
+            return messages;
+        }
         // Snapshots carry a strictly increasing sequence assigned when they
         // enter the queue. Only apply ones newer than the last applied (or than
         // a programmatic clear): a composing echo delivered a frame late keeps
@@ -236,9 +248,7 @@ mod ime {
             .rev()
             .find(|msg| matches!(msg, Msg::Text(..)))
         {
-            if let Ok(mut host) = host_text().lock() {
-                *host = text.clone();
-            }
+            gate.note_snapshot(text);
         }
         messages
     }
@@ -256,20 +266,33 @@ mod ime {
         SEND_SEQ.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    /// Last text known to be held by the hidden EditText.
-    fn host_text() -> &'static Mutex<String> {
-        static HOST: OnceLock<Mutex<String>> = OnceLock::new();
-        HOST.get_or_init(|| Mutex::new(String::new()))
+    /// 隐藏 EditText（代理）与 Rust 缓冲区之间的同步闸门：记录代理当前
+    /// 文本、每次程序化替换的代次，以及是否仍在等待 UI 线程回执。
+    fn gate() -> &'static Mutex<crate::ime_sync::HostSyncGate> {
+        static GATE: OnceLock<Mutex<crate::ime_sync::HostSyncGate>> = OnceLock::new();
+        GATE.get_or_init(|| Mutex::new(crate::ime_sync::HostSyncGate::new()))
     }
 
-    fn bump_host() {
-        // Programmatic change: invalidate every snapshot already queued (and
-        // any echo of the OLD text still in flight). Fresh keystrokes get a
-        // larger sequence from next_seq() and still come through.
+    /// 单调毫秒时钟，用于给同步闸门做超时兜底。
+    fn now_ms() -> u64 {
+        static START: OnceLock<std::time::Instant> = OnceLock::new();
+        START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_millis() as u64
+    }
+
+    /// 替换请求超过这么久仍无回执就自动放行（Activity 可能已销毁）。
+    const SYNC_TIMEOUT_MS: u64 = 600;
+
+    /// Rust 即将把代理文本替换成 `text`：作废已入队的旧快照，并在 Java
+    /// 于 UI 线程真正执行完 setText 之前屏蔽新到的快照。返回传给 Java 的
+    /// 代次，Java 完成后通过 `onHostSynced` 回执。
+    fn begin_host_replace(text: &str) -> u64 {
+        // HOST_SEQ 与闸门状态在同一把锁下更新，`take()` 不会看到半截状态。
+        let mut gate = gate().lock().expect("ime gate poisoned");
         HOST_SEQ.store(SEND_SEQ.load(Ordering::SeqCst), Ordering::SeqCst);
-        if let Ok(mut host) = host_text().lock() {
-            host.clear();
-        }
+        gate.request_replace(text, now_ms())
     }
 
     static WANT: AtomicBool = AtomicBool::new(false);
@@ -335,9 +358,10 @@ mod ime {
         }
     }
 
-    /// `MainActivity.show(String text, int cursor, boolean numeric)` — seed the
-    /// IME host with the matching input type and raise it.
-    fn call_show(text: &str, caret: usize, numeric: bool) {
+    /// `MainActivity.show(String text, int cursor, boolean numeric, long gen)` —
+    /// seed the IME host with the matching input type and raise it. `gen` is
+    /// acknowledged by Java after setText() ran on the UI thread.
+    fn call_show(text: &str, caret: usize, numeric: bool, gen: u64) {
         let Some((env, class)) = class_and_env() else {
             crate::input_log("ime: show before install");
             return;
@@ -348,7 +372,7 @@ mod ime {
         let Ok(value) = std::ffi::CString::new(text) else {
             return;
         };
-        let signature = c"(Ljava/lang/String;IZ)V";
+        let signature = c"(Ljava/lang/String;IZJ)V";
         unsafe {
             let (Some(get_id), Some(call_a), Some(new_string)) = (
                 (**env).GetStaticMethodID,
@@ -371,15 +395,16 @@ mod ime {
                 jvalue { l: arg },
                 jvalue { i: caret as jint },
                 jvalue { z: numeric as u8 },
+                jvalue { j: gen as jlong },
             ];
             call_a(env, class, mid, args.as_ptr());
             describe_exception(env, "show");
         }
     }
 
-    /// `MainActivity.showMultiline(String text, int cursor)` — 多行粘贴框：
-    /// 保留换行，不把回车当提交。
-    fn call_show_multi(text: &str, caret: usize) {
+    /// `MainActivity.showMultiline(String text, int cursor, long gen)` —
+    /// 多行粘贴框：保留换行，不把回车当提交。
+    fn call_show_multi(text: &str, caret: usize, gen: u64) {
         let Some((env, class)) = class_and_env() else {
             crate::input_log("ime: showMultiline before install");
             return;
@@ -390,7 +415,7 @@ mod ime {
         let Ok(value) = std::ffi::CString::new(text) else {
             return;
         };
-        let signature = c"(Ljava/lang/String;I)V";
+        let signature = c"(Ljava/lang/String;IJ)V";
         unsafe {
             let (Some(get_id), Some(call_a), Some(new_string)) = (
                 (**env).GetStaticMethodID,
@@ -409,16 +434,20 @@ mod ime {
             if arg.is_null() {
                 return;
             }
-            let args = [jvalue { l: arg }, jvalue { i: caret as jint }];
+            let args = [
+                jvalue { l: arg },
+                jvalue { i: caret as jint },
+                jvalue { j: gen as jlong },
+            ];
             call_a(env, class, mid, args.as_ptr());
             describe_exception(env, "showMultiline");
         }
     }
 
-    /// `MainActivity.syncText(String)` — mirror Rust's buffer into the IME host
-    /// without moving focus or restarting the IME, so an in-flight composing
-    /// session is not torn down.
-    fn call_sync_text(text: &str) {
+    /// `MainActivity.syncText(String text, int cursor, long gen)` — mirror
+    /// Rust's buffer into the IME host without moving focus or restarting the
+    /// keyboard. Java acknowledges `gen` after setText() ran.
+    fn call_sync_text(text: &str, caret: usize, gen: u64) {
         let Some((env, class)) = class_and_env() else {
             return;
         };
@@ -428,7 +457,7 @@ mod ime {
         let Ok(value) = std::ffi::CString::new(text) else {
             return;
         };
-        let signature = c"(Ljava/lang/String;)V";
+        let signature = c"(Ljava/lang/String;IJ)V";
         unsafe {
             let (Some(get_id), Some(call_a), Some(new_string)) = (
                 (**env).GetStaticMethodID,
@@ -447,9 +476,39 @@ mod ime {
             if arg.is_null() {
                 return;
             }
-            let args = [jvalue { l: arg }];
+            let args = [
+                jvalue { l: arg },
+                jvalue { i: caret as jint },
+                jvalue { j: gen as jlong },
+            ];
             call_a(env, class, mid, args.as_ptr());
             describe_exception(env, "syncText");
+        }
+    }
+
+    /// `MainActivity.hide(long gen)` — lower the keyboard and clear the host.
+    fn call_hide(gen: u64) {
+        let Some((env, class)) = class_and_env() else {
+            return;
+        };
+        let Ok(name) = std::ffi::CString::new("hide") else {
+            return;
+        };
+        let signature = c"(J)V";
+        unsafe {
+            let (Some(get_id), Some(call_a)) = ((**env).GetStaticMethodID, (**env).CallStaticVoidMethodA)
+            else {
+                return;
+            };
+            let mid = get_id(env, class, name.as_ptr(), signature.as_ptr());
+            if mid.is_null() {
+                crate::input_log("ime: hide missing");
+                describe_exception(env, "hide");
+                return;
+            }
+            let args = [jvalue { j: gen as jlong }];
+            call_a(env, class, mid, args.as_ptr());
+            describe_exception(env, "hide");
         }
     }
 
@@ -582,11 +641,8 @@ mod ime {
     /// ticket-kind switch, prefilled value...). Mirror the new value into the
     /// hidden EditText and invalidate snapshots queued for the old one.
     pub fn set_host_text(text: &str) {
-        bump_host();
-        if let Ok(mut host) = host_text().lock() {
-            *host = text.to_owned();
-        }
-        call_sync_text(text);
+        let gen = begin_host_replace(text);
+        call_sync_text(text, text.chars().count(), gen);
     }
 
     /// Logs (and clears) any pending Java exception so one failure cannot poison
@@ -676,7 +732,8 @@ mod ime {
         MISSES.store(0, Ordering::Relaxed);
         FOCUS_ID.store(id, Ordering::Relaxed);
         SHOWN.store(true, Ordering::Relaxed);
-        call_show(text, caret, numeric);
+        let gen = begin_host_replace(text);
+        call_show(text, caret, numeric, gen);
     }
 
     /// 多行粘贴框的显式点击聚焦：与 [`focus`] 相同，只是走多行宿主。
@@ -685,10 +742,12 @@ mod ime {
         MISSES.store(0, Ordering::Relaxed);
         FOCUS_ID.store(id, Ordering::Relaxed);
         SHOWN.store(true, Ordering::Relaxed);
-        call_show_multi(text, caret);
+        let gen = begin_host_replace(text);
+        call_show_multi(text, caret, gen);
     }
 
-    /// 多行粘贴框聚焦期间每帧调用；焦点切换或键盘被收起后重新拉起多行宿主。
+    /// 多行粘贴框聚焦期间每帧调用；焦点切换、键盘被收起，或 Rust 缓冲区
+    /// 与代理不一致时，把当前缓冲区重新推回代理。
     pub fn want_multiline(id: u64, text: &str, caret: usize) {
         WANT.store(true, Ordering::Relaxed);
         if USER_HIDDEN.load(Ordering::Relaxed) {
@@ -697,7 +756,23 @@ mod ime {
         if FOCUS_ID.load(Ordering::Relaxed) != id || !SHOWN.load(Ordering::Relaxed) {
             FOCUS_ID.store(id, Ordering::Relaxed);
             SHOWN.store(true, Ordering::Relaxed);
-            call_show_multi(text, caret);
+            let gen = begin_host_replace(text);
+            call_show_multi(text, caret, gen);
+            return;
+        }
+        push_if_drifted(text, caret);
+    }
+
+    /// 输入框缓冲区与隐藏 EditText 不一致时（程序化清空/截断/回填等），
+    /// 立即把缓冲区写回代理，保证下一次按键基于当前文本而不是旧文本。
+    fn push_if_drifted(text: &str, caret: usize) {
+        let drifted = gate()
+            .lock()
+            .map(|g| g.differs(text))
+            .unwrap_or(false);
+        if drifted {
+            let gen = begin_host_replace(text);
+            call_sync_text(text, caret, gen);
         }
     }
 
@@ -749,11 +824,11 @@ mod ime {
         }
     }
 
-    /// A text field is focused this frame. Rust never writes back into the IME
-    /// host from here: the hidden EditText is the text authority while the
-    /// keyboard is up, and any setText() tears down the IME's composing session
-    /// (that was the per-keystroke stutter). Only a genuine focus change, or a
-    /// field that took focus while the keyboard was down, re-seeds it.
+    /// A text field is focused this frame. While the keyboard is up the hidden
+    /// EditText is the text authority; Rust only writes back when the field
+    /// id changes, the keyboard was down, or the buffer no longer matches the
+    /// proxy (programmatic clear / truncation / prefill) — the per-keystroke
+    /// path never calls setText(), so IME composition stays intact.
     pub fn want(id: u64, text: &str, caret: usize, numeric: bool) {
         WANT.store(true, Ordering::Relaxed);
         if USER_HIDDEN.load(Ordering::Relaxed) {
@@ -762,8 +837,11 @@ mod ime {
         if FOCUS_ID.load(Ordering::Relaxed) != id || !SHOWN.load(Ordering::Relaxed) {
             FOCUS_ID.store(id, Ordering::Relaxed);
             SHOWN.store(true, Ordering::Relaxed);
-            call_show(text, caret, numeric);
+            let gen = begin_host_replace(text);
+            call_show(text, caret, numeric, gen);
+            return;
         }
+        push_if_drifted(text, caret);
     }
 
     /// True when the Java host is currently serving this field, even if egui's
@@ -799,8 +877,8 @@ mod ime {
         let misses = MISSES.fetch_add(1, Ordering::Relaxed) + 1;
         if misses >= HIDE_AFTER_FRAMES && SHOWN.swap(false, Ordering::Relaxed) {
             FOCUS_ID.store(0, Ordering::Relaxed);
-            call_void("hide");
-            bump_host();
+            let gen = begin_host_replace("");
+            call_hide(gen);
             USER_HIDDEN.store(false, Ordering::Relaxed);
         }
     }
@@ -822,8 +900,8 @@ mod ime {
         MISSES.store(0, Ordering::Relaxed);
         if SHOWN.swap(false, Ordering::Relaxed) {
             FOCUS_ID.store(0, Ordering::Relaxed);
-            call_void("hide");
-            bump_host();
+            let gen = begin_host_replace("");
+            call_hide(gen);
             USER_HIDDEN.store(false, Ordering::Relaxed);
         }
     }
@@ -882,6 +960,22 @@ mod ime {
         _class: jobject,
     ) {
         push(Msg::Enter);
+    }
+
+    /// Java 侧在 UI 线程完成 `setText()` 后回执替换代次。此时代次之前产生
+    /// 的所有快照都已过期，统一作废；之后的按键快照才会被采纳。
+    #[no_mangle]
+    pub extern "system" fn Java_com_sanbiao_lite_MainActivity_onHostSynced(
+        _env: *mut JNIEnv,
+        _class: jobject,
+        generation: jlong,
+    ) {
+        let gen = generation.max(0) as u64;
+        if let Ok(mut gate) = gate().lock() {
+            gate.ack(gen);
+            HOST_SEQ.store(SEND_SEQ.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
+        wake();
     }
 
     /// The IME inset dropped to zero without Rust requesting a hide (the user
@@ -3786,6 +3880,7 @@ impl App {
                     license_decision_row(license_row.as_ref(), role, &local_date_string());
                 if let Some(reason) = blocked {
                     self.auth_password.clear();
+                    sync_ime_host("");
                     self.readonly_reason = None;
                     self.auth_error = Some(reason);
                     return;
@@ -3828,6 +3923,9 @@ impl App {
             }
             sync::LoginOutcome::BadCredentials(reason) => {
                 self.auth_password.clear();
+                // 隐藏 EditText 里还留着刚才输错的密码：不同步清空，用户重输
+                // 时输入法会把旧密码和新字符整串送回来。
+                sync_ime_host("");
                 self.auth_error = Some(reason);
                 // 密码已清空：把焦点移回密码框，直接重输。
                 self.focus_password = true;
@@ -3870,6 +3968,7 @@ impl App {
     fn clear_auth_fields(&mut self) {
         self.auth_username.clear();
         self.auth_password.clear();
+        sync_ime_host("");
     }
 
     /// 提交改密：服务器 D1 裁决旧密码，ureq 阻塞放到后台线程。
@@ -3963,6 +4062,7 @@ impl App {
                 self.pwd_old.clear();
                 self.pwd_new.clear();
                 self.pwd_confirm.clear();
+                sync_ime_host("");
                 self.pwd_error = None;
                 // 改密成功留在页面，表单已清空；toast 提示需用新密码登录。
                 self.toast = Some(t("密码已修改，请用新密码登录").to_owned());
@@ -4408,6 +4508,7 @@ impl App {
         self.current_store.clear();
         self.auth_username = load_last_login_user(self.db.as_ref());
         self.auth_password.clear();
+        sync_ime_host("");
         self.auth_error = None;
         self.focus_password = !self.auth_username.is_empty();
         self.readonly_reason = None;
@@ -5629,6 +5730,7 @@ impl App {
                         self.pwd_old.clear();
                         self.pwd_new.clear();
                         self.pwd_confirm.clear();
+                        sync_ime_host("");
                         self.pwd_error = None;
                         self.set_page(Page::ChangePassword);
                     } else {
@@ -5972,6 +6074,7 @@ impl App {
         sync_ime_host("");
         self.restore_open = false;
         self.restore_input.clear();
+        sync_ime_host("");
         let no = order_no(&order);
         self.toast = Some(crate::tf!("已恢复单号 {no}", no));
         true
@@ -9234,6 +9337,7 @@ impl eframe::App for App {
                         self.remember_redeem_order(Some(order.id));
                         // 参考图扫码后输入栏回到占位提示，详情表在下方展开。
                         self.redeem_search.clear();
+                        sync_ime_host("");
                         self.toast = Some(crate::tf!("已识别订单 {no}", no));
                     } else {
                         self.remember_redeem_order(None);
@@ -15211,3 +15315,6 @@ mod drawer_anim_tests;
 
 #[cfg(test)]
 mod login_session_tests;
+
+#[cfg(test)]
+mod ime_sync_tests;

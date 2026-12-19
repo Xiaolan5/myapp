@@ -44,6 +44,12 @@ public class MainActivity extends NativeActivity {
 
     private static native void onEnter();
 
+    /**
+     * Rust 发起的隐藏 EditText 文本替换已在 UI 线程落地：回执对应代次，
+     * Rust 据此放行替换完成之后的新输入法快照。
+     */
+    private static native void onHostSynced(long generation);
+
     private static native void onImeHeight(float height);
 
     /** The IME went down without Rust asking (back key / keyboard hide button). */
@@ -306,6 +312,27 @@ public class MainActivity extends NativeActivity {
     }
 
     /**
+     * 程序化替换了聚焦中的隐藏 EditText 文本后，通知输入法丢弃旧的
+     * composing 状态。否则部分输入法会在下一次按键时把旧组合串重新提交，
+     * 让被清掉/删掉的内容又出现。只在程序化替换（提交清空、登录失败清空、
+     * 校验回退等）时调用，普通逐字输入不走这里，不影响打字流畅度。
+     */
+    private static void restartIme() {
+        try {
+            if (sField == null || sActivity == null || !sField.isFocused()) {
+                return;
+            }
+            InputMethodManager manager =
+                    (InputMethodManager) sActivity.getSystemService(Activity.INPUT_METHOD_SERVICE);
+            if (manager != null) {
+                manager.restartInput(sField);
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "restartIme failed", t);
+        }
+    }
+
+    /**
      * Seed the host with what Rust currently shows, then raise the keyboard.
      *
      * <p>{@code numeric} switches the hidden EditText to a plain number field:
@@ -315,10 +342,15 @@ public class MainActivity extends NativeActivity {
      * digits stutters" lag. A number input type makes the IME commit each digit
      * directly.
      */
-    public static void show(final String text, final int cursor, final boolean numeric) {
+    public static void show(
+            final String text, final int cursor, final boolean numeric, final long generation) {
         ui(() -> {
+            boolean restart = false;
             try {
                 ensureField();
+                if (sField == null) {
+                    return;
+                }
                 sHiding = false;
                 if (sMultiline) {
                     // Switched from the multi-line paste box back to a single-line field.
@@ -337,7 +369,8 @@ public class MainActivity extends NativeActivity {
                 // so on every tap tears down the IME's composing session and is
                 // the main reason typing digits used to stutter.
                 String current = sField.getText() == null ? "" : sField.getText().toString();
-                if (typeChanged || !current.equals(seed)) {
+                final boolean replaced = typeChanged || !current.equals(seed);
+                if (replaced) {
                     sSyncing = true;
                     try {
                         if (typeChanged) {
@@ -358,9 +391,14 @@ public class MainActivity extends NativeActivity {
                 // requestFocus() takes effect after this callback returns. Asking
                 // the IME immediately can silently return false and leave the
                 // keyboard down ("sometimes tapping a field does nothing").
-                sField.post(() -> raiseIme(typeChanged, 0));
+                restart = typeChanged || replaced;
+                final boolean needRestart = restart;
+                sField.post(() -> raiseIme(needRestart, 0));
             } catch (Throwable t) {
                 Log.e(TAG, "show failed", t);
+            } finally {
+                // 无论是否成功替换，都要回执，避免 Rust 侧的同步闸门卡住。
+                onHostSynced(generation);
             }
         });
     }
@@ -403,32 +441,47 @@ public class MainActivity extends NativeActivity {
     /**
      * Mirror a programmatic Rust-side buffer change into the IME host.
      *
-     * <p>Unlike {@link #show}, this does not request focus, show the keyboard or
-     * restart input: it only replaces the host text with sSyncing held, so the
-     * TextWatcher does not bounce the value back and an in-flight composing
-     * session is left alone. Rust also invalidates snapshots queued before the
-     * change, so a stale "123" can never replay into a freshly cleared field.
+     * <p>Unlike {@link #show}, this does not request focus or show the
+     * keyboard: it replaces the host text with sSyncing held so the TextWatcher
+     * does not bounce the value back. If the field is focused and the text
+     * actually changed, the IME is restarted so any composing session built on
+     * the old text is discarded instead of being re-committed on the next key.
+     * Rust also blocks stale snapshots until {@code generation} is acknowledged.
      */
-    public static void syncText(final String text) {
+    public static void syncText(final String text, final int cursor, final long generation) {
         ui(() -> {
             try {
                 ensureField();
-                sSyncing = true;
-                try {
-                    sField.setText(text == null ? "" : text);
-                    int length = sField.getText() == null ? 0 : sField.getText().length();
-                    sField.setSelection(length);
-                } finally {
-                    sSyncing = false;
+                if (sField != null) {
+                    String value = text == null ? "" : text;
+                    String current =
+                            sField.getText() == null ? "" : sField.getText().toString();
+                    boolean changed = !current.equals(value);
+                    sSyncing = true;
+                    try {
+                        if (changed) {
+                            sField.setText(value);
+                        }
+                        int length = sField.getText() == null ? 0 : sField.getText().length();
+                        int at = cursor < 0 || cursor > length ? length : cursor;
+                        sField.setSelection(at);
+                    } finally {
+                        sSyncing = false;
+                    }
+                    if (changed) {
+                        restartIme();
+                    }
                 }
             } catch (Throwable t) {
                 Log.e(TAG, "syncText failed", t);
+            } finally {
+                onHostSynced(generation);
             }
         });
     }
 
     /** No Rust text field is focused any more: lower the keyboard. */
-    public static void hide() {
+    public static void hide(final long generation) {
         ui(() -> {
             try {
                 if (sField == null) {
@@ -446,10 +499,15 @@ public class MainActivity extends NativeActivity {
                 sField.clearFocus();
                 View view = sField;
                 sSyncing = true;
-                ((EditText) view).setText("");
-                sSyncing = false;
-                    } catch (Throwable t) {
+                try {
+                    ((EditText) view).setText("");
+                } finally {
+                    sSyncing = false;
+                }
+            } catch (Throwable t) {
                 Log.e(TAG, "hide failed", t);
+            } finally {
+                onHostSynced(generation);
             }
         });
     }
@@ -460,10 +518,14 @@ public class MainActivity extends NativeActivity {
      * are kept as real line breaks (no enter-reporting, no stripping) and the
      * hidden host is switched to a multi-line text type.
      */
-    public static void showMultiline(final String text, final int cursor) {
+    public static void showMultiline(
+            final String text, final int cursor, final long generation) {
         ui(() -> {
             try {
                 ensureField();
+                if (sField == null) {
+                    return;
+                }
                 sHiding = false;
                 final String seed = text == null ? "" : text;
                 final int type = InputType.TYPE_CLASS_TEXT
@@ -473,7 +535,8 @@ public class MainActivity extends NativeActivity {
                 final boolean typeChanged = sInputType != type || !sMultiline;
                 sMultiline = true;
                 String current = sField.getText() == null ? "" : sField.getText().toString();
-                if (typeChanged || !current.equals(seed)) {
+                final boolean replaced = typeChanged || !current.equals(seed);
+                if (replaced) {
                     sSyncing = true;
                     try {
                         if (typeChanged) {
@@ -492,9 +555,12 @@ public class MainActivity extends NativeActivity {
                 if (!sField.isFocused()) {
                     sField.requestFocus();
                 }
-                sField.post(() -> raiseIme(typeChanged, 0));
+                final boolean needRestart = typeChanged || replaced;
+                sField.post(() -> raiseIme(needRestart, 0));
             } catch (Throwable t) {
                 Log.e(TAG, "showMultiline failed", t);
+            } finally {
+                onHostSynced(generation);
             }
         });
     }
